@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "787be50",
+  "rev": "cf8a984",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -626,6 +626,52 @@
       "references": [
         "products/go/docs/settings.md",
         "products/go/docs/display_service.md"
+      ]
+    },
+    {
+      "id": "go.settings.log-measurement",
+      "title": "Log Measurement selection is readable and survives a power cycle",
+      "objective": "Verify the Operations row, On/Off choices and saved selection render cleanly on the device.",
+      "category": "Display & Controls",
+      "sub_category": "Settings",
+      "applicability": [
+        "V1",
+        "V2"
+      ],
+      "setup": [
+        "Onboarding has already been completed.",
+        "Tracking is idle.",
+        "Stored measurement logs on this unit are expendable; enabling logging can automatically delete old logs when storage is low."
+      ],
+      "steps": [
+        {
+          "action": "Open Settings > Operations > Log Measurement and record the current choice.",
+          "expected_result": "The current On or Off choice is visible and recorded."
+        },
+        {
+          "action": "Select Off. Inspect the Operations menu, then reopen Log Measurement, allowing up to 10 seconds for each screen refresh.",
+          "expected_result": "Log Measurement Off is readable below Buzzer without clipping, overlap or leftover text. Off is selected when reopened, and only the selected row is highlighted."
+        },
+        {
+          "action": "Select On. Inspect the Operations menu, then reopen Log Measurement, allowing up to 10 seconds for each screen refresh.",
+          "expected_result": "Log Measurement On replaces Off cleanly. On is selected when reopened, and the choices and highlight remain readable."
+        },
+        {
+          "action": "Return Home and disconnect USB. Hold Power until Powered off is fully displayed, release, and wait 10 seconds. Press and release Power to start, allowing up to five minutes for Home. Unlock if needed and reopen Settings > Operations > Log Measurement.",
+          "expected_result": "Home returns and On remains selected after the power cycle. The Operations row and choice screen are readable without leftover text.",
+          "evidence": [
+            "Save a post-restart photo of the Log Measurement choice screen."
+          ]
+        }
+      ],
+      "cleanup": [
+        "Restore the recorded Log Measurement choice, including after interruption. Confirm the selection and return Home; record any restoration failure.",
+        "Leave generated measurement logs in place. Do not use Clear Data for cleanup; any automatically deleted logs cannot be restored."
+      ],
+      "references": [
+        "products/go/docs/ui_manager.md",
+        "products/go/docs/settings.md#measurement-logging",
+        "products/go/feature_overview.md#measurement-logging"
       ]
     },
     {
@@ -1887,7 +1933,7 @@
     {
       "id": "go.tracking.start",
       "title": "Tracking controls redraw Home and Status cleanly",
-      "objective": "Verify Start, Pause, Resume and Stop update the physical indicators, messages and menus without leftover content, while live measurements remain visible during Pause.",
+      "objective": "Verify the duration picker and tracking controls redraw menus, Home and Status cleanly, while live measurements remain visible during Pause.",
       "category": "Tracking & Storage",
       "sub_category": "Route Lifecycle",
       "applicability": [
@@ -1900,12 +1946,20 @@
       ],
       "steps": [
         {
-          "action": "Record Settings > Operations > Idle int. and Tracking int., plus GPS. Record Auto Lock under Display & Touch. Set Idle Interval to 5 minutes, Tracking Interval to 10 seconds, GPS to Always Off and Auto Lock to Off. Return Home and allow up to six minutes for readings.",
+          "action": "Record Idle int., Tracking int., GPS and Auto Lock under Settings > Operations. Set Idle Interval to 5 minutes, Tracking Interval to 10 seconds, GPS to Always Off and Auto Lock to Off. Return Home and allow up to six minutes for readings.",
           "expected_result": "Both interval rows are readable and independently selected. Home shows temperature and humidity while idle."
         },
         {
-          "action": "Select Main Menu > Start Tracking. Watch the message and Home through the completed refresh, allowing up to 10 seconds from selection.",
+          "action": "Select Main Menu > Start Tracking. Browse the duration choices, then select Back. Allow up to 10 seconds for each completed refresh.",
+          "expected_result": "The picker opens with Off selected. Off and the 15, 30, 60, 120, 240 and 480 minute choices remain readable while scrolling, with one clear selection highlight. Back restores Main Menu with Start Tracking selected and no leftover picker content."
+        },
+        {
+          "action": "Reopen Start Tracking and select 15 min. Watch the message and Home through the completed refresh, allowing up to 10 seconds from selecting the duration.",
           "expected_result": "The tracking-start message and session ID are readable. Home shows a clear recording dot without overlapping nearby icons. Home uses the short-interval layout, without temperature or humidity rows."
+        },
+        {
+          "action": "Open Main Menu > Tracking and select the Stop in row. In the duration picker, select Off. Allow up to 10 seconds for each completed refresh.",
+          "expected_result": "The Stop in row shows a readable remaining-minute value. After selecting Off, the Tracking menu returns with Stop after: Off highlighted and no leftover digits or overlapping rows."
         },
         {
           "action": "Open Main Menu > Tracking > Status. Inspect the completed refresh, allowing up to 10 seconds from opening Status.",
@@ -1939,7 +1993,8 @@
       "references": [
         "products/go/docs/storage_service.md",
         "products/go/docs/ui_manager.md",
-        "products/go/docs/display_service.md"
+        "products/go/docs/display_service.md",
+        "products/go/docs/ui_manager.md#tracking-duration"
       ]
     },
     {
@@ -1997,17 +2052,17 @@
         "V2"
       ],
       "setup": [
-        "All routes and chart history on this unit are expendable.",
+        "All routes, measurement logs and chart history on this unit are expendable.",
         "Tracking is idle.",
         "The Idle Interval is not a custom value."
       ],
       "steps": [
         {
-          "action": "Stop tracking if active. Record Settings > Operations > Idle int. (Idle Interval). Record Auto Lock and Pinned Chart under Settings > Display & Touch.",
-          "expected_result": "The original settings are recorded."
+          "action": "Record Idle Interval, Auto Lock and Log Measurement under Settings > Operations. Record Pinned Chart under Settings > Display & Touch.",
+          "expected_result": "The four original settings are recorded."
         },
         {
-          "action": "Set the Idle Interval to 10 seconds and Auto Lock to Off. Return Home and allow up to five minutes for numeric CO2 readings, then leave the device measuring for one minute.",
+          "action": "Set Idle Interval to 10 seconds, Auto Lock to Off and Log Measurement to On. Return Home and allow up to five minutes for numeric CO2 readings, then leave the device measuring for one minute.",
           "expected_result": "CO2 measurements continue updating."
         },
         {
@@ -2019,12 +2074,12 @@
           "expected_result": "Data cleared appears and the previous chart history disappears. New measurements do not restore the old history."
         },
         {
-          "action": "Inspect Main Menu and the Idle Interval, Auto Lock, and Pinned Chart settings.",
-          "expected_result": "Main Menu offers Start Tracking. The Idle Interval remains 60 seconds, Auto Lock remains Off, and Pinned Chart remains CO2."
+          "action": "Inspect Main Menu and the Idle Interval, Auto Lock and Pinned Chart settings.",
+          "expected_result": "Main Menu offers Start Tracking. Idle Interval remains 60 seconds, Auto Lock remains Off, and Pinned Chart remains CO2."
         }
       ],
       "cleanup": [
-        "Restore and confirm the three recorded settings, including after interruption. Return Home and record any restoration failure. Cleared data is intentionally not restored."
+        "Restore and confirm the four recorded settings, including after interruption. Return Home and record any restoration failure. Cleared data is intentionally not restored."
       ],
       "references": [
         "products/go/docs/ui_manager.md",
@@ -2052,7 +2107,7 @@
           "expected_result": "Tracking is stopped and the original GPS setting is recorded."
         },
         {
-          "action": "Select GPS On When Tracking. Start Tracking, then open Main Menu > Tracking > Status > GPS details outdoors. Observe for up to five minutes.",
+          "action": "Select GPS On When Tracking. Select Main Menu > Start Tracking, then Off in the duration picker. Open Main Menu > Tracking > Status > GPS details outdoors. Observe for up to five minutes.",
           "expected_result": "GPS shows On with a 2D or 3D fix. Coordinates agree with the phone within 1 km. Labels and values are readable without overlapping or clipped text."
         },
         {
@@ -2075,8 +2130,8 @@
     },
     {
       "id": "go.tracking.silent-gps-restart",
-      "title": "Starting tracking after sleep avoids visible and audible startup cues",
-      "objective": "Verify the silent power cycle wakes a sleeping GPS receiver and reaches usable tracking without a startup screen, melody or startup LED sequence.",
+      "title": "Tracking restart preserves readings and shows progress without startup cues",
+      "objective": "Verify the GPS wake restart shows progress before power cycling, restores the last Home readings with the tracking-start message, and avoids the normal startup screen, melody and LED sequence.",
       "category": "Tracking & Storage",
       "sub_category": "Tracking Status",
       "applicability": [
@@ -2088,24 +2143,29 @@
         "A USB data cable.",
         "A computer with the AirGradient logging tool.",
         "An outdoor location with an unobstructed view of the sky.",
-        "A quiet environment where the buzzer can be heard."
+        "A quiet environment where the buzzer can be heard.",
+        "The saved Idle and Tracking intervals are fixed menu choices.",
+        "A camera capable of recording the display and buzzer audio throughout the restart."
       ],
       "steps": [
         {
-          "action": "Record Main Menu > Wi-Fi; Idle Interval, GPS and Buzzer under Settings > Operations; and Auto Lock and LED Brightness under Display & Touch. Set Wi-Fi Off, Idle Interval to 5 minutes, GPS On When Tracking, Buzzer On, Auto Lock Off and LED Brightness Mid. Disconnect USB and all BLE clients.",
+          "action": "Record Main Menu > Wi-Fi; Idle int., Tracking int., GPS, Buzzer and Auto Lock under Settings > Operations; and LED Brightness under Settings > Display & Touch. Set Wi-Fi Off, Idle Interval to 5 minutes, Tracking Interval to 10 seconds, GPS On When Tracking, Buzzer On, Auto Lock Off and LED Brightness Mid. Disconnect USB and all BLE clients.",
           "expected_result": "The original settings are recorded and tracking is stopped."
         },
         {
-          "action": "Hold Power until Powered off is fully displayed, release and wait ten seconds. Press and release Power. Listen and watch the LEDs and display, allowing five minutes for Home.",
-          "expected_result": "Normal startup shows Getting Ready and plays the enabled startup sound and LED sequence, establishing that these outputs work."
+          "action": "Hold Power until Powered off is fully displayed, release and wait ten seconds. Press and release Power. Listen and watch the LEDs and display, allowing five minutes for Home with numeric PM2.5 and CO2 readings.",
+          "expected_result": "Normal startup shows Getting Ready and plays the enabled startup sound and LED sequence, establishing that these outputs work. Home has numeric PM2.5 and CO2 readings before the restart check."
         },
         {
-          "action": "Connect USB and open the AirGradient logging tool. Unlock Home if needed, then manually lock it. Allow six minutes for a deep-sleep entry in the logs.",
+          "action": "Connect USB and open the AirGradient logging tool. Unlock Home if needed, then manually lock it. Allow six minutes for a deep-sleep entry in the logs. Have the camera ready to record the next step.",
           "expected_result": "Deep sleep begins with a complete retained Home frame."
         },
         {
-          "action": "Within 30 seconds of that sleep entry, press and release Power, then select Start Tracking promptly. Capture the logs and watch and listen through the transition for up to one minute. Reconnect the logger if needed.",
-          "expected_result": "The log reports a silent tracking restart with GPS wake more than 60000 ms away. Home reaches Recording without Getting Ready, a blank intermediate frame, startup melody or startup LED sequence. Normal tracking feedback is allowed. If the sleep deadline was missed or no reset occurred, this silent-restart observation was not exercised."
+          "action": "Within 30 seconds of that sleep entry, press and release Power, start recording video, then select Main Menu > Start Tracking > 15 min promptly. Watch and listen through the transition for up to one minute from the duration selection. Reconnect the logger if needed.",
+          "expected_result": "Home shows Starting tracking... with numeric PM2.5 and CO2 readings before the power reset. After restart, Home shows the same readings with the tracking-start message and session ID before fresh measurements replace them. The message and recording indicator are readable without leftover menu content. Getting Ready, the startup melody and startup LED sequence do not recur. Normal e-paper refresh flashes are allowed. Logs confirm the requested silent tracking restart with more than 60000 ms of GPS sleep remaining and a subsequent boot. If no reset occurred, this observation was not exercised.",
+          "evidence": [
+            "Save the video showing both messages and the PM2.5 and CO2 values across restart, plus the restart-request and subsequent boot log entries."
+          ]
         },
         {
           "action": "Open Tracking > Status > GPS details outdoors and observe for up to five minutes. Then stop tracking.",
@@ -2118,7 +2178,8 @@
       "references": [
         "products/go/docs/gps_service.md",
         "products/go/docs/power_management.md",
-        "products/go/docs/orchestrator.md"
+        "products/go/docs/orchestrator.md",
+        "products/go/docs/settings.md#pending-tracking-start"
       ]
     },
     {
@@ -2581,7 +2642,7 @@
       ],
       "steps": [
         {
-          "action": "Record Main Menu > Wi-Fi, GPS under Settings > Operations and Auto Lock under Display & Touch. Set Wi-Fi Off followed by On, GPS Always Off and Auto Lock Off. Read the serial from About Device. Return Home and allow 30 seconds for connection.",
+          "action": "Record Main Menu > Wi-Fi, plus GPS and Auto Lock under Settings > Operations. Set Wi-Fi Off followed by On, GPS Always Off and Auto Lock Off. Read the serial from About Device. Return Home and allow 30 seconds for connection.",
           "expected_result": "The original settings are recorded and the router shows Go associated."
         },
         {
@@ -2589,7 +2650,7 @@
           "expected_result": "The matching serial is read and the connected BLE icon appears."
         },
         {
-          "action": "Select Main Menu > Start Tracking. Allow 30 seconds, then inspect Home and the router association list. Read the serial over the existing BLE connection.",
+          "action": "Select Main Menu > Start Tracking, then Off in the duration picker. Allow 30 seconds, then inspect Home and the router association list. Read the serial over the existing BLE connection.",
           "expected_result": "The recording indicator is readable. Go is no longer associated with Wi-Fi, while the BLE read still succeeds. The Wi-Fi preference remains On."
         },
         {
@@ -2731,7 +2792,7 @@
     {
       "id": "go.sleep.interval-300",
       "title": "Go refreshes readings across two five-minute sleep cycles",
-      "objective": "Verify Go automatically wakes, takes measurements, refreshes Home and returns to sleep for two consecutive cycles.",
+      "objective": "Verify Go automatically wakes, refreshes Home and returns to sleep for two consecutive cycles with Log Measurement enabled.",
       "category": "Sleep",
       "sub_category": "Timer Wake",
       "applicability": [
@@ -2741,11 +2802,12 @@
       "setup": [
         "A USB data cable.",
         "A computer with access to the AirGradient logging tool.",
-        "The saved Idle Interval is not a custom value."
+        "The saved Idle Interval is not a custom value.",
+        "Stored measurement logs on this unit are expendable; enabling logging can automatically delete old logs when storage is low."
       ],
       "steps": [
         {
-          "action": "Stop tracking if active. Record Main Menu > Wi-Fi and select Off. Disconnect every BLE client.",
+          "action": "Stop tracking if active. Open Main Menu > Wi-Fi > Wi-Fi, record the choice and select Off. Disconnect every BLE client.",
           "expected_result": "Wi-Fi is Off, tracking is stopped and no Bluetooth client is connected."
         },
         {
@@ -2753,8 +2815,8 @@
           "expected_result": "Device logs are visible."
         },
         {
-          "action": "Record Settings > Operations > Idle int. (Idle Interval), then set it to 5 minutes. Return Home.",
-          "expected_result": "Idle Interval is set to five minutes."
+          "action": "Record Idle Interval and Log Measurement under Settings > Operations. Set Idle Interval to 5 minutes and Log Measurement to On, then return Home.",
+          "expected_result": "Idle Interval is set to five minutes and Log Measurement is On."
         },
         {
           "action": "If Home is unlocked, short-press Power to lock it. Watch the logs until the sleep marker appears, allowing up to one minute.",
@@ -2769,14 +2831,16 @@
         }
       ],
       "cleanup": [
-        "Wake and unlock with Power. Restore the recorded Idle Interval and confirm its menu selection, including after interruption. Return Home, download the logs and disconnect the logging tool. Record any restoration failure.",
-        "Restore the recorded Wi-Fi choice, including after interruption. If restoring On opens setup, reconnect using the original network credentials; record any restoration failure."
+        "Wake and unlock with Power. Restore Idle Interval and Log Measurement and confirm both recorded choices, including after interruption. Return Home, save the captured device logs and disconnect the logging tool. Record any restoration failure.",
+        "Restore the recorded Wi-Fi choice, including after interruption. If restoring On opens setup, reconnect using the original network credentials; record any restoration failure.",
+        "Leave generated measurement logs in place. Do not use Clear Data for cleanup; any automatically deleted logs cannot be restored."
       ],
       "references": [
         "products/go/docs/power_management.md",
         "products/go/docs/sensor_producer.md",
         "products/go/docs/orchestrator.md#sleep-cycle",
-        "products/go/docs/ui_manager.md"
+        "products/go/docs/ui_manager.md",
+        "products/go/docs/orchestrator.md#measurement-logging"
       ]
     },
     {
@@ -3037,12 +3101,12 @@
         "V2"
       ],
       "setup": [
-        "All routes, charts, settings and bonds on this unit are expendable.",
+        "All routes, measurement logs, charts, settings and bonds on this unit are expendable.",
         "Go has saved credentials for an available Wi-Fi network."
       ],
       "steps": [
         {
-          "action": "Stop tracking if active. Select Main Menu > Wi-Fi > Off, then On. Return Home and allow up to 30 seconds for connection.",
+          "action": "Stop tracking if active. Open Main Menu > Wi-Fi > Wi-Fi and select Off, then On. Return Home and allow up to 30 seconds for connection.",
           "expected_result": "Home shows the connected Wi-Fi icon."
         },
         {
@@ -3054,11 +3118,11 @@
           "expected_result": "Getting Started appears."
         },
         {
-          "action": "Hold Menu for one second to complete onboarding. Inspect Main Menu > Wi-Fi, Temperature Unit, Idle Interval and Tracking Interval.",
+          "action": "Hold Menu for one second to complete onboarding. Inspect Main Menu > Wi-Fi > Wi-Fi, Temperature Unit, Idle Interval and Tracking Interval.",
           "expected_result": "Home opens. Wi-Fi is Off, Temperature Unit is C, Idle Interval is 5 minutes and Tracking Interval is 10 seconds. The menu rows are readable."
         },
         {
-          "action": "Select Main Menu > Wi-Fi > On while the previously saved network remains available. Observe for up to 30 seconds.",
+          "action": "Select On under Main Menu > Wi-Fi > Wi-Fi while the previously saved network remains available. Observe for up to 30 seconds.",
           "expected_result": "Wi-Fi setup opens instead of reconnecting to the saved network."
         }
       ],

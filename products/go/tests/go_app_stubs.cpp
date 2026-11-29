@@ -101,6 +101,12 @@ InputService::Config input_config{};
 UIManager::Config ui_config{};
 
 // --- StorageService ---
+int measurement_appends = 0;
+int measurement_closes = 0;
+int measurement_resumes = 0;
+bool measurement_sync_ok = true;
+bool measurements_cleared = false;
+MeasurementLogRecord last_measurement{};
 bool cache_measurement_called = false;
 MeasuresAGo last_cached_measurement{};
 std::vector<MeasuresAGo> cached_measurements;
@@ -186,6 +192,10 @@ uint32_t serial_command_start_count = 0;
 float bms_battery_pct = -1.0f;
 
 void reset() {
+  measurement_appends = measurement_closes = measurement_resumes = 0;
+  measurement_sync_ok = true;
+  measurements_cleared = false;
+  last_measurement = {};
   buzzer_play_count = 0;
   led_animation_count = 0;
   synced_melody_count = 0;
@@ -988,6 +998,7 @@ bool OtaService::setup_ble() { return true; }
 void OtaService::handle_disconnect() {}
 bool OtaService::is_ble_active() const { return false; }
 OtaStatus OtaService::run_ble() { return OtaStatus::Ok; }
+void OtaService::discard_ble_start() {}
 OtaStatus OtaService::check_wifi_update() const { return OtaStatus::UpToDate; }
 
 OtaStatus OtaService::run_wifi_check(const std::function<void()> & /*on_download_started*/) {
@@ -1102,8 +1113,8 @@ void Orchestrator::on_ble_pairing_request(uint32_t /*passkey*/) {}
 void Orchestrator::on_ble_auth_complete(bool /*success*/) {}
 void Orchestrator::lock(bool) {}
 void Orchestrator::unlock() {}
-bool Orchestrator::start_tracking() { return true; }
-void Orchestrator::stop_tracking() {}
+bool Orchestrator::start_tracking(uint16_t) { return true; }
+void Orchestrator::stop_tracking(TrackingStopReason) {}
 void Orchestrator::enter_manufacturing_mode() {}
 void Orchestrator::apply_settings_change() {}
 bool Orchestrator::clear_data() { return true; }
@@ -1264,3 +1275,35 @@ bool WifiManager::select_saved_network(const WifiScanEntry *, uint16_t, char (&s
   std::strncpy(ssid, test_spy::wake_wifi_selected_ssid.c_str(), sizeof(ssid) - 1);
   return ssid[0] != '\0';
 }
+
+// Persistent measurement logging service boundary.
+bool StorageService::append_measurement(const MeasurementLogRecord &record) {
+  ++test_spy::measurement_appends;
+  test_spy::last_measurement = record;
+  if (_log_sequence == 0) {
+    _log_sequence = 1;
+  }
+  return true;
+}
+bool StorageService::close_measurements() {
+  ++test_spy::measurement_closes;
+  return test_spy::measurement_sync_ok;
+}
+bool StorageService::resume_measurements(uint32_t sequence) {
+  ++test_spy::measurement_resumes;
+  _log_sequence = sequence;
+  return true;
+}
+bool StorageService::finish_measurements() {
+  _log_sequence = 0;
+  return close_measurements();
+}
+bool StorageService::clear_measurements() {
+  test_spy::measurements_cleared = true;
+  _log_sequence = 0;
+  return test_spy::measurement_sync_ok;
+}
+
+void BleService::handle_measurement_list(uint32_t) {}
+void BleService::handle_measurement_start(uint32_t) {}
+void BleService::handle_measurement_delete(uint32_t) {}

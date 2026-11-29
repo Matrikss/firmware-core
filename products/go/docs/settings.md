@@ -39,6 +39,7 @@ See [`go_settings.h`](../main/go_settings.h) for full signatures.
 |---|---|---|---|---|---|
 | `tracking_interval_seconds` | `"mi"` | `int` | `10` | 1 .. 3600 | Cadence for Recording and Paused |
 | `idle_interval_seconds` | `"es_mi"` | `int` | `300` | 1 .. 3600 | Cadence without a tracking session |
+| `log_measurements` | `"log_m"` | `bool` | `false` | — | Persist scheduled raw Idle measurements to NAND |
 | `co2_abc_days` | `"cad"` | `int` | `7` | -1 or 1 .. 200 | Automatic background calibration period. `-1` disables it; positive values are applied as 24 hours per day to supported S12 and SCD41 CO2 sensors. |
 | `tvoc_learning_offset` | `"tlo"` | `int` | `12` | 1 .. 1000 | Sensirion VOC gas-index learning-time offset in whole hours. |
 | `nox_learning_offset` | `"nlo"` | `int` | `12` | 1 .. 1000 | Sensirion NOx gas-index learning-time offset in whole hours. |
@@ -64,7 +65,7 @@ See [`go_settings.h`](../main/go_settings.h) for full signatures.
 | `wifi_enabled` | `"wifi"` | `bool` | `false` | — | Saved Wi-Fi preference; separate from connection state |
 | `auto_lock_seconds` | `"als"` | `int` | `10` | 0, 10, 30, 60 | Runtime auto-lock timeout; `0` = disabled |
 | `disable_cloud` | `"dc"` | `bool` | `false` | — | Outbound cloud transport kill switch. Suppresses POST, FETCH, and Wi-Fi OTA checks; does not disable the local API. |
-| `local_server_enabled` | `"lsrv"` | `bool` | `false` | — | Local API and discovery; shown as Home Assistant under Operations when Wi-Fi is enabled. |
+| `local_server_enabled` | `"lsrv"` | `bool` | `false` | — | Local API and discovery; shown as Home Assistant in the Wi-Fi submenu. |
 | `configuration_control` | `"cc"` | `int` (stored) / `ConfigurationControl` (in struct) | `Both` (2) | 0 .. 2 | Remote configuration authority: `Cloud`, `Local`, or `Both`. Does not control measurement POST. |
 | `onboarding_done` | `"obd"` | `bool` | `false` | — | First-boot guide latch. `false` shows the one-time Getting Started screen after the boot splash; flips `true` on first real engagement (Menu hold on the guide or successful BLE authentication). Cleared by factory reset. |
 
@@ -96,6 +97,16 @@ does not overwrite the other, regardless of the current tracking state.
 Settings > Operations exposes both intervals. Each offers 3s, 10s, 30s, 60s,
 5m, 15m, and 1h. A valid non-fixed value appears as `Custom (<seconds>s)`;
 the menu has no custom-value input. BLE and local HTTP can supply exact seconds.
+
+### Measurement Logging
+
+Settings > Operations > Log Measurement, BLE `log_m`, and local HTTP
+`logMeasurements` change the same saved preference. Missing NVS values default
+to Off. Recording and Paused suspend logging without changing the preference;
+disabling it preserves existing files. See
+[Measurement Logging](orchestrator.md#measurement-logging) for activation and
+file lifecycle, and [History](../go_ble_client.md#8-history-characteristic) for
+download and deletion.
 
 ### Pinned Chart
 
@@ -259,10 +270,29 @@ does not need an `RtcAppState` mirror. Factory reset clears it (default
 
 ## Pending Tracking Start
 
-The `trk_start` NVS boolean carries a one-shot request to start tracking after
-an explicit Start triggers a charger system reset to wake GPS. It does not
-represent an existing route. Boot consumes and clears it before creating the
-new session; factory reset also clears it. See
+Tracking duration is session state, separate from `GoSettings`. The only NVS
+handoff is for an explicit Start that needs a charger system reset to wake GPS:
+
+| NVS Key | Payload | Purpose |
+|---|---|---|
+| `trk_start` | Boolean | One-shot request to create a new session after the reset |
+| `trk_snap` | 36-byte `TrackingStartSnapshot` blob | Eight displayed readings plus the selected duration in minutes |
+
+The snapshot contains CO2, PM2.5, temperature, humidity, TVOC index, NOx index,
+pressure, and altitude (32 bytes), followed by a `uint16_t` duration and two
+alignment bytes. It preserves unavailable-reading sentinels and has no version
+field because it is temporary data for the same firmware across a power reset.
+There is no separate duration key.
+
+`save_pending_tracking_start()` writes the snapshot before setting the latch,
+then commits. `pending_tracking_snapshot()` requires the exact blob size and a
+duration from 0 to 1440 minutes. A missing or invalid snapshot leaves boot with
+unavailable readings and no countdown. Boot clears the latch and erases the
+snapshot before creating the new session; factory reset clears them too.
+
+Restored readings seed presentation only, never raw measurements or route points.
+This handoff does not resume an existing route or persist an active countdown
+across ordinary reboots. See
 [Starting Tracking While GPS Sleeps](gps_service.md#starting-tracking-while-gps-sleeps).
 
 ## Factory Settings
@@ -290,8 +320,8 @@ See [`fg_learning.md`](fg_learning.md) for the factory learning boot path.
 ## Relationship to RtcAppState
 
 NVS owns settings; RTC memory owns sleep-cycle state, including lock state,
-tracking state/timing, the session ID and GPS wake deadline. The
-`RtcAppFlag::GpsEnabled` flag reflects whether the GPS preference is not
+tracking state/timing, the route session ID, measurement-log sequence, and GPS
+wake deadline. The `RtcAppFlag::GpsEnabled` flag reflects whether the GPS preference is not
 AlwaysOff. Wi-Fi preference and intervals are loaded from settings; they are
 not duplicated in RTC.
 

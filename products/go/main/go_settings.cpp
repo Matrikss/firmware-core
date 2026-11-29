@@ -8,6 +8,7 @@
 static constexpr const char *TAG = "Settings";
 
 static constexpr const char *KEY_PENDING_TRACKING_START = "trk_start";
+static constexpr const char *KEY_PENDING_TRACKING_SNAPSHOT = "trk_snap";
 
 MeasurementCorrections effective_measurement_corrections(const GoSettings &settings,
                                                          TrackingState tracking,
@@ -25,9 +26,35 @@ bool pending_tracking_start(ConfigStore &store) {
   return store.get_bool(KEY_PENDING_TRACKING_START, pending) == ConfigStoreResult::OK && pending;
 }
 
-bool save_pending_tracking_start(ConfigStore &store, bool pending) {
-  return store.set_bool(KEY_PENDING_TRACKING_START, pending) == ConfigStoreResult::OK &&
-         store.commit() == ConfigStoreResult::OK;
+bool pending_tracking_snapshot(ConfigStore &store, TrackingStartSnapshot &out) {
+  TrackingStartSnapshot snapshot{};
+  if (store.get_blob(KEY_PENDING_TRACKING_SNAPSHOT, &snapshot, sizeof(snapshot)) !=
+          ConfigStoreResult::OK ||
+      snapshot.duration_minutes > TRACKING_DURATION_MAX_MINUTES) {
+    return false;
+  }
+  out = snapshot;
+  return true;
+}
+
+bool save_pending_tracking_start(ConfigStore &store, bool pending,
+                                 const TrackingStartSnapshot &snapshot) {
+  // Store the request before its latch; this is one-shot intent, not a preference.
+  if (pending && (snapshot.duration_minutes > TRACKING_DURATION_MAX_MINUTES ||
+                  store.set_blob(KEY_PENDING_TRACKING_SNAPSHOT, &snapshot, sizeof(snapshot)) !=
+                      ConfigStoreResult::OK)) {
+    return false;
+  }
+  if (store.set_bool(KEY_PENDING_TRACKING_START, pending) != ConfigStoreResult::OK) {
+    return false;
+  }
+  if (!pending) {
+    const auto erased = store.erase(KEY_PENDING_TRACKING_SNAPSHOT);
+    if (erased != ConfigStoreResult::OK && erased != ConfigStoreResult::NOT_FOUND) {
+      return false;
+    }
+  }
+  return store.commit() == ConfigStoreResult::OK;
 }
 
 namespace {
@@ -35,6 +62,7 @@ namespace {
 constexpr const char *KEY_TRACKING_INTERVAL_SECONDS = "mi";
 constexpr const char *KEY_IDLE_INTERVAL_SECONDS = "es_mi";
 constexpr const char *KEY_GPS_MODE = "gpm";
+constexpr const char *KEY_LOG_MEASUREMENTS = "log_m";
 constexpr const char *KEY_WIFI_ENABLED = "wifi";
 constexpr const char *KEY_USE_FAHRENHEIT = "uf";
 constexpr const char *KEY_USE_FEET = "auf";
@@ -223,6 +251,11 @@ GoSettings load_go_settings(ConfigStore &store) {
     settings.gps_mode = static_cast<GpsMode>(gps_mode);
   }
 
+  bool logging = false;
+  if (store.get_bool(KEY_LOG_MEASUREMENTS, logging) == ConfigStoreResult::OK) {
+    settings.log_measurements = logging;
+  }
+
   bool wifi_enabled = false;
   if (store.get_bool(KEY_WIFI_ENABLED, wifi_enabled) == ConfigStoreResult::OK) {
     settings.wifi_enabled = wifi_enabled;
@@ -345,8 +378,8 @@ bool GoSettings::equals(const GoSettings &other) const {
          idle_interval_seconds == other.idle_interval_seconds &&
          use_fahrenheit == other.use_fahrenheit && use_feet == other.use_feet &&
          pm_use_usaqi == other.pm_use_usaqi && pinned_chart == other.pinned_chart &&
-         gps_mode == other.gps_mode && wifi_enabled == other.wifi_enabled &&
-         auto_lock_seconds == other.auto_lock_seconds &&
+         log_measurements == other.log_measurements && gps_mode == other.gps_mode &&
+         wifi_enabled == other.wifi_enabled && auto_lock_seconds == other.auto_lock_seconds &&
          back_led_brightness == other.back_led_brightness &&
          back_led_indicator == other.back_led_indicator &&
          touch_led_intensity == other.touch_led_intensity &&
@@ -432,6 +465,10 @@ bool save_go_settings(ConfigStore &store, const GoSettings &settings) {
   }
 
   if (store.set_int(KEY_GPS_MODE, static_cast<int>(settings.gps_mode)) != ConfigStoreResult::OK) {
+    return false;
+  }
+
+  if (store.set_bool(KEY_LOG_MEASUREMENTS, settings.log_measurements) != ConfigStoreResult::OK) {
     return false;
   }
 

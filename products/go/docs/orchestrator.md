@@ -26,7 +26,7 @@ For system composition and the producer-to-consumer overview, start with
 | `GpsService` | product ([`gps/gps_service.h`](../main/gps/gps_service.h)) | Read latest GPS fix |
 | `InputService` | product (`go_input.h`) | Started/stopped by orchestrator; posts `InputPress` events |
 | `DisplayService` | product (`go_display.h`) | Render display frames |
-| `StorageService` | product (`go_storage.h`) | Cache measurements, persist route data |
+| `StorageService` | product (`go_storage.h`) | Cache measurements, persist routes and raw measurement logs |
 | `PowerService` | product (`go_power.h`) | BMS polling, sleep entry, RTC state, shutdown |
 | `UIManager` | product (`go_ui.h`) | Screen navigation, input dispatch, display value building |
 | `LedService` | product (`led/go_led.h`) | Back/touch LED brightness, selected AQI/CO2 color, touch flash, animations |
@@ -93,9 +93,16 @@ lock state, cached display, and completed measurements. Receiver sleep deadlines
 are restored by boot wiring; GPS activity follows current settings and tracking.
 
 A silent tracking restart consumes the saved one-shot start intent and creates
-a new session. It does not restore stale receiver deadlines after the power cycle.
+a new session. It restores the saved display readings and renders the started
+session before sensor warmup finishes; see the
+[silent restart flow](gps_service.md#starting-tracking-while-gps-sleeps).
+It does not restore stale receiver deadlines after the power cycle.
 Timer and button wake with Wi-Fi enabled imply runtime fallback; a scan-selected
 SSID in the handoff permits a new connection attempt.
+
+Measurement logs have a separate resume sequence: cold boot clears the selected
+log, while a sleep wake resumes the retained sequence when logging is enabled.
+See [Measurement Logging](#measurement-logging).
 
 ### Lock State and Display
 
@@ -137,7 +144,8 @@ cached data without dismissing the guide, menus, or pairing screen.
 
 The orchestrator keeps two `MeasuresAGo` snapshots:
 
-- `_raw_measures` is authoritative and feeds cloud POSTs, RTC cache, and route files.
+- `_raw_measures` is authoritative and feeds cloud POSTs, RTC cache, route files,
+  and measurement logs.
 - `_corrected_measures` is derived for the display, charts, and back LED indicator. BLE
   Measures and History use the raw values so clients can choose their own policy.
 
@@ -234,6 +242,7 @@ the nearest deadline.
 | BMS status poll | `BMS_STATUS_POLL_INTERVAL_MS` (5000 ms) | Sensitive services not paused |
 | External watchdog | `EXT_WDT_INTERVAL_MS` (60000 ms) | Always — never suppressed during a setup session |
 | Inactivity | `auto_lock_seconds * 1000` | `auto_lock_allowed()`: unlocked, auto-lock > 0, no setup session, focus screen, Hardware Test screen, or Tracking Status |
+| Tracking auto-stop | Selected session deadline on the retained monotonic clock | Countdown enabled, Recording or Paused; included in the queue timeout |
 | Tracking Status | `TRACKING_STATUS_REFRESH_INTERVAL_MS` (5000 ms); rejected submissions retry after `TRACKING_STATUS_REFRESH_RETRY_MS` (100 ms) | Status visible, unlocked, and Recording or Paused |
 | Snackbar refresh | `SNACKBAR_DURATION_MS + SNACKBAR_CLEAR_GRACE_MS` (3200 ms, one-shot) | Transient snackbar submitted, sensitive services not paused |
 | Home feedback retry | `DISPLAY_FEEDBACK_RETRY_MS` (100 ms) | Rejected feedback pending on Home, background updates allowed |
@@ -411,7 +420,8 @@ remain protected from History deletion until stopped.
 
 `stop_tracking()` accepts Recording or Paused. It calls `end_route()`, sets Idle,
 clears the session ID, deactivates GPS if no longer needed, and shows
-`"Tracking stop = NNNNN"`. Status reports `tracking=false`, `session=0`, `trk=0`.
+`"Tracking stop = NNNNN"`. It clears the countdown and publishes Idle status with
+the stop reason; see the [Status contract](../go_ble_client.md#6-status-characteristic).
 The stop path remains best-effort and does not propagate close errors.
 
 The "actually recording" state is derived, not stored:
@@ -431,6 +441,28 @@ for Recording or Paused. Clients use `trk` to distinguish the three states;
 return — the storage layer logs the underlying error, and the session
 keeps running so subsequent appends can retry against a recovered NAND.
 A failed explicit Resume keeps the session Paused so the user can retry or Stop. Active sessions prevent deep sleep.
+
+#### Tracking Auto-Stop
+
+The orchestrator owns the session's optional `_tracking_stop_ms` deadline.
+Start defaults to no deadline. A duration from 1 to 1440 minutes sets it relative
+to session creation; a duration update replaces it relative to the time the
+command is applied. Zero cancels auto-stop without ending the session. Updates
+require Recording or Paused and do not create a new route or change its cadence.
+
+The deadline uses `RTOS::get_retained_time_ms()`, so GPS/UTC corrections do not
+move it. Pausing leaves the deadline running. `compute_queue_timeout_ms()`
+includes the remaining time; `check_timers()` checks expiry after the watchdog
+and before the Tracking Status lifecycle. Expiry uses the normal stop path with
+`TrackingStopReason::Duration`, publishing a Status transition without a command
+result. This is serviced by the event loop, not a separate timer task.
+
+Stop and boot clear the deadline. Only the requested duration for a pending
+[GPS start reset](gps_service.md#starting-tracking-while-gps-sleeps) is carried
+through NVS; an existing session is never resumed by reboot. The
+[UI manager](ui_manager.md#tracking-duration) owns picker and label behavior;
+the [BLE reference](../go_ble_client.md#tracking-duration) owns command validation
+and notifications. Local HTTP has no tracking-duration interface.
 
 #### Tracking Timing Helpers
 
@@ -598,6 +630,38 @@ and provisioning handoff respect it. Manufacturing keeps the endpoint disabled
 and Wi-Fi power saving enabled regardless of this preference.
 See [Local Server](local_server.md).
 
+### Measurement Logging
+
+The saved `log_measurements` preference controls raw logging only while tracking
+is Idle. `on_sensor_data()` appends scheduled samples with UTC and the latest
+battery percentage; Refresh, Recording, and Paused samples are excluded. GPS
+and display corrections are not included. The chart cache remains independent.
+
+| Transition | Measurement Log Action |
+|---|---|
+| Cold boot | Finish the selected log; next append creates a new file |
+| Sleep wake with logging enabled | Resume the sequence from RTC when nonzero |
+| Logging preference changes | Finish the current log after successful settings persistence |
+| Tracking starts | Close before an optional GPS power reset and before opening the route writer |
+| Tracking stops | Clear the selected measurement sequence; next Idle append starts a new file |
+| Deep sleep | Close, then retain the sequence in `snapshot_state()` |
+| Shutdown | Close before power-off or charging-only reboot |
+
+Closing retains the selected sequence; finishing clears it. Neither deletes
+the file. File creation, rotation, resume recovery, and automatic deletion belong
+to [StorageService](storage_service.md#measurement-log-lifecycle).
+
+The timer-wake fast path in `GoApp` bypasses this event loop. It resumes the
+retained log, appends its acquired sample with freshly polled battery state,
+and closes before returning. `run_fast_path()` retains the resulting sequence,
+including rotation, before sleep or promotion. The existing measurement handoff
+avoids writing that sample a second time during interactive initialization.
+
+Append and sync failures are logged without a snackbar. They do not roll back
+the saved preference, prevent tracking start, or block sleep/shutdown. Buffered
+records may be lost after a failed sync; future eligible measurements still
+attempt logging. Route creation retains its own success/failure checks.
+
 ### update_back_led_indicator()
 
 Uses corrected PM2.5 for AQI or the unchanged CO2 reading, validating the selected
@@ -608,9 +672,14 @@ helper; callers preserve diagnostic ownership guards. See
 
 ### clear_data()
 
-Stops tracking if active, clears the temporary RTC-backed chart cache,
-deletes all persisted route files from NAND, refreshes BLE status when a
-client is connected, shows a snackbar, and returns success/failure.
+Stops tracking if active, ends BLE History to release download protection, then
+attempts measurement-log deletion, chart-cache cleanup, and route deletion.
+Each cleanup is attempted even if an earlier one failed. Successful deletions
+are not rolled back. The result and snackbar indicate success only when both
+file groups were cleared. BLE status is refreshed when connected.
+
+The logging preference is unchanged, so subsequent scheduled Idle samples can
+create logs again. Sequence allocation is preserved across Clear Data.
 
 ### factory_reset()
 
@@ -623,6 +692,9 @@ clear measurement corrections; manufacturing-mode and serial-command resets
 retain them. Bond deletion is a safe no-op after Wi-Fi setup has torn down the Go
 BLE service. Callers reboot on success except the serial command path, which
 returns its result without rebooting.
+
+Data or bond cleanup failure returns failure before default settings are
+activated. Earlier deletions and Wi-Fi credential removal are not rolled back.
 
 ### shutdown(reason)
 
@@ -645,7 +717,8 @@ and charging-only boot have their own shutdown handling in `GoApp`.
    `Screen::ShutdownUser` for user-initiated long-press
 4. Queue the shutdown frame with `update_display(wait=true)` and
    `DisplayService::flush()` so the e-paper paint is complete before continuing
-5. Persist state: stop tracking if active, backup chart cache
+5. Persist state: stop tracking if active, back up chart cache, and flush/close
+   the measurement log
 6. Isolate the PM bus with `set_pm_power(false)` and stop the GPS worker without
    sending sleep
 7. Slow down before power cut (`SHUTDOWN_POWER_OFF_SETTLE_MS`, 500 ms) so the
@@ -654,6 +727,9 @@ and charging-only boot have their own shutdown handling in `GoApp`.
    and calls `PowerService::reboot()` for a timer-woken charging-only boot.
    Battery-only user shutdown and protective shutdowns call
    `PowerService::shutdown()` for ship mode, with deep sleep as fallback.
+
+A measurement-log sync failure is logged and shutdown continues. Manufacturing
+shutdown also continues if its factory-reset attempt fails.
 
 EDV and high- or low-battery-temperature safety trips are detected by
 `poll_bms()` and signalled via `PowerSnapshot::ship_mode_request`. Invalid NTC
@@ -829,8 +905,9 @@ eligibility, quiescing, display updates, and reboot or resume.
 BLE retains the 2 s poll in `check_timers()` using `_last_ota_check_ms`. It runs
 with BLE initialized and an authenticated client or a latched `is_ble_active()`.
 The latch keeps a START-then-disconnect transfer from being stranded after
-authentication clears. An active transfer runs `run_ble()` after quiescing and
-painting.
+authentication clears. While tracking is Recording or Paused, the poll calls
+`discard_ble_start()` to silently clear a pending START without a response or
+interrupting tracking. Otherwise it runs `run_ble()` after quiescing and painting.
 
 Wi-Fi uses `WifiOtaAvailable` from cloud, which has finished its probe and
 already disarmed itself. `on_wifi_ota_available()` requires Wi-Fi service ownership, online,
@@ -1036,9 +1113,9 @@ sequenceDiagram
     O->>W: Stop BLE, sensors, GPS, and input
     Note over O,W: Sensor stop sleeps PM only when warm hold is false
     O->>D: Stop worker, then put panel to sleep
-    O->>S: Close route and back up chart cache
+    O->>S: Close measurement log and route, back up chart cache
     O->>W: Request interval sleep for inactive GPS
-    O->>P: Save app state, PM warm flag, and GPS deadline
+    O->>P: Save app state including log sequence, PM warm flag, and GPS deadline
     O->>P: Feed external watchdog
     O->>LP: Start periodic watchdog feed
     O->>P: Enter deep sleep
@@ -1099,7 +1176,8 @@ charger telemetry is owned by `PowerService`, not `SensorProducer`.
 The event wraps readings and `MeasurementOrigin` in `SensorEventData`.
 Both origins update the current display values, raw BLE readings, corrected
 local API snapshot, back LED indicator, and raw cloud snapshot. Only `Scheduled`
-results enter chart cache and route storage. A refresh does not trigger a
+results enter chart cache and, according to tracking state and the logging
+preference, route or measurement-log storage. A refresh does not trigger a
 cloud upload or change its timer.
 Sensor failures are immediately visible (display shows dashes) rather
 than masked by stale cached data.
@@ -1240,7 +1318,8 @@ measurement completes.
 ## Verification
 
 - [Orchestrator tests](../tests/go_orchestrator.tests.cpp) cover boot handoff,
-  lock/unlock, tracking transitions and storage failures, settings persistence,
+  lock/unlock, tracking transitions, countdown expiry while Recording or Paused,
+  silent restart snapshots, storage failures, settings persistence,
   provisioning, local API admission, OTA resume, display retries, and PM timing.
 - [Application tests](../tests/go_app.tests.cpp) cover boot-path selection and
   promotion into the orchestrator.

@@ -104,6 +104,12 @@ TouchLedIntensity led_last_touch_intensity = TouchLedIntensity::Off;
 bool led_touch_bright_seen = false;
 
 // --- StorageService ---
+int measurement_appends = 0;
+int measurement_closes = 0;
+int measurement_resumes = 0;
+bool measurement_sync_ok = true;
+bool measurements_cleared = false;
+MeasurementLogRecord last_measurement{};
 bool cache_measurement_called = false;
 MeasuresAGo last_cached_measurement{};
 std::vector<MeasuresAGo> cached_measurements;
@@ -113,7 +119,7 @@ uint32_t route_session_id = 0;
 bool route_point_appended = false;
 RoutePoint last_route_point{};
 bool route_ended = false;
-// Models the real _route_file != nullptr state.  Survives reset() so that
+// Models the real is_route_active() state.  Survives reset() so that
 // end_route() after reset() still behaves like the real implementation.
 bool route_file_open = false;
 bool cache_backed_up = false;
@@ -159,6 +165,7 @@ uint32_t ble_notify_charging_status_count = 0;
 bool ble_notify_disconnect_called = false;
 uint32_t ble_notify_disconnect_count = 0;
 BleDiscReason ble_last_disc_reason = BleDiscReason::User;
+TrackingStopReason ble_stop_reason = TrackingStopReason::None;
 bool ble_last_status_tracking = false;
 uint32_t ble_last_status_session = 0;
 bool ble_update_config_called = false;
@@ -173,6 +180,9 @@ bool ble_delete_all_bonds_called = false;
 bool ble_delete_all_bonds_result = true;
 bool ble_disconnect_observer_set = false; ///< last set_disconnect_observer() arg was non-null
 uint32_t ble_disconnect_observer_set_count = 0;
+uint32_t ble_measurement_list_after = UINT32_MAX;
+uint32_t ble_measurement_start = 0;
+uint32_t ble_measurement_delete = 0;
 bool ble_history_list_called = false;
 bool ble_history_start_called = false;
 uint32_t ble_history_start_session = 0;
@@ -240,6 +250,7 @@ bool ota_teardown_ble_called = false;
 uint32_t ota_teardown_ble_count = 0;
 bool ota_handle_disconnect_called = false;
 bool ota_is_ble_active = false;
+uint32_t ota_discard_ble_start_count = 0;
 uint32_t ota_run_ble_count = 0;
 OtaStatus ota_run_ble_result = OtaStatus::Ok;
 uint32_t ota_run_wifi_count = 0;
@@ -282,6 +293,10 @@ bool ble_connectable = true;
 std::vector<std::string> connectivity_calls;
 
 void reset() {
+  measurement_appends = measurement_closes = measurement_resumes = 0;
+  measurement_sync_ok = true;
+  measurements_cleared = false;
+  last_measurement = {};
   cloud_stop_ready = true;
   cloud_request_stop_count = 0;
   wifi_suspend_ready = true;
@@ -407,6 +422,8 @@ void reset() {
   ble_delete_all_bonds_result = true;
   ble_disconnect_observer_set = false;
   ble_disconnect_observer_set_count = 0;
+  ble_measurement_list_after = UINT32_MAX;
+  ble_measurement_start = ble_measurement_delete = 0;
   ble_history_list_called = false;
   ble_history_start_called = false;
   ble_history_start_session = 0;
@@ -471,6 +488,7 @@ void reset() {
   ota_teardown_ble_count = 0;
   ota_handle_disconnect_called = false;
   ota_is_ble_active = false;
+  ota_discard_ble_start_count = 0;
   ota_run_ble_count = 0;
   ota_run_ble_result = OtaStatus::Ok;
   ota_run_wifi_count = 0;
@@ -735,7 +753,7 @@ bool StorageService::append_route_point(const RoutePoint &point) {
 
 bool StorageService::end_route() {
   if (!test_spy::route_file_open) {
-    return true; // no-op, same as real end_route() when _route_file == nullptr
+    return true; // no-op, same as real end_route() when no route writer is active
   }
   test_spy::route_file_open = false;
   test_spy::route_ended = true;
@@ -954,6 +972,7 @@ void BleService::update_status(const PowerSnapshot & /*power*/, const GpsData & 
                                uint32_t session_id, TrackingState tracking_state) {
   test_spy::ble_tracking_state = tracking_state;
   test_spy::ble_update_status_called = true;
+  test_spy::ble_stop_reason = _stop_reason;
   test_spy::ble_last_status_tracking = tracking_session_active(tracking_state);
   test_spy::ble_last_status_session = session_id;
 }
@@ -963,6 +982,7 @@ void BleService::notify_tracking_status(const PowerSnapshot & /*power*/, const G
   test_spy::ble_tracking_state = tracking_state;
   test_spy::ble_notify_tracking_status_called = true;
   ++test_spy::ble_notify_tracking_status_count;
+  test_spy::ble_stop_reason = _stop_reason;
   test_spy::ble_last_status_tracking = tracking_session_active(tracking_state);
   test_spy::ble_last_status_session = session_id;
 }
@@ -1026,7 +1046,11 @@ void BleService::handle_history_fill(const uint32_t * /*indices*/, size_t /*coun
   test_spy::ble_history_fill_called = true;
 }
 
-void BleService::handle_history_end() { test_spy::ble_history_end_called = true; }
+void BleService::handle_history_end() {
+  test_spy::ble_history_end_called = true;
+  _export_active = false;
+  _storage.release_measurement_log();
+}
 
 void BleService::handle_history_delete(uint32_t session_id) {
   test_spy::ble_history_delete_called = true;
@@ -1321,6 +1345,11 @@ void OtaService::handle_disconnect() { test_spy::ota_handle_disconnect_called = 
 
 bool OtaService::is_ble_active() const { return test_spy::ota_is_ble_active; }
 
+void OtaService::discard_ble_start() {
+  ++test_spy::ota_discard_ble_start_count;
+  test_spy::ota_is_ble_active = false;
+}
+
 OtaStatus OtaService::run_ble() {
   ++test_spy::ota_run_ble_count;
   return test_spy::ota_run_ble_result;
@@ -1558,4 +1587,42 @@ bool WifiService::resume_station(const WifiStaticIpConfig *ip, const char *saved
   test_spy::connectivity_calls.push_back("wifi_resume");
   connect_with_saved_credentials(ip);
   return true;
+}
+
+// Persistent measurement logging service boundary.
+bool StorageService::append_measurement(const MeasurementLogRecord &record) {
+  ++test_spy::measurement_appends;
+  test_spy::last_measurement = record;
+  if (_log_sequence == 0) {
+    _log_sequence = 1;
+  }
+  return true;
+}
+bool StorageService::close_measurements() {
+  ++test_spy::measurement_closes;
+  return test_spy::measurement_sync_ok;
+}
+bool StorageService::resume_measurements(uint32_t sequence) {
+  ++test_spy::measurement_resumes;
+  _log_sequence = sequence;
+  return true;
+}
+bool StorageService::finish_measurements() {
+  _log_sequence = 0;
+  return close_measurements();
+}
+bool StorageService::clear_measurements() {
+  test_spy::measurements_cleared = true;
+  _log_sequence = 0;
+  return test_spy::measurement_sync_ok;
+}
+
+void BleService::handle_measurement_list(uint32_t after) {
+  test_spy::ble_measurement_list_after = after;
+}
+void BleService::handle_measurement_start(uint32_t sequence) {
+  test_spy::ble_measurement_start = sequence;
+}
+void BleService::handle_measurement_delete(uint32_t sequence) {
+  test_spy::ble_measurement_delete = sequence;
 }

@@ -226,6 +226,8 @@ extern bool ota_teardown_ble_called;
 extern uint32_t ota_teardown_ble_count;
 extern bool ota_handle_disconnect_called;
 extern bool ota_is_ble_active;
+extern uint32_t ota_discard_ble_start_count;
+extern TrackingStopReason ble_stop_reason;
 extern uint32_t ota_run_ble_count;
 extern OtaStatus ota_run_ble_result;
 extern uint32_t ota_run_wifi_count;
@@ -288,6 +290,8 @@ public:
   IMPLEMENT_MOCK2(set_string);
   IMPLEMENT_MOCK2(get_float);
   IMPLEMENT_MOCK2(set_float);
+  IMPLEMENT_MOCK3(get_blob);
+  IMPLEMENT_MOCK3(set_blob);
   IMPLEMENT_MOCK1(erase);
   IMPLEMENT_MOCK0(commit);
 };
@@ -709,7 +713,14 @@ public:
   static uint16_t accel_magnitude_mg(const Orchestrator &o) { return o._accel_magnitude_mg; }
   static void lock(Orchestrator &o) { o.lock(); }
   static void unlock(Orchestrator &o) { o.unlock(); }
-  static bool start_tracking(Orchestrator &o) { return o.start_tracking(); }
+  static bool start_tracking(Orchestrator &o, uint16_t minutes = 0) {
+    return o.start_tracking(minutes);
+  }
+  static bool set_duration(Orchestrator &o, uint16_t minutes) {
+    return o.set_tracking_duration(minutes);
+  }
+  static uint64_t tracking_deadline(const Orchestrator &o) { return o._tracking_stop_ms; }
+  static void check_deadline(Orchestrator &o) { o.check_tracking_deadline(); }
   static bool pause_tracking(Orchestrator &o) { return o.pause_tracking(); }
   static bool resume_tracking(Orchestrator &o) { return o.resume_tracking(); }
   static TrackingState tracking_state(const Orchestrator &o) { return o._tracking_state; }
@@ -870,6 +881,9 @@ struct TestFixture {
   std::unique_ptr<trompeloeil::expectation> _exp_delay;
   std::unique_ptr<trompeloeil::expectation> _exp_get_float;
   std::unique_ptr<trompeloeil::expectation> _exp_set_float;
+  std::unique_ptr<trompeloeil::expectation> _exp_get_readings;
+  std::unique_ptr<trompeloeil::expectation> _exp_set_readings;
+  std::unique_ptr<trompeloeil::expectation> _exp_erase_readings;
 
   explicit TestFixture(AccelSensor *accel_sensor = nullptr, BoardVariant variant = BoardVariant::V1)
       : event_queue(mock_rtos.queue_create_impl(EVENT_QUEUE_DEPTH, sizeof(Event))),
@@ -906,6 +920,17 @@ struct TestFixture {
     reboot_count = 0;
     during_reboot = nullptr;
     RTOS::set_instance(&mock_rtos);
+    _exp_get_readings =
+        NAMED_ALLOW_CALL(mock_config, get_blob(trompeloeil::_, trompeloeil::_, trompeloeil::_))
+            .WITH(std::strcmp(_1, "trk_snap") == 0)
+            .RETURN(ConfigStoreResult::NOT_FOUND);
+    _exp_set_readings =
+        NAMED_ALLOW_CALL(mock_config, set_blob(trompeloeil::_, trompeloeil::_, trompeloeil::_))
+            .WITH(std::strcmp(_1, "trk_snap") == 0)
+            .RETURN(ConfigStoreResult::OK);
+    _exp_erase_readings = NAMED_ALLOW_CALL(mock_config, erase(trompeloeil::_))
+                              .WITH(std::strcmp(_1, "trk_snap") == 0)
+                              .RETURN(ConfigStoreResult::OK);
     _exp_time = NAMED_ALLOW_CALL(mock_rtos, get_time_ms_impl()).RETURN(0);
     _exp_delay = NAMED_ALLOW_CALL(mock_rtos, delay_ms_impl(trompeloeil::_));
     _exp_get_float = NAMED_ALLOW_CALL(mock_config, get_float(trompeloeil::_, trompeloeil::_))
@@ -1607,7 +1632,11 @@ TEST_CASE("init: failed route reopen synchronizes Idle after any early unlock re
     CHECK(std::string(values.list.rows[1].text) == "Start Tracking");
     f.ui_manager.handle_input(InputSource::TouchDown, InputType::ShortPress);
     const auto action = f.ui_manager.handle_input(InputSource::TouchEnter, InputType::ShortPress);
-    CHECK(action.action == UIAction::StartTracking);
+    CHECK(action.action == UIAction::None);
+    REQUIRE(f.ui_manager.current_screen() == Screen::SettingsChoice);
+    const auto start = f.ui_manager.handle_input(InputSource::TouchEnter, InputType::ShortPress);
+    CHECK(start.action == UIAction::StartTracking);
+    CHECK(start.duration_minutes == 0);
     CHECK(f.ui_manager.current_screen() == Screen::Home);
   }
 }
@@ -2415,7 +2444,7 @@ TEST_CASE("Tracking Status refresh: timer phase uses the clock after an earlier 
   CHECK(test_spy::bms_poll_count == polls_before + 1);
 }
 
-TEST_CASE("Tracking Status refresh: late OTA override is observed before a due periodic frame",
+TEST_CASE("Tracking Status refresh continues after ignoring OTA during tracking",
           "[Orchestrator][tracking][status][refresh]") {
   TestFixture f;
   f.settings.tracking_interval_seconds = 3600;
@@ -2432,14 +2461,16 @@ TEST_CASE("Tracking Status refresh: late OTA override is observed before a due p
   test_spy::session_point_count_query_count = 0;
   test_spy::retained_time_read_count = 0;
   A::check_timers(orch);
-  CHECK(test_spy::ota_run_ble_count == 1);
-  CHECK(reboot_count == 1);
-  CHECK(DisplayService::spy_update_count == attempts + 2); // Updating, then Restarting.
-  CHECK(DisplayService::spy_last_screen == Screen::Info);
-  CHECK_FALSE(A::tracking_status_refresh_armed(orch));
-  CHECK(A::last_input_ms(orch) == now_ms);
-  CHECK(test_spy::session_point_count_query_count == 0);
-  CHECK(test_spy::retained_time_read_count == 0);
+  CHECK(test_spy::ota_run_ble_count == 0);
+  CHECK(test_spy::ota_discard_ble_start_count == 1);
+  CHECK_FALSE(test_spy::ota_is_ble_active);
+  CHECK(reboot_count == 0);
+  CHECK(DisplayService::spy_update_count == attempts + 1);
+  CHECK(DisplayService::spy_last_screen == Screen::TrackingStatus);
+  CHECK(A::tracking_status_refresh_armed(orch));
+  CHECK(A::last_input_ms(orch) == 0);
+  CHECK(test_spy::session_point_count_query_count == 1);
+  CHECK(test_spy::retained_time_read_count == 1);
 }
 
 TEST_CASE("Tracking Status: external transitions reliably paint and preserve view and cursor",
@@ -14519,10 +14550,17 @@ TEST_CASE("Tracking restarts GPS above one minute on battery or USB",
   f.stub_bms.on_reset = [&] {
     CHECK(pending);
     CHECK(committed);
-    CHECK(test_spy::cache_backed_up);
+    CHECK_FALSE(test_spy::cache_backed_up);
     CHECK_FALSE(test_spy::route_started);
     CHECK(test_spy::gps_stopped);
-    CHECK(DisplayService::spy_update_count == display_updates);
+    CHECK(DisplayService::spy_update_count == display_updates + 1);
+    CHECK(DisplayService::spy_last_screen == Screen::Home);
+    CHECK(DisplayService::spy_last_update_wait);
+    CHECK(DisplayService::spy_flush_count > 0);
+    const auto values = f.ui_manager.build_values(A::build_context(orch));
+    REQUIRE(values.snackbar_text != nullptr);
+    CHECK(std::string(values.snackbar_text) == "Starting tracking...");
+    CHECK(f.ui_manager.snackbar_persistent());
     CHECK(test_spy::buzzer_play_count == 0);
     throw PowerCut{};
   };
@@ -14579,6 +14617,17 @@ TEST_CASE("Tracking restart persistence failures do not issue an unsafe reset",
         .WITH(std::strcmp(_1, "trk_start") == 0)
         .RETURN(ConfigStoreResult::ERROR);
     ALLOW_CALL(f.mock_config, set_bool(trompeloeil::_, false))
+        .WITH(std::strcmp(_1, "trk_start") == 0)
+        .RETURN(ConfigStoreResult::OK);
+    ALLOW_CALL(f.mock_config, commit()).RETURN(ConfigStoreResult::OK);
+    CHECK(A::start_tracking(orch));
+    CHECK(f.stub_bms.reset_requests == 0);
+  }
+  SECTION("snapshot write fails") {
+    ALLOW_CALL(f.mock_config, set_blob(trompeloeil::_, trompeloeil::_, trompeloeil::_))
+        .WITH(std::strcmp(_1, "trk_snap") == 0)
+        .RETURN(ConfigStoreResult::ERROR);
+    REQUIRE_CALL(f.mock_config, set_bool(trompeloeil::_, false))
         .WITH(std::strcmp(_1, "trk_start") == 0)
         .RETURN(ConfigStoreResult::OK);
     ALLOW_CALL(f.mock_config, commit()).RETURN(ConfigStoreResult::OK);
@@ -14645,9 +14694,99 @@ TEST_CASE("Silent tracking boot consumes intent before starting one new session"
   CHECK_FALSE(A::boot_splash_active(orch));
   CHECK(test_spy::buzzer_play_count == 0);
   CHECK(DisplayService::spy_update_count ==
-        display_updates + (test_spy::create_route_result ? 0 : 1));
+        display_updates + (test_spy::create_route_result ? 1 : 2));
   CHECK(f.stub_bms.reset_requests == 0);
   CHECK(test_spy::wifi_resume_count == 0);
+}
+
+TEST_CASE("Silent tracking restart restores displayed readings before the first measurement",
+          "[Orchestrator][gps_restart][display]") {
+  TrackingStartSnapshot saved{};
+  bool snapshot_saved = false;
+  bool snapshot_erased = false;
+  {
+    TestFixture f;
+    auto orch = f.make_orchestrator();
+    MeasuresAGo sample{};
+    sample.co2.co2 = 654;
+    sample.pm_a.pm_25 = 12.5f;
+    sample.temp_hum_a.temperature = 23.25f;
+    sample.temp_hum_a.humidity = 48.0f;
+    sample.tvoc_nox.tvoc_index = 55;
+    sample.tvoc_nox.nox_index = 3;
+    sample.pressure.pressure = 1005.0f;
+    sample.pressure.altitude = 80.0f;
+    A::on_sensor_data(orch, sample);
+    test_spy::gps_remaining_ms = 300000;
+    REQUIRE_CALL(f.mock_config, set_blob(trompeloeil::_, trompeloeil::_, sizeof(saved)))
+        .WITH(std::strcmp(_1, "trk_snap") == 0)
+        .LR_SIDE_EFFECT(std::memcpy(&saved, _2, sizeof(saved)); snapshot_saved = true)
+        .RETURN(ConfigStoreResult::OK);
+    REQUIRE_CALL(f.mock_config, set_bool(trompeloeil::_, true))
+        .WITH(std::strcmp(_1, "trk_start") == 0)
+        .LR_SIDE_EFFECT(CHECK(snapshot_saved))
+        .RETURN(ConfigStoreResult::OK);
+    REQUIRE_CALL(f.mock_config, commit()).RETURN(ConfigStoreResult::OK);
+    struct PowerCut {};
+    f.stub_bms.on_reset = [] { throw PowerCut{}; };
+    REQUIRE_THROWS_AS(A::start_tracking(orch, 30), PowerCut);
+    CHECK(saved.co2_ppm == sample.co2.co2);
+    CHECK(saved.pm25_ugm3 == sample.pm_a.pm_25);
+    CHECK(saved.duration_minutes == 30);
+  }
+
+  TestFixture f;
+  f.settings.onboarding_done = true;
+  auto orch = f.make_orchestrator();
+  REQUIRE_CALL(f.mock_config, get_blob(trompeloeil::_, trompeloeil::_, sizeof(saved)))
+      .WITH(std::strcmp(_1, "trk_snap") == 0)
+      .LR_SIDE_EFFECT(std::memcpy(_2, &saved, sizeof(saved)))
+      .RETURN(ConfigStoreResult::OK);
+  REQUIRE_CALL(f.mock_config, set_bool(trompeloeil::_, false))
+      .WITH(std::strcmp(_1, "trk_start") == 0)
+      .RETURN(ConfigStoreResult::OK);
+  REQUIRE_CALL(f.mock_config, erase(trompeloeil::_))
+      .WITH(std::strcmp(_1, "trk_snap") == 0)
+      .LR_SIDE_EFFECT(snapshot_erased = true)
+      .RETURN(ConfigStoreResult::OK);
+  REQUIRE_CALL(f.mock_config, commit()).RETURN(ConfigStoreResult::OK);
+  BootHandoff handoff{};
+  handoff.tracking_restart = true;
+  handoff.initial_lock_state = LockState::Unlocked;
+  handoff.display_painted = true;
+  orch.init(WakeCause::PowerOn, handoff);
+
+  CHECK(snapshot_erased);
+  CHECK(A::tracking_state(orch) == TrackingState::Recording);
+  CHECK(A::tracking_deadline(orch) == 30 * TRACKING_MINUTE_MS);
+  CHECK_FALSE(A::first_measurement_done(orch));
+  CHECK(test_spy::measurement_requested);
+  CHECK(DisplayService::spy_update_count == 1);
+  CHECK(DisplayService::spy_last_screen == Screen::Home);
+  CHECK(DisplayService::spy_last_update_wait);
+  const auto values = f.ui_manager.build_values(A::build_context(orch));
+  CHECK(values.home.readings.co2_ppm == saved.co2_ppm);
+  CHECK(values.home.readings.pm25_ugm3 == saved.pm25_ugm3);
+  CHECK(values.home.readings.temperature_c == saved.temperature_c);
+  CHECK(values.home.readings.humidity_pct == saved.humidity_pct);
+  CHECK(values.home.readings.tvoc_index == saved.tvoc_index);
+  CHECK(values.home.readings.nox_index == saved.nox_index);
+  CHECK(values.home.readings.pressure_hpa == saved.pressure_hpa);
+  CHECK(values.home.readings.altitude_m == saved.altitude_m);
+  REQUIRE(values.snackbar_text != nullptr);
+  CHECK(std::string(values.snackbar_text) ==
+        "Tracking start = " + std::to_string(A::tracking_session_id(orch)));
+  CHECK_FALSE(f.ui_manager.snackbar_persistent());
+  CHECK_FALSE(A::raw_measures(orch).co2.is_valid());
+  CHECK_FALSE(A::raw_measures(orch).pm_a.is_pm_25_valid());
+  CHECK(test_spy::route_point_counts[A::tracking_session_id(orch)] == 0);
+
+  MeasuresAGo fresh{};
+  fresh.co2.co2 = 800;
+  A::on_sensor_data(orch, fresh);
+  CHECK(A::first_measurement_done(orch));
+  CHECK(A::corrected_measures(orch).co2.co2 == 800);
+  CHECK(test_spy::route_point_counts[A::tracking_session_id(orch)] == 1);
 }
 
 TEST_CASE("local interval updates preserve the other preference across tracking states",
@@ -14724,6 +14863,7 @@ TEST_CASE("BLE preference activation publishes to UI and HTTP only after persist
   SECTION("Idle interval") { candidate.idle_interval_seconds = 901; }
   SECTION("Tracking interval") { candidate.tracking_interval_seconds = 17; }
   SECTION("Wi-Fi preference retains the connected BLE owner") { candidate.wifi_enabled = true; }
+  SECTION("Measurement logging") { candidate.log_measurements = true; }
   test_spy::ble_connected = true;
   test_spy::ble_pending_config_len = 1;
   test_spy::ble_config_decode_result.op = BleConfigOp::Set;
@@ -14749,6 +14889,8 @@ TEST_CASE("BLE preference activation publishes to UI and HTTP only after persist
   CHECK(ui_settings.idle_interval_seconds == expected.idle_interval_seconds);
   CHECK(ui_settings.tracking_interval_seconds == expected.tracking_interval_seconds);
   CHECK(ui_settings.wifi_enabled == expected.wifi_enabled);
+  CHECK(ui_settings.log_measurements == expected.log_measurements);
+  CHECK(snapshot.log_measurements == expected.log_measurements);
   CHECK(test_spy::ble_notify_config_called == save_ok);
   CHECK(test_spy::wifi_resume_count == 0);
 }
@@ -14903,4 +15045,419 @@ TEST_CASE("Cold boot saved-network failure retains fallback-to-sleep behavior",
   CHECK(A::wifi_fallback(orch));
   CHECK_FALSE(test_spy::wifi_start_provisioning_called);
   CHECK(f.ui_manager.current_screen() != Screen::Provisioning);
+}
+
+namespace test_spy {
+extern int measurement_appends;
+extern int measurement_closes;
+extern bool measurements_cleared;
+extern MeasurementLogRecord last_measurement;
+} // namespace test_spy
+
+TEST_CASE("Measurement logging records raw Idle samples and suspends throughout tracking",
+          "[Orchestrator][logs]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  auto orch = f.make_orchestrator();
+  MeasuresAGo raw{};
+  raw.pm_a.pm_25 = 12.5f;
+  raw.temp_hum_a.temperature = 23;
+  A::on_sensor_data(orch, raw);
+  CHECK(test_spy::measurement_appends == 1);
+  CHECK(test_spy::last_measurement.sensors.pm_a.pm_25 == raw.pm_a.pm_25);
+  CHECK(test_spy::last_measurement.sensors.temp_hum_a.humidity == MeasuresInvalid::HUMIDITY);
+  REQUIRE(A::start_tracking(orch));
+  CHECK(test_spy::measurement_closes > 0);
+  A::on_sensor_data(orch, raw);
+  CHECK(test_spy::measurement_appends == 1);
+  A::pause_tracking(orch);
+  A::on_sensor_data(orch, raw);
+  CHECK(test_spy::measurement_appends == 1);
+  CHECK(A::settings(orch).log_measurements);
+  A::stop_tracking(orch);
+  A::on_sensor_data(orch, raw);
+  CHECK(test_spy::measurement_appends == 2);
+  CHECK(test_spy::cache_measurement_called);
+  REQUIRE(A::clear_data(orch));
+  CHECK(test_spy::measurements_cleared);
+}
+
+TEST_CASE("Logging setting activates only after persistence and disable preserves files",
+          "[Orchestrator][logs]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  auto orch = f.make_orchestrator();
+  GoSettings candidate = f.settings;
+  candidate.log_measurements = false;
+  f.ui_manager.sync_settings(candidate);
+  ALLOW_CALL(f.mock_config, set_int(trompeloeil::_, trompeloeil::_)).RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, set_bool(trompeloeil::_, trompeloeil::_)).RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, set_string(trompeloeil::_, trompeloeil::_))
+      .RETURN(ConfigStoreResult::OK);
+  bool saved = true;
+  SECTION("success") {}
+  SECTION("persistence failure") { saved = false; }
+  REQUIRE_CALL(f.mock_config, commit())
+      .RETURN(saved ? ConfigStoreResult::OK : ConfigStoreResult::ERROR);
+  A::apply_settings_change(orch);
+  CHECK(A::settings(orch).log_measurements == !saved);
+  CHECK_FALSE(test_spy::measurements_cleared);
+  CHECK(test_spy::measurement_closes == (saved ? 1 : 0));
+  A::on_sensor_data(orch, MeasuresAGo{});
+  CHECK(test_spy::measurement_appends == (saved ? 0 : 1));
+}
+
+TEST_CASE("Logging ignores refresh and retains an unopened log through sleep",
+          "[Orchestrator][logs]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  auto orch = f.make_orchestrator();
+  Event refresh{};
+  refresh.type = EventType::SensorDataReady;
+  refresh.sensor_data.origin = MeasurementOrigin::Refresh;
+  A::dispatch(orch, refresh);
+  CHECK(test_spy::measurement_appends == 0);
+  REQUIRE(f.storage_service.finish_measurements());
+  const auto state = A::snapshot_state(orch);
+  CHECK(state.measurement_log_sequence == 0);
+  A::settings(orch).log_measurements = false;
+  A::on_sensor_data(orch, MeasuresAGo{});
+  CHECK(test_spy::measurement_appends == 0);
+  CHECK(test_spy::cache_measurement_called);
+}
+
+TEST_CASE("HTTP logging activates one preference after persistence across tracking states",
+          "[Orchestrator][logs][local-api]") {
+  const auto tracking =
+      GENERATE(TrackingState::Idle, TrackingState::Recording, TrackingState::Paused);
+  const bool saved = GENERATE(false, true);
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  A::set_tracking_state(orch, tracking);
+  ALLOW_CALL(f.mock_config, set_int(trompeloeil::_, trompeloeil::_)).RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, set_bool(trompeloeil::_, trompeloeil::_)).RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, set_string(trompeloeil::_, trompeloeil::_))
+      .RETURN(ConfigStoreResult::OK);
+  REQUIRE_CALL(f.mock_config, commit())
+      .RETURN(saved ? ConfigStoreResult::OK : ConfigStoreResult::ERROR);
+  f.local_api.set_access(ConfigAccess::ReadWrite);
+  LocalServerConfig partial;
+  partial.log_measurements = true;
+  REQUIRE(f.local_api.submit_config(partial).status == ConfigSubmitStatus::Accepted);
+  CHECK_FALSE(A::settings(orch).log_measurements);
+  dispatch_next_local_request(f, orch);
+  CHECK(A::settings(orch).log_measurements == saved);
+  CHECK(f.local_api.get_config().log_measurements == saved);
+  GoSettings ui;
+  f.ui_manager.apply_to_settings(ui);
+  CHECK(ui.log_measurements == saved);
+  CHECK(ui.idle_interval_seconds == f.settings.idle_interval_seconds);
+  CHECK(ui.tracking_interval_seconds == f.settings.tracking_interval_seconds);
+  A::on_sensor_data(orch, MeasuresAGo{});
+  CHECK(test_spy::measurement_appends == (saved && tracking == TrackingState::Idle ? 1 : 0));
+}
+
+namespace test_spy {
+extern uint32_t ble_measurement_list_after;
+extern uint32_t ble_measurement_start;
+extern uint32_t ble_measurement_delete;
+} // namespace test_spy
+
+TEST_CASE("Measurement History commands dispatch independently of tracking identifiers",
+          "[Orchestrator][logs][ble]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  REQUIRE(A::start_tracking(orch));
+  const auto session = A::tracking_session_id(orch);
+  test_spy::ble_pending_history_len = 1;
+  test_spy::ble_history_decode_result.measurement_log = true;
+  test_spy::ble_history_decode_result.after = 7;
+  test_spy::ble_history_decode_result.session_id = session;
+  Event event{};
+  event.type = EventType::BleHistoryWrite;
+  test_spy::ble_history_decode_result.op = BleHistoryOp::List;
+  A::dispatch(orch, event);
+  CHECK(test_spy::ble_measurement_list_after == 7);
+  CHECK_FALSE(test_spy::ble_history_list_called);
+  test_spy::ble_history_decode_result.op = BleHistoryOp::Start;
+  A::dispatch(orch, event);
+  CHECK(test_spy::ble_measurement_start == session);
+  CHECK_FALSE(test_spy::ble_history_start_called);
+  test_spy::ble_history_decode_result.op = BleHistoryOp::Delete;
+  A::dispatch(orch, event);
+  CHECK(test_spy::ble_measurement_delete == session);
+  CHECK_FALSE(test_spy::ble_history_delete_called);
+  CHECK_FALSE(test_spy::ble_notify_history_error_called);
+  CHECK(A::tracking_state(orch) == TrackingState::Recording);
+}
+
+TEST_CASE("Clear Data and disconnect release the History export", "[Orchestrator][logs][ble]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  BleServiceTestAccess::exporting(f.ble_service, true);
+  SECTION("Clear Data") {
+    REQUIRE(A::clear_data(orch));
+    CHECK(test_spy::measurements_cleared);
+  }
+  SECTION("disconnect") {
+    test_spy::ble_connected = false;
+    Event event{};
+    event.type = EventType::BleDisconnected;
+    A::dispatch(orch, event);
+  }
+  CHECK(test_spy::ble_history_end_called);
+  CHECK_FALSE(f.ble_service.export_active());
+}
+
+namespace test_spy {
+extern bool measurement_sync_ok;
+}
+
+TEST_CASE("Measurement log sync failures do not block tracking or its GPS restart",
+          "[Orchestrator][logs]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  auto orch = f.make_orchestrator();
+  test_spy::measurement_sync_ok = false;
+  bool restart = false;
+  SECTION("direct tracking start") { test_spy::gps_remaining_ms = 0; }
+  SECTION("GPS restart attempt") {
+    test_spy::gps_remaining_ms = GPS_RESET_THRESHOLD_MS + 1;
+    restart = true;
+  }
+  ALLOW_CALL(f.mock_config, set_bool(trompeloeil::_, trompeloeil::_))
+      .WITH(std::strcmp(_1, "trk_start") == 0)
+      .RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, commit()).RETURN(ConfigStoreResult::OK);
+  REQUIRE(A::start_tracking(orch));
+  CHECK(test_spy::measurement_closes > 0);
+  CHECK(f.stub_bms.reset_requests == (restart ? 1 : 0));
+  CHECK(test_spy::route_started);
+  CHECK(A::tracking_state(orch) == TrackingState::Recording);
+}
+
+TEST_CASE("Tracking duration expires once in Recording or Paused across millisecond wrap",
+          "[Orchestrator][duration]") {
+  for (bool paused : {false, true}) {
+    TestFixture f;
+    auto orch = f.make_orchestrator();
+    f.mock_rtos.retained_time_ms = uint64_t(UINT32_MAX) - 30000;
+    REQUIRE(A::start_tracking(orch, 1));
+    const auto deadline = A::tracking_deadline(orch);
+    CHECK(deadline == f.mock_rtos.retained_time_ms + 60000);
+    if (paused) {
+      REQUIRE(A::pause_tracking(orch));
+    }
+    f.mock_rtos.retained_time_ms = deadline - 1;
+    A::check_deadline(orch);
+    REQUIRE(A::tracking_active(orch));
+    CHECK(A::build_context(orch).tracking_remaining_minutes == 1);
+    CHECK(A::compute_queue_timeout_ms(orch) <= 1);
+    RTOS::set_system_time_from_epoch(100); // Wall time cannot move the deadline.
+    f.mock_rtos.retained_time_ms = deadline + 5000;
+    A::check_timers(orch);
+    CHECK(A::tracking_state(orch) == TrackingState::Idle);
+    CHECK(A::tracking_deadline(orch) == 0);
+    CHECK(test_spy::ble_stop_reason == TrackingStopReason::Duration);
+    const auto notifications = test_spy::ble_notify_tracking_status_count;
+    A::check_timers(orch);
+    CHECK(test_spy::ble_notify_tracking_status_count == notifications);
+    REQUIRE(A::start_tracking(orch));
+    CHECK(A::tracking_deadline(orch) == 0);
+    CHECK(test_spy::ble_stop_reason == TrackingStopReason::None);
+  }
+}
+
+TEST_CASE("Tracking duration replacement cancellation and failed admission preserve session",
+          "[Orchestrator][duration]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  CHECK_FALSE(A::set_duration(orch, 1));
+  test_spy::create_route_result = false;
+  CHECK_FALSE(A::start_tracking(orch, 30));
+  CHECK(A::tracking_deadline(orch) == 0);
+  test_spy::create_route_result = true;
+  REQUIRE(A::start_tracking(orch, 60));
+  f.mock_rtos.retained_time_ms = 40 * TRACKING_MINUTE_MS;
+  REQUIRE(A::set_duration(orch, 30));
+  const auto deadline = A::tracking_deadline(orch);
+  CHECK(deadline == 70 * TRACKING_MINUTE_MS);
+  CHECK_FALSE(A::start_tracking(orch, 1));
+  CHECK_FALSE(A::set_duration(orch, 1441));
+  REQUIRE(A::pause_tracking(orch));
+  test_spy::resume_route_result = false;
+  CHECK_FALSE(A::resume_tracking(orch));
+  CHECK(A::tracking_state(orch) == TrackingState::Paused);
+  CHECK(A::tracking_deadline(orch) == deadline);
+  test_spy::resume_route_result = true;
+  REQUIRE(A::resume_tracking(orch));
+  CHECK(A::tracking_deadline(orch) == deadline);
+  REQUIRE(A::set_duration(orch, 0));
+  f.mock_rtos.retained_time_ms = deadline + 1;
+  A::check_timers(orch);
+  CHECK(A::tracking_active(orch));
+  REQUIRE(A::set_duration(orch, 1));
+  A::stop_tracking(orch);
+  CHECK(A::tracking_deadline(orch) == 0);
+  CHECK(test_spy::ble_stop_reason == TrackingStopReason::User);
+  test_spy::create_route_result = false;
+  CHECK_FALSE(A::start_tracking(orch, 1));
+  CHECK(test_spy::ble_stop_reason == TrackingStopReason::User);
+}
+
+TEST_CASE("Tracking duration BLE commands reject invalid requests without changing countdown",
+          "[Orchestrator][duration][ble]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  auto &request = test_spy::ble_config_decode_result;
+  test_spy::ble_pending_config_len = 1;
+  request.op = BleConfigOp::Command;
+  request.cmd = BleCommand::SetTrackingDuration;
+  request.duration_minutes = 30;
+  Event event{};
+  event.type = EventType::BleConfigWrite;
+  A::dispatch(orch, event);
+  CHECK_FALSE(test_spy::ble_last_command_success);
+  CHECK(std::string(test_spy::ble_last_command_error) == "not_tracking");
+  request.cmd = BleCommand::StartTracking;
+  A::dispatch(orch, event);
+  REQUIRE(test_spy::ble_last_command_success);
+  CHECK(A::tracking_deadline(orch) == 30 * TRACKING_MINUTE_MS);
+  request.cmd = BleCommand::SetTrackingDuration;
+  request.duration_minutes = 0;
+  request.has_invalid_config_values = true;
+  A::dispatch(orch, event);
+  CHECK_FALSE(test_spy::ble_last_command_success);
+  CHECK(std::string(test_spy::ble_last_command_error) == "invalid_config_value");
+  CHECK(A::tracking_deadline(orch) == 30 * TRACKING_MINUTE_MS);
+  request.has_invalid_config_values = false;
+  A::dispatch(orch, event);
+  CHECK(test_spy::ble_last_command_success);
+  CHECK(A::tracking_deadline(orch) == 0);
+}
+
+TEST_CASE("Tracking duration refreshes on menu input and expires through timer handling",
+          "[Orchestrator][duration][display]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  A::unlock(orch);
+  REQUIRE(A::start_tracking(orch, 2));
+  f.ui_manager.set_screen(Screen::TrackingMenu);
+  A::on_input(orch, {InputSource::TouchDown, InputType::ShortPress});
+  A::check_timers(orch);
+  const auto updates = DisplayService::spy_update_count;
+  CHECK(A::build_context(orch).tracking_remaining_minutes == 2);
+  f.mock_rtos.retained_time_ms = 59999;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates);
+  f.mock_rtos.retained_time_ms = 60000;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates);
+  A::on_input(orch, {InputSource::TouchDown, InputType::ShortPress});
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  CHECK(A::build_context(orch).tracking_remaining_minutes == 1);
+  const auto values = f.ui_manager.build_values(A::build_context(orch));
+  CHECK(std::string(values.list.rows[5].text) == "Stop in: 1m");
+  const auto session = A::tracking_session_id(orch);
+  f.mock_rtos.retained_time_ms = 120000;
+  Event event{};
+  event.type = EventType::SensorDataReady;
+  A::dispatch(orch, event);
+  CHECK(A::tracking_state(orch) == TrackingState::Recording);
+  CHECK(test_spy::route_point_counts[session] == 1);
+  A::check_timers(orch);
+  CHECK(A::tracking_state(orch) == TrackingState::Idle);
+  CHECK(test_spy::ble_stop_reason == TrackingStopReason::Duration);
+  A::dispatch(orch, event);
+  CHECK(test_spy::route_point_counts[session] == 1);
+}
+
+TEST_CASE("UI starts tracking only after duration selection",
+          "[Orchestrator][tracking][duration][input]") {
+  const uint16_t minutes = GENERATE(0, 30);
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  A::unlock(orch);
+  A::on_input(orch, {InputSource::TouchEnter, InputType::ShortPress});
+  open_ui_row(f, orch, "Start Tracking");
+  REQUIRE(f.ui_manager.current_screen() == Screen::SettingsChoice);
+  CHECK_FALSE(A::tracking_active(orch));
+  CHECK_FALSE(test_spy::route_started);
+  CHECK(A::tracking_deadline(orch) == 0);
+
+  f.mock_rtos.retained_time_ms = 5000;
+  A::check_timers(orch);
+  REQUIRE(f.ui_manager.current_screen() == Screen::SettingsChoice);
+  open_ui_row(f, orch, minutes == 0 ? "Off" : "30 min");
+  CHECK(A::tracking_state(orch) == TrackingState::Recording);
+  CHECK(f.ui_manager.current_screen() == Screen::Home);
+  CHECK(A::tracking_deadline(orch) == (minutes == 0 ? 0 : 5000 + minutes * TRACKING_MINUTE_MS));
+}
+
+TEST_CASE("UI tracking duration survives only the intentional GPS start handoff",
+          "[Orchestrator][duration][gps_restart]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  TrackingStartSnapshot saved{};
+  ALLOW_CALL(f.mock_config, set_blob(trompeloeil::_, trompeloeil::_, sizeof(saved)))
+      .WITH(std::strcmp(_1, "trk_snap") == 0)
+      .LR_SIDE_EFFECT(std::memcpy(&saved, _2, sizeof(saved)))
+      .RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, get_blob(trompeloeil::_, trompeloeil::_, sizeof(saved)))
+      .WITH(std::strcmp(_1, "trk_snap") == 0)
+      .LR_SIDE_EFFECT(std::memcpy(_2, &saved, sizeof(saved)))
+      .RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, set_bool(trompeloeil::_, trompeloeil::_)).RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, commit()).RETURN(ConfigStoreResult::OK);
+  test_spy::gps_remaining_ms = 300000;
+  struct Reset {};
+  f.stub_bms.on_reset = [&] { throw Reset{}; };
+  A::unlock(orch);
+  A::on_input(orch, {InputSource::TouchEnter, InputType::ShortPress});
+  open_ui_row(f, orch, "Start Tracking");
+  REQUIRE(f.ui_manager.current_screen() == Screen::SettingsChoice);
+  CHECK_FALSE(A::tracking_active(orch));
+  CHECK(f.stub_bms.reset_requests == 0);
+  REQUIRE_THROWS_AS(open_ui_row(f, orch, "30 min"), Reset);
+  CHECK(saved.duration_minutes == 30);
+  CHECK(A::tracking_deadline(orch) == 0);
+  f.mock_rtos.retained_time_ms = 5000;
+  BootHandoff handoff{};
+  handoff.tracking_restart = true;
+  handoff.initial_lock_state = LockState::Unlocked;
+  handoff.display_painted = true;
+  orch.init(WakeCause::PowerOn, handoff);
+  CHECK(A::tracking_deadline(orch) == 5000 + 30 * TRACKING_MINUTE_MS);
+  handoff.tracking_restart = false;
+  orch.init(WakeCause::PowerOn, handoff);
+  CHECK_FALSE(A::tracking_active(orch));
+  CHECK(A::tracking_deadline(orch) == 0);
+}
+
+TEST_CASE("OTA is ignored in Recording and Paused without interrupting the session",
+          "[Orchestrator][duration][ota]") {
+  for (bool paused : {false, true}) {
+    TestFixture f;
+    auto orch = f.make_orchestrator();
+    REQUIRE(A::start_tracking(orch, 30));
+    if (paused)
+      REQUIRE(A::pause_tracking(orch));
+    const auto deadline = A::tracking_deadline(orch);
+    const auto state = A::tracking_state(orch);
+    test_spy::ble_initialized = true;
+    test_spy::ota_is_ble_active = true;
+    ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).RETURN(5000);
+    A::check_timers(orch);
+    CHECK(test_spy::ota_run_ble_count == 0);
+    CHECK(test_spy::ota_discard_ble_start_count == 1);
+    CHECK_FALSE(test_spy::ota_is_ble_active);
+    CHECK_FALSE(A::sensitive_services_paused(orch));
+    CHECK_FALSE(A::ota_committed(orch));
+    CHECK(A::tracking_state(orch) == state);
+    CHECK(A::tracking_deadline(orch) == deadline);
+    Event event{};
+    event.type = EventType::WifiOtaAvailable;
+    A::dispatch(orch, event);
+    CHECK(test_spy::ota_run_wifi_count == 0);
+  }
 }

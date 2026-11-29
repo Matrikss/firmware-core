@@ -76,26 +76,32 @@ payload is shown as a decoded CBOR value (or a hex dump for binary data):
 DEBUG ago_ble_test:conftest.py WRITE Config   {'op': 'set', 'temp_f': True}
 DEBUG ago_ble_test:conftest.py NOTIFY Config   {'type': 'config', 'temp_f': True, ...}
 DEBUG ago_ble_test:conftest.py READ   Status   {'bat_pct': 87, 'used_kb': 8192, ...}
-DEBUG ago_ble_test:conftest.py NOTIFY History  <binary pts=1 idx=2>
+DEBUG ago_ble_test:conftest.py NOTIFY History  <binary idx=2 record_bytes=56>
 ```
 
 ## Device Side Effects
 
 The BLE suite has **no opt-in gates** for mutations. Use a dedicated device,
-export any routes you need to keep, and run one test process at a time:
+export any routes and measurement logs you need to keep, and run one test process at a time:
 
-- Config write tests change settings and attempt restoration in cleanup. An
-  interrupted run or lost connection can leave changed settings behind.
+- Config write tests change settings, including `log_m`, and attempt restoration
+  in cleanup. An interrupted run or lost connection can leave changed settings behind.
 - `TestConfigCommand` in `test_config.py` requests physical CO2 calibration.
   Run it only under the sensor's calibration conditions. Use
   `--ago-notify-timeout=90` for these cases; the default 30 seconds is shorter
   than the firmware's approximately 60-second calibration polling window.
-- `test_status_notify.py` stops any existing tracking session, creates test
-  sessions, exercises pause/resume, and leaves tracking idle. It temporarily
+- `test_status_notify.py` and `test_tracking_duration.py` stop any existing
+  tracking session, create test sessions, exercise pause/resume, and leave
+  tracking idle. Each temporarily
   sets GPS Off and restores the preference afterward to avoid a GPS-triggered
-  restart during notification tests. It does not restore the original session.
+  restart during notification tests. The original session is not restored.
 - `TestHistoryDelete::test_delete_session` deletes an existing non-active
   route. Deleted data is not restored.
+- `test_measurement_history.py::test_delete_closed_log_ends_export` deletes one
+  existing measurement log when logging is already disabled. Other measurement
+  History cases use existing logs and do not change the logging preference.
+- Toggling `log_m` can create logs and trigger automatic oldest-log deletion if
+  storage is low; restoring the preference does not undo those file changes.
 
 For an initial read/notification check without those mutations:
 
@@ -139,10 +145,11 @@ single notification, then validates it across all tests:
 Reads the Status characteristic once (module-scoped fixture), then validates
 the payload across all tests:
 
-- Payload is a 10-key CBOR map with all expected keys, including `trk`
+- Payload is an 11-key CBOR map with all expected keys, including `trk` and `stop`
 - Field types match the spec (uint, float, str, bool)
 - `trk` is an integer enum: 0 = Idle, 1 = Recording, 2 = Paused; the legacy
   `tracking` boolean and session ID agree with that state
+- `stop` is an integer: 0 = None, 1 = User, 2 = Duration; active sessions use 0
 - `"charging"` is a known enum string
 - `"bat_pct"` is in 0-100 range
 - `"bat_v"` is non-negative
@@ -154,11 +161,11 @@ The firmware version is no longer part of Status; it is validated via DIS
 
 Verifies tracking transitions through the existing Status and Config
 characteristics. Each tracking push is a **delta** carrying
-`{tracking, session, trk}`, while Status READ returns the full 10-key snapshot:
+`{tracking, session, trk, stop}`, while Status READ returns the full 11-key snapshot:
 
-- `start_tracking` → `tracking=true`, `session>0`, `trk=1`; matching Config
-  `cmd_result`; READ returns all 10 keys
-- `stop_tracking` → `tracking=false`, `session=0`, `trk=0`; READ agrees
+- `start_tracking` → `tracking=true`, `session>0`, `trk=1`, `stop=0`; matching Config
+  `cmd_result`; READ returns all 11 keys
+- `stop_tracking` → `tracking=false`, `session=0`, `trk=0`, `stop=1`; READ agrees
 - `pause_tracking` / `resume_tracking` → `trk=2` / `trk=1`; `tracking` remains
   true and the session ID stays unchanged in both NOTIFY and READ; each command
   has a matching successful Config result
@@ -170,6 +177,22 @@ Clients should use `trk` for the full tracking state;
 the tests continue checking `tracking` because the current firmware retains it
 for compatibility. See the [BLE client guide](../../go_ble_client.md#6-status-characteristic).
 
+### `test_tracking_duration.py` — Tracking Duration
+
+Checks duration bounds and CBOR types, missing/duplicate/misplaced arguments,
+Idle rejection, and unchanged settings after rejected writes. Duration updates
+and cancellation produce only a Config `cmd_result`, without a preference delta
+or tracking transition.
+
+Six countdown cases take about seven minutes altogether. They verify expiry
+while Recording or Paused, resume preserving the deadline, replacement counting
+from the update, cancellation, and manual Stop clearing the timer before a new
+Start. Expiry must notify `stop=2` without a command result; the next Start resets
+`stop=0`. Charging deltas are ignored while waiting for tracking transitions.
+
+Run only these tests with `pytest products/go/tests/ble-integration/test_tracking_duration.py -v`.
+The one-minute waits use their own deadline rather than `--ago-notify-timeout`.
+
 ### `test_config.py` — Config Operations
 
 Covers read, write, delta-notify, and command operations:
@@ -177,7 +200,7 @@ Covers read, write, delta-notify, and command operations:
 - **Read** (sync): reads Config once (module-scoped fixture), then validates the
   expected config keys present with correct types; versioned correction
   maps and their value arrays, `bledi`, and `gps_mode` use valid fields and enum
-  values. The 19-key snapshot includes `idle_int`, `tracking_int`, and `wifi`
+  values. The 20-key snapshot includes `idle_int`, `tracking_int`, `wifi`, and `log_m`
 - **Set config** (async): writes a single-field `{"op": "set", ...}`, verifies
   the device sends a Config **delta** notification — `"type": "config"` plus
   only the changed key
@@ -195,7 +218,11 @@ Covers read, write, delta-notify, and command operations:
 - **LED indicator validation** (async): invalid names and CBOR types return
   `invalid_config_value` and preserve the config snapshot. LED round trips also
   verify that changing indicator or brightness preserves the other setting.
-- **No-op set** (async): writing an unchanged value emits no notification
+- **Measurement logging** (async): `log_m` is a boolean in the 20-key snapshot;
+  toggling it emits an exact delta and restores the original preference.
+  Non-boolean values are rejected without a delta or configuration change
+- **No-op set** (async): writing an unchanged value, including `log_m`, emits
+  no notification
 - **Correction set** (async): writes a complete temperature correction group,
   verifies the nested Config delta without a Measures notification, then
   restores the original group
@@ -216,7 +243,7 @@ Covers read, write, delta-notify, and command operations:
 ### `test_history.py` — History Characteristic
 
 Exercises the full download protocol. Download tests select a session with at
-least one point and are **skipped** when the device has no non-empty sessions.
+least one point and at most 65,535 points; they skip when no eligible session exists.
 
 - **List**: writes `{"op": "list"}`, verifies `"sessions"` array with
   `id`/`pts`/`ts` per entry
@@ -230,6 +257,20 @@ least one point and are **skipped** when the device has no non-empty sessions.
   active download returns `"no_active_download"`
 - **Delete**: a nonexistent session returns `"session_not_found"`; deleting a
   listed non-active session returns `"deleted"` and removes only that session
+
+### `test_measurement_history.py` — Measurement Logs
+
+Checks `kind:"measurements"` cursor pagination, version-1 39-byte records,
+`started.total` snapshot bounds, deliberate gap recovery with `fill`, empty
+fills, end cleanup, and missing-log errors. Download cases skip without stored
+logs. Deletion ends an active export, removes only the chosen log, and preserves
+route IDs; it skips while `log_m` is enabled.
+
+### `test_protocol_offline.py` — Offline Protocol Checks
+
+Checks command encoding, binary offsets, signed 64-bit UTC (including unknown
+time), invalid sentinels, malformed packets, route compatibility, and download
+helper behavior with simulated notifications. No device fixtures are used.
 
 ### `test_device_info.py` — Device Information Service
 
@@ -254,8 +295,11 @@ products/go/tests/ble-integration/
   test_measures.py            Measures read + notification tests
   test_status.py              Status read tests
   test_status_notify.py       Status NOTIFY on tracking transitions
+  test_tracking_duration.py   Duration validation and real countdowns
   test_config.py              Config read/write/notify tests
-  test_history.py             History download flow tests
+  test_history.py             Route History download flow tests
+  test_measurement_history.py  Measurement History protocol tests
+  test_protocol_offline.py     Offline decoder and helper checks
   test_device_info.py         Device Information Service (DIS) read tests
 ```
 
@@ -292,10 +336,10 @@ firmware and are stricter than the forward-compatible parsing expected of apps.
 The suite does not cover sleep-cycle broadcasts, provisioning requests, Wi-Fi
 enable/setup transitions, successful `release_ble` disconnects, OTA transfer,
 fresh pairing, charging/disconnect notifications, or GPS-restart reconnect
-recovery. History tests
-skip download checks without a non-empty route and do not simulate packet loss
-or verify successful gap filling. Passing schema and notification checks does
-not establish physical sensor accuracy or calibration quality.
+recovery. Route History tests skip downloads without an eligible route. Measurement
+History tests discard one received record to exercise gap filling but do not
+simulate radio loss. They do not establish persistence across reboot, storage
+reclamation under pressure or live-writer deletion rejection. Passing schema and notification checks does not establish physical sensor accuracy or calibration quality.
 
 To inspect collection without connecting to a device:
 
@@ -305,3 +349,10 @@ pytest products/go/tests/ble-integration/ --collect-only -q
 
 Collection confirms test discovery only. Record the firmware revision, board,
 host platform, selected tests, skips, and results for a hardware verification run.
+
+Run the offline checks separately, without Bluetooth access:
+
+```sh
+uv run --project products/go/tests/ble-integration pytest \
+  products/go/tests/ble-integration/test_protocol_offline.py -q
+```
