@@ -38,6 +38,7 @@
 static constexpr const char *TAG = "Orchestrator";
 
 static constexpr uint32_t BLE_CONNECTION_WINDOW_MS = 60000;
+static constexpr uint32_t BLE_IDLE_TIMEOUT_MS = 60000;
 static constexpr uint32_t CONNECTIVITY_HANDOFF_DELAY_MS = 3000;
 static constexpr uint32_t BLE_RELEASE_DRAIN_MS = 200;
 static constexpr uint32_t CONNECTIVITY_RETRY_MS = 1000;
@@ -352,9 +353,11 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
   publish_local_snapshots();
   publish_local_wifi_snapshot();
 
-  const uint32_t initial_gps_sleep_ms = is_gps_active() ? 0 : gps_sleep_interval_ms();
-  if (!_svc.gps_service.start(initial_gps_sleep_ms)) {
-    AG_LOGE(TAG, "Failed to start GPS task");
+  if (is_gps_active() || _settings.onboarding_done) {
+    const uint32_t initial_gps_sleep_ms = is_gps_active() ? 0 : gps_sleep_interval_ms();
+    if (!_svc.gps_service.start(initial_gps_sleep_ms)) {
+      AG_LOGE(TAG, "Failed to start GPS task");
+    }
   }
 
   // The first-use guide needs no readings. Open it once initialization is
@@ -585,6 +588,44 @@ uint32_t Orchestrator::compute_queue_timeout_ms() const {
   return next;
 }
 
+bool Orchestrator::ble_idle_timeout_allowed() const {
+  return _svc.ble_service.is_initialized() && _svc.ble_service.is_connected() &&
+         _lock_state == LockState::Locked && !tracking_session_active(_tracking_state) &&
+         !_svc.ble_service.export_active() && !_co2_calibration_pending && !_setup_session_active &&
+         !_svc.wifi.is_provisioning() && !_svc.ota.is_ble_active() && !_ota_committed &&
+         !_shutting_down && !_manufacturing_mode && !_provisioning_sensitive_services_paused &&
+         _connectivity == ConnectivityState::Ble;
+}
+
+void Orchestrator::reset_ble_idle_timer() {
+  const uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
+  // Reserve zero for inactive, including when a reset lands exactly on clock rollover.
+  _ble_idle_since_ms = std::max(now, uint32_t{1});
+}
+
+void Orchestrator::check_ble_idle_timeout() {
+  if (!ble_idle_timeout_allowed()) {
+    _ble_idle_since_ms = 0;
+    return;
+  }
+  if (_svc.ble_service.has_pending_writes() || _svc.wifi.has_pending_ble_provisioning_request()) {
+    return; // Wait for dispatch() to consume the pending request.
+  }
+  if (_ble_idle_since_ms == 0) {
+    reset_ble_idle_timer();
+    return;
+  }
+  const uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
+  if (static_cast<int32_t>(now - _ble_idle_since_ms) >= static_cast<int32_t>(BLE_IDLE_TIMEOUT_MS)) {
+    AG_LOGI(TAG, "BLE idle timeout: releasing connection");
+    _ble_window = BleWindow::Closed;
+    stop_ble();
+    _connectivity = ConnectivityState::Off;
+    // Teardown suppresses disconnect callbacks; submit the new icon state here.
+    request_background_display_update(/*wait=*/true);
+  }
+}
+
 void Orchestrator::check_timers() {
   uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
 
@@ -669,6 +710,7 @@ void Orchestrator::check_timers() {
     poll_accel_test();
   }
 
+  check_ble_idle_timeout();
   reconcile_connectivity();
 
   // --- Wi-Fi service tick (clears expired deadline / fires synthetic disco) ---
@@ -695,6 +737,7 @@ void Orchestrator::check_timers() {
         paint_updating_firmware();
         _ota_committed = true;
         finish_ota(_svc.ota.run_ble());
+        reset_ble_idle_timer();
       }
     }
   }
@@ -713,6 +756,8 @@ void Orchestrator::check_timers() {
 
 void Orchestrator::on_bms_timer() {
   log_heap(TAG, "bms.timer:tick");
+  const bool was_charging = is_bms_charging(_latest_power.charging_status);
+  const BmsPowerSource previous_power_source = _latest_power.charger_status.power_source;
   _latest_power =
       _svc.power_service.poll_bms(_first_measurement_done && !_raw_measures.pm_a.is_pm_25_valid());
   uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
@@ -724,8 +769,13 @@ void Orchestrator::on_bms_timer() {
     return; // system is shutting down — skip further processing
   }
 
-  // Steady-state Status refresh (value only; urgent transitions push via notify_tracking_status()).
-  if (_svc.ble_service.is_initialized()) {
+  if (was_charging != is_bms_charging(_latest_power.charging_status) ||
+      previous_power_source != _latest_power.charger_status.power_source) {
+    // Full polling already checks PMID health. Publish the edge before a later
+    // fast status poll compares against this updated snapshot.
+    update_charging_feedback();
+  } else if (_svc.ble_service.is_initialized()) {
+    // Steady-state Status refresh is Read-only; transitions also send a delta.
     _svc.ble_service.update_status(_latest_power, _latest_gps, _tracking_session_id,
                                    _tracking_state);
   }
@@ -748,20 +798,21 @@ void Orchestrator::on_bms_status_timer() {
       // Re-kick PMID boost if the unplug transition collapsed the rail.
       _svc.power_service.ensure_pmid_healthy();
 
-      // Push the charging delta so clients reflect the change without polling
-      // (also refreshes the full Status snapshot).
-      if (_svc.ble_service.is_initialized()) {
-        _svc.ble_service.notify_charging_status(_latest_power, _latest_gps, _tracking_session_id,
-                                                _tracking_state);
-      }
-
-      // Fire-once edge: block the paint so a worker-busy drop can't leave the
-      // charging glyph stale until touch. Last, so it doesn't delay the notify.
-      request_background_display_update(/*wait=*/true);
+      update_charging_feedback();
     }
   }
 
   _last_bms_status_poll_ms = static_cast<uint32_t>(RTOS::get_time_ms());
+}
+
+void Orchestrator::update_charging_feedback() {
+  // The delta also refreshes the full Read snapshot with the latest battery data.
+  if (_svc.ble_service.is_initialized()) {
+    _svc.ble_service.notify_charging_status(_latest_power, _latest_gps, _tracking_session_id,
+                                            _tracking_state);
+  }
+  // Submit after notification, waiting out a busy worker so this edge is not lost.
+  request_background_display_update(/*wait=*/true);
 }
 
 void Orchestrator::on_inactivity_timeout() {
@@ -917,10 +968,13 @@ void Orchestrator::dispatch(const Event &event) {
     break;
 
   case EventType::BleProvisioningRequest:
-    _svc.wifi.handle_ble_provisioning_request(ble_provisioning_allowed());
+    if (_svc.wifi.handle_ble_provisioning_request(ble_provisioning_allowed())) {
+      reset_ble_idle_timer();
+    }
     break;
   case EventType::BleProvisioningScanComplete:
     _svc.wifi.finish_ble_provisioning();
+    reset_ble_idle_timer();
     reconcile_connectivity();
     break;
 
@@ -961,6 +1015,7 @@ void Orchestrator::handle_cloud_action_requests(const FetchConfigEventPayload &p
   }
 
   if (payload.co2_calibration_requested) {
+    _co2_calibration_pending = true;
     _svc.sensor_producer.request_co2_calibration();
   }
   if (payload.led_test_requested) {
@@ -984,6 +1039,7 @@ void Orchestrator::on_local_api_request(uint32_t event_epoch) {
   case LocalApiRequestKind::Action:
     switch (request.action) {
     case ActionId::CalibrateCo2:
+      _co2_calibration_pending = true;
       _svc.sensor_producer.request_co2_calibration();
       break;
     case ActionId::TestLeds:
@@ -1275,6 +1331,8 @@ void Orchestrator::sleep_pm_if_idle() {
 }
 
 void Orchestrator::on_co2_calibration_done(Co2CalibrationResult result) {
+  _co2_calibration_pending = false;
+  reset_ble_idle_timer();
   switch (result) {
   case Co2CalibrationResult::Success:
     AG_LOGI(TAG, "CO2 calibration succeeded");
@@ -1332,6 +1390,7 @@ void Orchestrator::on_gps_fix(const GpsData &data) {
   if (!is_gps_active() && !gps_test) {
     return; // GPS disabled in settings and not testing; ignore
   }
+  const bool fix_changed = is_fix_valid(_latest_gps.fix) != is_fix_valid(data.fix);
   _latest_gps = data;
 
   AG_LOGI(TAG, "gps_fix: lat=%.6f lon=%.6f alt=%.1f fix=%d sat=%d hdop=%.1f",
@@ -1348,6 +1407,8 @@ void Orchestrator::on_gps_fix(const GpsData &data) {
       _svc.led_service.back_breathe({0, 255, 0}, GPS_TEST_FIX_BREATHE_MS);
     }
     update_display();
+  } else if (fix_changed) {
+    request_background_display_update();
   }
 }
 
@@ -1586,6 +1647,7 @@ void Orchestrator::on_input(const InputEventData &input) {
     clear_data();
     break;
   case UIAction::CalibrateCo2:
+    _co2_calibration_pending = true;
     _svc.sensor_producer.request_co2_calibration();
     _svc.ui_manager.show_snackbar("Calibrating CO2...");
     break;
@@ -1828,13 +1890,15 @@ bool Orchestrator::start_tracking(uint16_t duration_minutes) {
     // Finish any in-flight sleep command before inspecting its deadline.
     _svc.gps_service.stop();
     if (!restart_for_tracking_if_needed(duration_minutes)) {
-      (void)_svc.gps_service.start(gps_sleep_interval_ms());
+      if (_settings.onboarding_done && !_manufacturing_mode) {
+        (void)_svc.gps_service.start(gps_sleep_interval_ms());
+      }
       return false;
     }
   }
 
   if (!begin_tracking_session(duration_minutes)) {
-    if (gps_stopped) {
+    if (gps_stopped && _settings.onboarding_done && !_manufacturing_mode) {
       (void)_svc.gps_service.start(gps_sleep_interval_ms());
     }
     return false;
@@ -2359,7 +2423,14 @@ void Orchestrator::apply_settings_runtime_delta(const GoSettings &previous_setti
   reschedule_sensor_timer(previous_settings);
 
   const bool is_gps_active_now = is_gps_active();
-  if (!was_gps_active && is_gps_active_now) {
+  if (!previous_settings.onboarding_done && _settings.onboarding_done && !_manufacturing_mode &&
+      !was_gps_active && _svc.ui_manager.current_screen() != Screen::GpsTest) {
+    // Inactive GPS had no worker before onboarding. Its initial job is enough;
+    // existing workers use the normal job-change path below.
+    if (!_svc.gps_service.start(is_gps_active_now ? 0 : gps_sleep_interval_ms())) {
+      AG_LOGE(TAG, "Failed to start GPS task after onboarding");
+    }
+  } else if (!was_gps_active && is_gps_active_now) {
     activate_gps();
   } else if (!is_gps_active_now && _svc.ui_manager.current_screen() != Screen::GpsTest) {
     deactivate_gps();
@@ -2593,6 +2664,7 @@ void Orchestrator::on_ble_connected() {
     return;
   }
   AG_LOGI(TAG, "BLE client connected");
+  reset_ble_idle_timer();
 
   // Dismiss pairing passkey screen if it was showing
   _svc.ui_manager.dismiss_pairing_passkey();
@@ -2611,6 +2683,7 @@ void Orchestrator::on_ble_disconnected() {
     return;
   }
   AG_LOGI(TAG, "BLE client disconnected");
+  _ble_idle_since_ms = 0;
   _svc.ble_service.handle_history_end();
   _svc.ui_manager.dismiss_pairing_passkey();
   if (_setup_session_active && _provisioning_sensitive_services_paused &&
@@ -2701,6 +2774,7 @@ void Orchestrator::on_ble_config_write() {
     return;
   }
 
+  bool accepted = false;
   switch (result.op) {
   case BleConfigOp::Set: {
     if (has_go_config_field(result.requested_fields, GoConfigField::TouchLedIntensity) &&
@@ -2721,6 +2795,7 @@ void Orchestrator::on_ble_config_write() {
                                              BLE_VAL_ERR_CONFIG_SAVE_FAILED);
       return;
     }
+    accepted = true;
     break;
   }
   case BleConfigOp::Command: {
@@ -2731,16 +2806,20 @@ void Orchestrator::on_ble_config_write() {
       // Runs asynchronously on the SensorProducer task.
       // Result arrives via Co2CalibrationDone event.
       _svc.ble_service.notify_command_progress(result.cmd);
+      _co2_calibration_pending = true;
       _svc.sensor_producer.request_co2_calibration();
+      accepted = true;
       break;
     case BleCommand::ClearData: {
       _svc.ble_service.notify_command_progress(result.cmd);
+      accepted = true;
       const bool cleared = clear_data();
       _svc.ble_service.notify_command_result(result.cmd, cleared,
                                              cleared ? nullptr : BLE_VAL_ERR_CLEAR_FAILED);
     } break;
     case BleCommand::FactoryReset: {
       _svc.ble_service.notify_command_progress(result.cmd);
+      accepted = true;
       const bool reset = factory_reset();
       _svc.ble_service.notify_command_result(result.cmd, reset,
                                              reset ? nullptr : BLE_VAL_ERR_FACTORY_RESET_FAILED);
@@ -2757,12 +2836,14 @@ void Orchestrator::on_ble_config_write() {
       }
       // start_tracking() already fired the inline snackbar + Status notify
       // on failure; just propagate the bool to the command result.
+      accepted = true;
       const bool ok = start_tracking(result.duration_minutes);
       _svc.ble_service.notify_command_result(result.cmd, ok,
                                              ok ? nullptr : BLE_VAL_ERR_FLASH_ERROR);
     } break;
     case BleCommand::StopTracking: {
       const bool was_tracking = tracking_session_active(_tracking_state);
+      accepted = was_tracking;
       stop_tracking();
       _svc.ble_service.notify_command_result(result.cmd, was_tracking,
                                              was_tracking ? nullptr : BLE_VAL_ERR_NOT_TRACKING);
@@ -2773,6 +2854,7 @@ void Orchestrator::on_ble_config_write() {
         _svc.ble_service.notify_command_result(result.cmd, false, BLE_VAL_ERR_NOT_TRACKING);
         break;
       }
+      accepted = true;
       bool ok = false;
       if (result.cmd == BleCommand::PauseTracking) {
         ok = pause_tracking();
@@ -2784,6 +2866,7 @@ void Orchestrator::on_ble_config_write() {
     } break;
     case BleCommand::SetTrackingDuration: {
       const bool ok = set_tracking_duration(result.duration_minutes);
+      accepted = ok;
       _svc.ble_service.notify_command_result(result.cmd, ok,
                                              ok ? nullptr : BLE_VAL_ERR_NOT_TRACKING);
       if (ok) {
@@ -2796,6 +2879,7 @@ void Orchestrator::on_ble_config_write() {
     case BleCommand::SetAiding: {
       const bool has_time = has_aiding_time(result.aiding);
       const bool has_data = has_aiding_position(result.aiding) || has_time;
+      accepted = has_data;
       if (has_data) {
         _svc.gps_service.set_aiding_data(result.aiding);
       }
@@ -2819,6 +2903,9 @@ void Orchestrator::on_ble_config_write() {
   case BleConfigOp::Invalid:
     AG_LOGW(TAG, "BLE config write: invalid CBOR");
     break;
+  }
+  if (accepted) {
+    reset_ble_idle_timer();
   }
 }
 
@@ -2845,8 +2932,10 @@ void Orchestrator::on_ble_history_write() {
     return;
   }
 
+  bool accepted = false;
   switch (result.op) {
   case BleHistoryOp::List:
+    accepted = true;
     AG_LOGI(TAG, "BLE history: list");
     if (result.measurement_log) {
       _svc.ble_service.handle_measurement_list(result.after);
@@ -2855,6 +2944,7 @@ void Orchestrator::on_ble_history_write() {
     }
     break;
   case BleHistoryOp::Start:
+    accepted = true;
     AG_LOGI(TAG, "BLE history: start session %" PRIu32, result.session_id);
     if (result.measurement_log) {
       _svc.ble_service.handle_measurement_start(result.session_id);
@@ -2863,21 +2953,25 @@ void Orchestrator::on_ble_history_write() {
     }
     break;
   case BleHistoryOp::Fill:
+    accepted = true;
     AG_LOGI(TAG, "BLE history: fill %u points", static_cast<unsigned>(result.point_count));
     _svc.ble_service.handle_history_fill(result.point_indices, result.point_count);
     break;
   case BleHistoryOp::End:
+    accepted = true;
     AG_LOGI(TAG, "BLE history: end");
     _svc.ble_service.handle_history_end();
     break;
   case BleHistoryOp::Delete:
     AG_LOGI(TAG, "BLE history: delete session %" PRIu32, result.session_id);
     if (result.measurement_log) {
+      accepted = true;
       _svc.ble_service.handle_measurement_delete(result.session_id);
     } else if (tracking_session_active(_tracking_state) &&
                _tracking_session_id == result.session_id) {
       _svc.ble_service.notify_history_error(BLE_VAL_ERR_SESSION_ACTIVE);
     } else {
+      accepted = true;
       _svc.ble_service.handle_history_delete(result.session_id);
       _svc.ble_service.update_status(_latest_power, _latest_gps, _tracking_session_id,
                                      _tracking_state);
@@ -2886,6 +2980,9 @@ void Orchestrator::on_ble_history_write() {
   case BleHistoryOp::Invalid:
     AG_LOGW(TAG, "BLE history write: invalid CBOR");
     break;
+  }
+  if (accepted) {
+    reset_ble_idle_timer();
   }
   reconcile_connectivity();
 }
@@ -3273,10 +3370,12 @@ void Orchestrator::on_provisioning_state_changed(const ProvisioningEventPayload 
       }
       _wifi_fallback = false;
       _svc.wifi.finish_ble_provisioning();
+      reset_ble_idle_timer();
       on_wifi_connected(payload.ip);
       reconcile_connectivity();
     } else if (event == ProvisioningEvent::ConnectFailed) {
       _svc.wifi.finish_ble_provisioning();
+      reset_ble_idle_timer();
       on_wifi_disconnected(WifiDisconnectReason::connection_lost);
       reconcile_connectivity();
     }
@@ -3426,6 +3525,7 @@ void Orchestrator::pause_provisioning_sensitive_services() {
   AG_LOGI(TAG, "pausing network-sensitive services");
   clear_refresh();
   _svc.sensor_producer.stop(/*sleep_pm=*/true);
+  _co2_calibration_pending = false; // Stopping the worker also cancels calibration work.
   _measurement_pending = false;
   _pm_state = PmState::Asleep;
   finish_peripheral_test();
@@ -3626,8 +3726,7 @@ bool Orchestrator::update_display(bool wait) {
       }
     }
     AG_LOGI(TAG, "display update done");
-  } else if (_display_feedback_pending || (has_snackbar && snackbar_pending) ||
-             has_snackbar != _display_has_snackbar) {
+  } else {
     // Retry current state, never a saved frame or snackbar pointer. An accepted
     // input/background render also satisfies this request without another paint.
     _display_feedback_pending = true;
@@ -3712,7 +3811,7 @@ BuildContext Orchestrator::build_context() const {
           },
       .connectivity =
           {
-              .ble_enabled = (_svc.ble_service.is_initialized()),
+              .ble_enabled = _svc.ble_service.is_connectable() || _svc.ble_service.is_connected(),
               // "connected" icon = usable (encrypted) link, not merely GAP-linked.
               .ble_connected = _svc.ble_service.is_authenticated(),
               // Icon reflects the saved preference; glyph reflects link state.
@@ -3828,7 +3927,7 @@ void Orchestrator::prepare_for_sleep(uint32_t sleep_duration_ms) {
 
   _svc.storage_service.backup_cache();
 
-  if (!is_gps_active()) {
+  if (_settings.onboarding_done && !is_gps_active()) {
     (void)_svc.gps_service.request_sleep(gps_sleep_interval_ms());
   }
 
@@ -3853,9 +3952,9 @@ void Orchestrator::activate_gps() {
   if (_shutting_down || _provisioning_sensitive_services_paused) {
     return; // Resume explicitly creates the task with the current GPS policy.
   }
-  // Manufacturing releases the idle worker instead of maintaining timed sleep.
-  if (_manufacturing_mode && !_svc.gps_service.start()) {
-    AG_LOGE(TAG, "Failed to start GPS task during manufacturing");
+  // Before onboarding and in manufacturing, inactive GPS has no worker.
+  if ((!_settings.onboarding_done || _manufacturing_mode) && !_svc.gps_service.start()) {
+    AG_LOGE(TAG, "Failed to start GPS acquisition task");
     return;
   }
   if (!_svc.gps_service.acquire()) {
@@ -3864,7 +3963,7 @@ void Orchestrator::activate_gps() {
 }
 
 void Orchestrator::deactivate_gps() {
-  if (_shutting_down || _manufacturing_mode) {
+  if (_shutting_down || !_settings.onboarding_done || _manufacturing_mode) {
     _svc.gps_service.stop();
     _latest_gps = GpsData{};
     return;
@@ -3907,6 +4006,7 @@ uint32_t Orchestrator::gps_sleep_interval_ms() const {
 }
 
 void Orchestrator::stop_ble() {
+  _ble_idle_since_ms = 0;
   _svc.ble_service.set_disconnect_observer(nullptr);
   _svc.ota.teardown_ble();
   _svc.wifi.detach_ble_provisioning();
@@ -4269,6 +4369,7 @@ void Orchestrator::activate_ble() {
     start_wifi_cleanup(true);
     return;
   }
+  const bool was_connectable = _svc.ble_service.is_connectable();
   _connectivity = ConnectivityState::Ble;
   init_ble_if_available();
   if (!_svc.ble_service.is_initialized()) {
@@ -4277,6 +4378,12 @@ void Orchestrator::activate_ble() {
     return;
   }
   reconcile_ble_window();
+  if (!was_connectable) {
+    // Handoff completion and successful retries have no BLE connection event.
+    // Let a caller's next frame satisfy this, or retry on Home from check_timers().
+    _display_feedback_pending = true;
+    _display_feedback_retry_ms = static_cast<uint32_t>(RTOS::get_time_ms());
+  }
 }
 
 void Orchestrator::begin_ble_return() {
@@ -4286,6 +4393,9 @@ void Orchestrator::begin_ble_return() {
   _connectivity = ConnectivityState::DelayToWifi;
   _connectivity_deadline_ms =
       static_cast<uint32_t>(RTOS::get_time_ms()) + CONNECTIVITY_HANDOFF_DELAY_MS;
+  // Advertising has stopped, even though the stack stays initialized until teardown.
+  _display_feedback_pending = true;
+  _display_feedback_retry_ms = static_cast<uint32_t>(RTOS::get_time_ms());
 }
 
 void Orchestrator::resume_wifi(const char *saved_ssid) {

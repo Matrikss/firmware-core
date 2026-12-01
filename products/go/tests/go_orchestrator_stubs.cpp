@@ -150,6 +150,7 @@ std::set<uint32_t> existing_route_session_ids;
 
 // --- BleService ---
 bool ble_init_called = false;
+bool ble_start_advertising_result = true;
 bool ble_deinit_called = false;
 bool ble_initialized = false;
 bool ble_connected = false;
@@ -393,6 +394,7 @@ void reset() {
   existing_route_session_ids.clear();
 
   ble_init_called = false;
+  ble_start_advertising_result = true;
   ble_deinit_called = false;
   ble_initialized = false;
   ble_connected = false;
@@ -523,6 +525,9 @@ void reset() {
   DisplayService::spy_last_update_wait = false;
   DisplayService::spy_last_update_has_snackbar = false;
   DisplayService::spy_last_update_locked = true;
+  DisplayService::spy_last_update_connectivity = {};
+  DisplayService::spy_last_update_readings = {};
+  DisplayService::spy_last_update_battery = {};
   DisplayService::spy_worker_busy = false;
 }
 
@@ -940,6 +945,9 @@ bool BleService::init_stack_and_register(const char * /*serial*/, const char *, 
 
 bool BleService::start_advertising() {
   test_spy::connectivity_calls.push_back("ble_start");
+  if (!test_spy::ble_start_advertising_result) {
+    return false;
+  }
   test_spy::ble_initialized = true;
   return true;
 }
@@ -949,6 +957,7 @@ void BleService::deinit() {
   _export_active = false;
   test_spy::ble_deinit_called = true;
   test_spy::ble_initialized = false;
+  test_spy::ble_connectable = false;
   test_spy::ble_connected = false;
   test_spy::ble_authenticated = false;
 }
@@ -959,6 +968,10 @@ void BleService::set_disconnect_observer(AgBleDisconnectCallback cb) {
 }
 
 bool BleService::is_initialized() const { return test_spy::ble_initialized; }
+
+bool BleService::is_connectable() const {
+  return test_spy::ble_initialized && test_spy::ble_connectable;
+}
 
 bool BleService::is_connected() const { return test_spy::ble_connected; }
 
@@ -1028,11 +1041,19 @@ bool BleService::delete_all_bonds() {
 }
 
 size_t BleService::take_pending_config_write(uint8_t * /*buf*/, size_t /*buf_size*/) {
-  return test_spy::ble_pending_config_len;
+  const auto len = test_spy::ble_pending_config_len;
+  test_spy::ble_pending_config_len = 0;
+  return len;
 }
 
 size_t BleService::take_pending_history_write(uint8_t * /*buf*/, size_t /*buf_size*/) {
-  return test_spy::ble_pending_history_len;
+  const auto len = test_spy::ble_pending_history_len;
+  test_spy::ble_pending_history_len = 0;
+  return len;
+}
+
+bool BleService::has_pending_writes() {
+  return test_spy::ble_pending_config_len != 0 || test_spy::ble_pending_history_len != 0;
 }
 
 void BleService::handle_history_list() { test_spy::ble_history_list_called = true; }
@@ -1170,10 +1191,13 @@ bool WifiService::attach_ble_provisioning() {
 void WifiService::detach_ble_provisioning() { _provisioning_attached = false; }
 bool WifiService::ble_provisioning_attached() const { return _provisioning_attached; }
 void WifiService::finish_ble_provisioning() { test_spy::wifi_provisioning_active = false; }
-void WifiService::handle_ble_provisioning_request(bool allowed) {
+bool WifiService::has_pending_ble_provisioning_request() { return _provisioning_request_pending; }
+bool WifiService::handle_ble_provisioning_request(bool allowed) {
+  _provisioning_request_pending = false;
   if (allowed) {
     test_spy::wifi_provisioning_active = true;
   }
+  return allowed;
 }
 
 void WifiService::start_provisioning(ProvisioningTransport t) {

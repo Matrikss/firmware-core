@@ -165,6 +165,7 @@ extern uint32_t recover_pm_sensor_count;
 
 // --- BleService ---
 extern bool ble_init_called;
+extern bool ble_start_advertising_result;
 extern bool ble_deinit_called;
 extern bool ble_initialized;
 extern bool ble_connected;
@@ -572,6 +573,7 @@ public:
 
 class WifiServiceTestAccess {
 public:
+  static void pending_request(WifiService &s) { s._provisioning_request_pending = true; }
   static Event finish_suspend() {
     Event event{};
     event.type = EventType::WifiSuspendComplete;
@@ -637,6 +639,7 @@ public:
   static bool wifi_allowed(const Orchestrator &o) { return o.wifi_services_allowed(); }
   static void dispatch(Orchestrator &o, const Event &evt) { o.dispatch(evt); }
   static void check_timers(Orchestrator &o) { o.check_timers(); }
+  static void check_ble_idle_timeout(Orchestrator &o) { o.check_ble_idle_timeout(); }
   static bool auto_lock_allowed(const Orchestrator &o) { return o.auto_lock_allowed(); }
   static uint32_t compute_queue_timeout_ms(const Orchestrator &o) {
     return o.compute_queue_timeout_ms();
@@ -743,6 +746,7 @@ public:
   static void shutdown(Orchestrator &o) { o.shutdown(); }
   static void shutdown(Orchestrator &o, ShipModeRequest reason) { o.shutdown(reason); }
   static void on_bms_status_timer(Orchestrator &o) { o.on_bms_status_timer(); }
+  static void on_bms_timer(Orchestrator &o) { o.on_bms_timer(); }
   static void apply_settings_change(Orchestrator &o) { o.apply_settings_change(); }
   static void apply_config_update(Orchestrator &o, const GoConfigUpdate &update) {
     o.apply_config_update(update, GoConfigSource::Ui);
@@ -3353,6 +3357,7 @@ TEST_CASE("start_tracking: generates session ID and starts route", "[Orchestrato
 TEST_CASE("start_tracking: storage open failure surfaces inline and returns false",
           "[Orchestrator][tracking][failure]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   auto orch = f.make_orchestrator();
 
   // Simulate create_route() failing (e.g. NAND unmounted).
@@ -3861,30 +3866,30 @@ TEST_CASE("manufacturing: idle GPS releases its worker and explicit tests restar
   auto orch = f.make_orchestrator();
   FORBID_CALL(f.mock_config, commit());
   orch.init(WakeCause::PowerOn);
-  REQUIRE(test_spy::gps_task_start_count == 1);
-  REQUIRE(test_spy::gps_sleeping_start_count == 1);
+  REQUIRE(test_spy::gps_task_start_count == 0);
+  REQUIRE(test_spy::gps_sleeping_start_count == 0);
 
   A::enter_manufacturing_mode(orch);
   CHECK(test_spy::gps_task_stop_count == 1);
-  CHECK(test_spy::gps_sleeping_start_count == 1);
+  CHECK(test_spy::gps_sleeping_start_count == 0);
   CHECK_FALSE(test_spy::gps_sleep_requested);
 
   A::trigger_gps_test(orch);
   CHECK(f.ui_manager.current_screen() == Screen::GpsTest);
-  CHECK(test_spy::gps_task_start_count == 2);
+  CHECK(test_spy::gps_task_start_count == 1);
   CHECK(test_spy::gps_started);
   CHECK(test_spy::gps_task_stop_count == 1);
 
   f.ui_manager.reset_to_home();
   A::finish_gps_test(orch);
   CHECK(test_spy::gps_task_stop_count == 2);
-  CHECK(test_spy::gps_sleeping_start_count == 1);
+  CHECK(test_spy::gps_sleeping_start_count == 0);
   CHECK_FALSE(test_spy::gps_sleep_requested);
 
   A::pause_sensitive_services(orch);
   A::resume_sensitive_services(orch);
-  CHECK(test_spy::gps_task_start_count == 2);
-  CHECK(test_spy::gps_sleeping_start_count == 1);
+  CHECK(test_spy::gps_task_start_count == 1);
+  CHECK(test_spy::gps_sleeping_start_count == 0);
 }
 
 TEST_CASE("manufacturing: Always On GPS stays active and can restart after idle",
@@ -4615,10 +4620,96 @@ TEST_CASE("on_gps_fix: ignores data when GPS is inactive", "[Orchestrator][event
 
   GpsData fix{};
   fix.position.latitude = 48.8566;
+  fix.fix.fix_type = GpsFixType::Fix3D;
+  const auto updates = DisplayService::spy_update_count;
   A::on_gps_fix(orch, fix);
+  CHECK(DisplayService::spy_update_count == updates);
 
   // Latitude should still be the invalid sentinel
   REQUIRE(A::latest_gps(orch).position.latitude == GPS_LATITUDE_INVALID);
+}
+
+TEST_CASE("on_gps_fix: Home repaints only when fix validity changes",
+          "[Orchestrator][events][gps_icons]") {
+  TestFixture f;
+  f.settings.gps_mode = GpsMode::AlwaysOn;
+  auto orch = f.make_orchestrator();
+  REQUIRE(A::update_display(orch));
+  const auto updates = DisplayService::spy_update_count;
+  GpsData fix{};
+  A::on_gps_fix(orch, fix);
+  CHECK(DisplayService::spy_update_count == updates);
+  fix.fix.fix_type = GpsFixType::Fix2D;
+  A::on_gps_fix(orch, fix);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  CHECK(DisplayService::spy_last_update_connectivity.gps_fix);
+  fix.fix.fix_type = GpsFixType::Fix3D;
+  fix.position.latitude = 48.8566;
+  fix.fix.satellite_count = 8;
+  A::on_gps_fix(orch, fix);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  CHECK(A::latest_gps(orch).position.latitude == 48.8566);
+  CHECK(A::latest_gps(orch).fix.satellite_count == 8);
+  fix.fix.fix_type = GpsFixType::NoFix;
+  A::on_gps_fix(orch, fix);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.gps_fix);
+  A::on_gps_fix(orch, fix);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+}
+
+TEST_CASE("on_gps_fix: busy Home retries fix acquisition and loss",
+          "[Orchestrator][events][gps_icons]") {
+  const bool had_fix = GENERATE(false, true);
+  TestFixture f;
+  f.settings.gps_mode = GpsMode::AlwaysOn;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  GpsData fix{};
+  fix.fix.fix_type = had_fix ? GpsFixType::Fix3D : GpsFixType::NoFix;
+  A::on_gps_fix(orch, fix);
+  REQUIRE(A::update_display(orch));
+  const auto updates = DisplayService::spy_update_count;
+  DisplayService::spy_worker_busy = true;
+  fix.fix.fix_type = had_fix ? GpsFixType::NoFix : GpsFixType::Fix3D;
+  A::on_gps_fix(orch, fix);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  CHECK(DisplayService::spy_last_update_connectivity.gps_fix == had_fix);
+  // Repeating the same validity must not add requests or postpone the retry.
+  now += 50;
+  A::on_gps_fix(orch, fix);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  DisplayService::spy_worker_busy = false;
+  now += 50;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+  CHECK(DisplayService::spy_last_update_connectivity.gps_fix == !had_fix);
+  now += 100;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+}
+
+TEST_CASE("on_gps_fix: validity transitions preserve background screen suppression",
+          "[Orchestrator][events][gps_icons]") {
+  const auto screen =
+      GENERATE(Screen::Settings, Screen::TrackingStatus, Screen::PairingPasskey, Screen::Info);
+  TestFixture f;
+  f.settings.gps_mode = GpsMode::AlwaysOn;
+  auto orch = f.make_orchestrator();
+  f.ui_manager.set_screen(screen);
+  A::set_setup_session_active(orch, screen == Screen::Info);
+  const auto updates = DisplayService::spy_update_count;
+  GpsData fix{};
+  fix.fix.fix_type = GpsFixType::Fix3D;
+  A::on_gps_fix(orch, fix);
+  CHECK(is_fix_valid(A::latest_gps(orch).fix));
+  CHECK(DisplayService::spy_update_count == updates);
+  CHECK(f.ui_manager.current_screen() == screen);
+  A::set_setup_session_active(orch, false);
+  f.ui_manager.reset_to_home();
+  REQUIRE(A::update_display(orch));
+  CHECK(DisplayService::spy_last_update_connectivity.gps_fix);
 }
 
 TEST_CASE("on_gps_fix: NoFix data clears cached fix when GPS is active", "[Orchestrator][events]") {
@@ -4935,6 +5026,105 @@ TEST_CASE("check_timers: does not auto-lock on Hardware Test screens",
     CHECK(A::lock_state(orch) == LockState::Unlocked);
     CHECK(f.ui_manager.current_screen() == screen);
   }
+}
+
+TEST_CASE("display feedback: rejected Wi-Fi disconnect retries current state without a snackbar",
+          "[Orchestrator][display][feedback][display_retry]") {
+  const bool reconnected = GENERATE(false, true);
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  test_spy::wifi_is_online = true;
+  test_spy::wifi_has_been_online = true;
+  REQUIRE(A::update_display(orch));
+  REQUIRE(DisplayService::spy_last_update_connectivity.wifi_connected);
+  REQUIRE_FALSE(DisplayService::spy_last_update_has_snackbar);
+
+  test_spy::wifi_is_online = false;
+  DisplayService::spy_worker_busy = true;
+  A::on_wifi_disconnected(orch, WifiDisconnectReason::connection_lost);
+  REQUIRE(test_spy::wifi_schedule_reconnect_called);
+  const auto attempts = DisplayService::spy_update_count;
+  CHECK(A::compute_queue_timeout_ms(orch) <= 100);
+  now += 99;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == attempts);
+  ++now;
+  A::check_timers(orch); // Still busy: retain the request for another attempt.
+  CHECK(DisplayService::spy_update_count == attempts + 1);
+  CHECK(DisplayService::spy_last_update_connectivity.wifi_connected);
+
+  test_spy::wifi_is_online = reconnected;
+  DisplayService::spy_worker_busy = false;
+  now += 100;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == attempts + 2);
+  CHECK(DisplayService::spy_last_update_connectivity.wifi_connected == reconnected);
+  CHECK_FALSE(DisplayService::spy_last_update_has_snackbar);
+  now += 100;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == attempts + 2);
+}
+
+TEST_CASE("display feedback: rejected measurement updates are retried or satisfied by newer data",
+          "[Orchestrator][display][feedback][display_retry]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  MeasuresAGo data{};
+  data.co2.co2 = 420;
+  A::on_sensor_data(orch, data);
+  REQUIRE(DisplayService::spy_last_update_readings.co2_ppm == 420);
+  DisplayService::spy_worker_busy = true;
+  data.co2.co2 = 600;
+  A::on_sensor_data(orch, data);
+  REQUIRE(DisplayService::spy_last_update_readings.co2_ppm == 420);
+  REQUIRE_FALSE(DisplayService::spy_last_update_has_snackbar);
+  DisplayService::spy_worker_busy = false;
+  SECTION("retry paints the updated readings") {
+    now += 100;
+    A::check_timers(orch);
+    CHECK(DisplayService::spy_last_update_readings.co2_ppm == 600);
+  }
+  SECTION("a newer accepted measurement satisfies the pending retry") {
+    now += 50;
+    data.co2.co2 = 800;
+    A::on_sensor_data(orch, data);
+    CHECK(DisplayService::spy_last_update_readings.co2_ppm == 800);
+  }
+  const auto attempts = DisplayService::spy_update_count;
+  now += 100;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == attempts);
+}
+
+TEST_CASE("display feedback: ordinary rejection waits for Home without bypassing suppression",
+          "[Orchestrator][display][feedback][display_retry]") {
+  const auto screen = GENERATE(Screen::Settings, Screen::PairingPasskey, Screen::Info);
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  DisplayService::spy_worker_busy = true;
+  REQUIRE_FALSE(A::update_display(orch));
+  REQUIRE_FALSE(DisplayService::spy_last_update_has_snackbar);
+  f.ui_manager.set_screen(screen);
+  A::set_setup_session_active(orch, screen == Screen::Info);
+  const auto attempts = DisplayService::spy_update_count;
+  DisplayService::spy_worker_busy = false;
+  now += 100;
+  CHECK(A::compute_queue_timeout_ms(orch) > 100);
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == attempts);
+  CHECK(f.ui_manager.current_screen() == screen);
+  A::set_setup_session_active(orch, false);
+  f.ui_manager.reset_to_home();
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == attempts + 1);
+  CHECK(DisplayService::spy_last_screen == Screen::Home);
 }
 
 TEST_CASE("display feedback: busy unlock is retried without consuming its lifetime",
@@ -7237,6 +7427,7 @@ static void enter_gps_test(TestFixture &f, Orchestrator &orch) {
 TEST_CASE("GPS Test: entry starts receiver + fast posting, first fix freezes TTFF",
           "[Orchestrator][hwtest][gps]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   auto orch = f.make_orchestrator();
 
   A::unlock(orch);
@@ -7269,8 +7460,10 @@ TEST_CASE("GPS Test: entry starts receiver + fast posting, first fix freezes TTF
   const uint32_t latched = A::gps_ttff_ms(orch);
 
   // A later fix must not move the frozen TTFF.
+  const auto updates = DisplayService::spy_update_count;
   A::dispatch(orch, fix);
   CHECK(A::gps_ttff_ms(orch) == latched);
+  CHECK(DisplayService::spy_update_count == updates + 1);
 
   // Exit (any tap) restores the default posting cadence and stops the
   // receiver the test ungated (GPS still inactive per settings).
@@ -7609,6 +7802,7 @@ TEST_CASE("prepare_for_sleep: reconciles tracking navigation before its final re
 TEST_CASE("prepare_for_sleep: stops all services, saves state, and deep sleeps display",
           "[Orchestrator][sleep]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   auto orch = f.make_orchestrator();
 
   ALLOW_CALL(f.mock_config, get_int(trompeloeil::_, trompeloeil::_))
@@ -8118,6 +8312,132 @@ TEST_CASE("background suppression: BMS status change on MainMenu does not update
   A::on_bms_status_timer(orch);
 
   CHECK(DisplayService::spy_update_count == 0);
+}
+
+TEST_CASE("BMS icons: either poll publishes charging and plug transitions exactly once",
+          "[Orchestrator][bms_icons]") {
+  const bool full_poll = GENERATE(false, true);
+  struct Transition {
+    BmsChargingState before_charge;
+    BmsPowerSource before_source;
+    BmsChargingState after_charge;
+    BmsPowerSource after_source;
+  };
+  const Transition transitions[] = {
+      {BmsChargingState::NotCharging, BmsPowerSource::None, BmsChargingState::FastCharge,
+       BmsPowerSource::UnknownAdapter},
+      {BmsChargingState::FastCharge, BmsPowerSource::UnknownAdapter, BmsChargingState::NotCharging,
+       BmsPowerSource::None},
+      {BmsChargingState::FastCharge, BmsPowerSource::UnknownAdapter,
+       BmsChargingState::ChargeTerminationDone, BmsPowerSource::UnknownAdapter},
+      {BmsChargingState::NotCharging, BmsPowerSource::None, BmsChargingState::NotCharging,
+       BmsPowerSource::UnknownAdapter},
+      {BmsChargingState::ChargeTerminationDone, BmsPowerSource::UnknownAdapter,
+       BmsChargingState::NotCharging, BmsPowerSource::None},
+  };
+  for (const auto &transition : transitions) {
+    CAPTURE(full_poll, transition.before_charge, transition.after_charge, transition.before_source,
+            transition.after_source);
+    TestFixture f;
+    auto orch = f.make_orchestrator();
+    uint32_t now = 100;
+    ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+    PowerSnapshot previous{};
+    previous.charging_status = transition.before_charge;
+    previous.charger_status.charging_state = transition.before_charge;
+    previous.charger_status.power_source = transition.before_source;
+    A::set_latest_power(orch, previous);
+    REQUIRE(A::update_display(orch));
+    test_spy::snapshot_to_return = previous;
+    test_spy::snapshot_to_return.charging_status = transition.after_charge;
+    test_spy::snapshot_to_return.charger_status.charging_state = transition.after_charge;
+    test_spy::snapshot_to_return.charger_status.power_source = transition.after_source;
+    f.stub_bms.status = test_spy::snapshot_to_return.charger_status;
+    test_spy::ble_initialized = true;
+    test_spy::ble_connected = true;
+    test_spy::ble_authenticated = true;
+    const auto updates = DisplayService::spy_update_count;
+    DisplayService::spy_worker_busy = true;
+    if (full_poll) {
+      now = 30000;
+      A::check_timers(orch); // The full poll suppresses the fast poll on this tick.
+      CHECK(f.stub_bms.status_reads == 0);
+    } else {
+      A::on_bms_status_timer(orch);
+    }
+    CHECK(DisplayService::spy_update_count == updates + 1);
+    CHECK(DisplayService::spy_last_update_wait);
+    CHECK_FALSE(DisplayService::spy_worker_busy);
+    CHECK(DisplayService::spy_last_update_battery.is_charging ==
+          is_bms_charging(transition.after_charge));
+    CHECK(DisplayService::spy_last_update_battery.is_plugged_in ==
+          bms_power_source_has_external_input(transition.after_source));
+    CHECK(test_spy::ble_notify_charging_status_count == 1);
+    // Full polling already owns PMID recovery; only the fast path requests it here.
+    CHECK(test_spy::ensure_pmid_healthy_count == (full_poll ? 0 : 1));
+    now += 5000;
+    A::on_bms_status_timer(orch);
+    CHECK(DisplayService::spy_update_count == updates + 1);
+    CHECK(test_spy::ble_notify_charging_status_count == 1);
+  }
+}
+
+TEST_CASE("BMS icons: unchanged charging and source only refresh the BLE snapshot",
+          "[Orchestrator][bms_icons]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  PowerSnapshot previous{};
+  previous.charging_status = BmsChargingState::FastCharge;
+  previous.charger_status.charging_state = BmsChargingState::FastCharge;
+  previous.charger_status.power_source = BmsPowerSource::UnknownAdapter;
+  A::set_latest_power(orch, previous);
+  test_spy::snapshot_to_return = previous;
+  test_spy::snapshot_to_return.battery_percentage = 75;
+  test_spy::snapshot_to_return.charging_status =
+      GENERATE(BmsChargingState::FastCharge, BmsChargingState::TaperCharge);
+  test_spy::snapshot_to_return.charger_status.charging_state =
+      test_spy::snapshot_to_return.charging_status;
+  test_spy::ble_initialized = true;
+  const auto updates = DisplayService::spy_update_count;
+  A::on_bms_timer(orch);
+  CHECK(test_spy::ble_update_status_called);
+  CHECK_FALSE(test_spy::ble_notify_charging_status_called);
+  CHECK(DisplayService::spy_update_count == updates);
+  CHECK(A::latest_power(orch).battery_percentage == 75);
+}
+
+TEST_CASE("BMS icons: full-poll transitions respect background suppression",
+          "[Orchestrator][bms_icons]") {
+  const auto screen = GENERATE(Screen::Settings, Screen::PairingPasskey, Screen::Info);
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  f.ui_manager.set_screen(screen);
+  A::set_setup_session_active(orch, screen == Screen::Info);
+  test_spy::snapshot_to_return.charging_status = BmsChargingState::FastCharge;
+  test_spy::snapshot_to_return.charger_status.charging_state = BmsChargingState::FastCharge;
+  test_spy::snapshot_to_return.charger_status.power_source = BmsPowerSource::UnknownAdapter;
+  test_spy::ble_initialized = true;
+  const auto updates = DisplayService::spy_update_count;
+  A::on_bms_timer(orch);
+  CHECK(A::build_context(orch).battery.is_charging);
+  CHECK(test_spy::ble_notify_charging_status_count == 1);
+  CHECK(DisplayService::spy_update_count == updates);
+  CHECK(f.ui_manager.current_screen() == screen);
+}
+
+TEST_CASE("BMS icons: a full-poll safety trip takes precedence over charging feedback",
+          "[Orchestrator][bms_icons]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  test_spy::snapshot_to_return.charging_status = BmsChargingState::FastCharge;
+  test_spy::snapshot_to_return.charger_status.power_source = BmsPowerSource::UnknownAdapter;
+  test_spy::snapshot_to_return.ship_mode_request = ShipModeRequest::OverTemperature;
+  test_spy::ble_initialized = true;
+  A::on_bms_timer(orch);
+  CHECK(test_spy::shutdown_called);
+  CHECK_FALSE(test_spy::ble_notify_charging_status_called);
+  CHECK(DisplayService::spy_last_screen == Screen::ShutdownTemperature);
+  CHECK(DisplayService::spy_update_count == 1);
 }
 
 TEST_CASE("on_bms_status_timer: charging transition pushes a charging-status notify",
@@ -8894,6 +9214,7 @@ TEST_CASE("apply_settings_change: AlwaysOff to AlwaysOn starts GPS service",
 
 TEST_CASE("apply_settings_change: AlwaysOn to AlwaysOff sleeps GPS", "[Orchestrator][gps_sync]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.settings.gps_mode = GpsMode::AlwaysOn;
   auto orch = f.make_orchestrator();
 
@@ -8918,6 +9239,7 @@ TEST_CASE("apply_settings_change: AlwaysOn to AlwaysOff sleeps GPS", "[Orchestra
 TEST_CASE("AlwaysOff clears an existing fix and keeps GPS inactive when tracking starts",
           "[Orchestrator][gps_sync][tracking]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.settings.wifi_enabled = false;
   f.settings.gps_mode = GpsMode::AlwaysOn;
   auto orch = f.make_orchestrator();
@@ -8973,6 +9295,7 @@ TEST_CASE("AlwaysOff clears an existing fix and keeps GPS inactive when tracking
 TEST_CASE("OnWhenTracking clears an existing fix and stays inactive while idle",
           "[Orchestrator][gps_sync][tracking]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.settings.wifi_enabled = false;
   f.settings.gps_mode = GpsMode::AlwaysOn;
   auto orch = f.make_orchestrator();
@@ -9032,6 +9355,7 @@ TEST_CASE("start_tracking: OnWhenTracking mode starts GPS service", "[Orchestrat
 
 TEST_CASE("stop_tracking: OnWhenTracking mode sleeps GPS", "[Orchestrator][gps_sync]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.settings.gps_mode = GpsMode::OnWhenTracking;
   auto orch = f.make_orchestrator();
 
@@ -9105,6 +9429,7 @@ TEST_CASE("prepare_for_sleep: active GPS calls stop (no GNSS stop)",
 TEST_CASE("prepare_for_sleep: inactive GPS calls request_sleep",
           "[Orchestrator][gps_sync][sleep]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.settings.gps_mode = GpsMode::AlwaysOff;
   auto orch = f.make_orchestrator();
 
@@ -9155,6 +9480,7 @@ TEST_CASE("BLE config set: AlwaysOff to AlwaysOn starts GPS", "[Orchestrator][gp
 
 TEST_CASE("BLE config set: AlwaysOn to AlwaysOff sleeps GPS", "[Orchestrator][gps_sync][ble]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.settings.gps_mode = GpsMode::AlwaysOn;
   auto orch = f.make_orchestrator();
 
@@ -12188,9 +12514,93 @@ TEST_CASE("Idle boot clears retained tracking and honors Always On GPS",
   CHECK(test_spy::gps_sleep_interval_ms == 0);
 }
 
+TEST_CASE("GPS stays out of sleep maintenance before and during manufacturing",
+          "[Orchestrator][gps_onboarding]") {
+  TestFixture f;
+  SECTION("tracking-only GPS") { f.settings.gps_mode = GpsMode::OnWhenTracking; }
+  SECTION("always-off GPS") { f.settings.gps_mode = GpsMode::AlwaysOff; }
+  const auto saved_mode = f.settings.gps_mode;
+  auto orch = f.make_orchestrator();
+  orch.init(WakeCause::PowerOn);
+  CHECK(test_spy::gps_task_start_count == 0);
+  CHECK(test_spy::gps_sleeping_start_count == 0);
+
+  A::enter_manufacturing_mode(orch);
+  A::pause_sensitive_services(orch);
+  A::resume_sensitive_services(orch);
+  CHECK(test_spy::gps_task_start_count == 0);
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    A::trigger_gps_test(orch);
+    CHECK(test_spy::gps_started);
+    A::pause_sensitive_services(orch);
+    const auto starts = test_spy::gps_start_count;
+    A::resume_sensitive_services(orch);
+    CHECK(test_spy::gps_start_count > starts);
+    f.ui_manager.reset_to_home();
+    A::finish_gps_test(orch);
+    CHECK(test_spy::gps_sleeping_start_count == 0);
+  }
+  A::prepare_for_sleep(orch, 60000);
+  CHECK_FALSE(test_spy::gps_sleep_requested);
+  CHECK(A::settings(orch).gps_mode == saved_mode);
+  CHECK_FALSE(A::settings(orch).onboarding_done);
+}
+
+TEST_CASE("Failed tracking start before onboarding leaves GPS awake",
+          "[Orchestrator][gps_onboarding]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  test_spy::create_route_result = false;
+  CHECK_FALSE(A::start_tracking(orch));
+  CHECK(test_spy::gps_sleeping_start_count == 0);
+  CHECK(test_spy::gps_task_start_count == 0);
+}
+
+TEST_CASE("Completing onboarding resumes GPS sleep policy", "[Orchestrator][gps_onboarding]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  orch.init(WakeCause::PowerOn);
+  REQUIRE(test_spy::gps_task_start_count == 0);
+  CP2_ALLOW_CONFIG_WRITES(f);
+  SECTION("inactive GPS starts maintenance") {
+    REQUIRE(A::mark_onboarding_done(orch));
+    CHECK(test_spy::gps_task_start_count == 1);
+    CHECK(test_spy::gps_sleeping_start_count == 1);
+  }
+  SECTION("active GPS test is preserved until exit") {
+    A::trigger_gps_test(orch);
+    REQUIRE(A::mark_onboarding_done(orch));
+    CHECK(test_spy::gps_task_start_count == 1);
+    CHECK(test_spy::gps_sleeping_start_count == 0);
+    f.ui_manager.reset_to_home();
+    A::finish_gps_test(orch);
+    CHECK(test_spy::gps_sleeping_started);
+  }
+  CHECK(A::settings(orch).gps_mode == GpsMode::OnWhenTracking);
+}
+
+TEST_CASE("Onboarding GPS reconciliation preserves existing workers",
+          "[Orchestrator][gps_onboarding]") {
+  TestFixture f;
+  f.settings.gps_mode = GpsMode::AlwaysOn;
+  auto orch = f.make_orchestrator();
+  orch.init(WakeCause::PowerOn);
+  REQUIRE(test_spy::gps_task_start_count == 1);
+  GoSettings candidate = A::settings(orch);
+  candidate.onboarding_done = true;
+  SECTION("acquisition remains active") {}
+  SECTION("new settings select sleep") { candidate.gps_mode = GpsMode::AlwaysOff; }
+  REQUIRE(A::activate_settings_candidate(orch, candidate, false));
+  CHECK(test_spy::gps_task_start_count == 1);
+  CHECK(test_spy::gps_start_count == 1);
+  CHECK(test_spy::gps_sleeping_start_count == (candidate.gps_mode == GpsMode::AlwaysOff ? 1 : 0));
+}
+
 TEST_CASE("GPS sleep: initialization selects GPS mode without restoring tracking",
           "[Orchestrator][gps_sleep]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   WakeCause cause = WakeCause::Button;
   bool expected_active = true;
   test_spy::state_to_load.tracking_state = TrackingState::Recording;
@@ -12221,6 +12631,7 @@ TEST_CASE("GPS sleep: initialization selects GPS mode without restoring tracking
 TEST_CASE("Tracking checks GPS sleep once and provisioning resumes the selected job",
           "[Orchestrator][gps_sleep][provisioning]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.settings.wifi_enabled = false;
   auto orch = f.make_orchestrator();
   CP2_ALLOW_CONFIG_WRITES(f);
@@ -12264,6 +12675,7 @@ TEST_CASE("Tracking checks GPS sleep once and provisioning resumes the selected 
 TEST_CASE("GPS sleep: initialization configures maintenance once and timers leave it alone",
           "[Orchestrator][gps_sleep]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   uint32_t expected = 300000u;
   SECTION("long idle interval is not capped") {
     f.settings.idle_interval_seconds = 900;
@@ -13402,6 +13814,88 @@ TEST_CASE("Handoff: connection window precedes the nonconnectable handoff delay"
   }
 }
 
+TEST_CASE("BLE icons: grace expiry hides availability before teardown and retries a busy display",
+          "[Orchestrator][ble_icons]") {
+  const bool wifi_enabled = GENERATE(false, true);
+  TestFixture f;
+  f.settings.wifi_enabled = wifi_enabled;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  A::unlock(orch);
+  now += 3000;
+  A::connectivity(orch);
+  A::auto_lock(orch);
+  REQUIRE(A::window_active(orch));
+  // Isolate the icon change from the lock snackbar's expiry repaint.
+  f.ui_manager.show_snackbar(nullptr, true);
+  REQUIRE(A::update_display(orch));
+  REQUIRE(DisplayService::spy_last_update_connectivity.ble_enabled);
+  const auto updates = DisplayService::spy_update_count;
+  now = A::window_deadline(orch) - 1;
+  A::check_timers(orch);
+  CHECK(test_spy::ble_connectable);
+  CHECK(DisplayService::spy_update_count == updates);
+  ++now;
+  DisplayService::spy_worker_busy = true;
+  A::check_timers(orch);
+  REQUIRE(A::returning(orch));
+  REQUIRE(test_spy::ble_initialized);
+  CHECK_FALSE(test_spy::ble_connectable);
+  CHECK_FALSE(A::build_context(orch).connectivity.ble_enabled);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  CHECK(DisplayService::spy_last_update_connectivity.ble_enabled);
+  DisplayService::spy_worker_busy = false;
+  now += 100;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_enabled);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_connected);
+  now += 2900;
+  A::check_timers(orch);
+  CHECK_FALSE(test_spy::ble_initialized);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_enabled);
+}
+
+TEST_CASE("BLE icons: grace expiry preserves menu suppression and unlock restores availability",
+          "[Orchestrator][ble_icons]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  A::unlock(orch);
+  A::auto_lock(orch);
+  f.ui_manager.set_screen(Screen::MainMenu);
+  const auto updates = DisplayService::spy_update_count;
+  now = A::window_deadline(orch);
+  A::check_timers(orch);
+  REQUIRE(A::returning(orch));
+  CHECK_FALSE(A::build_context(orch).connectivity.ble_enabled);
+  CHECK(DisplayService::spy_update_count == updates);
+  CHECK(f.ui_manager.current_screen() == Screen::MainMenu);
+  f.ui_manager.reset_to_home();
+  REQUIRE(A::update_display(orch));
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_enabled);
+  A::unlock(orch);
+  CHECK(test_spy::ble_initialized);
+  CHECK(test_spy::ble_connectable);
+  CHECK(DisplayService::spy_last_update_connectivity.ble_enabled);
+}
+
+TEST_CASE("BLE icons: an existing link stays visible when advertising is suppressed",
+          "[Orchestrator][ble_icons]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  test_spy::ble_initialized = true;
+  test_spy::ble_connected = true;
+  test_spy::ble_authenticated = GENERATE(false, true);
+  test_spy::ble_connectable = false;
+  const auto ctx = A::build_context(orch);
+  CHECK(ctx.connectivity.ble_enabled);
+  CHECK(ctx.connectivity.ble_connected == test_spy::ble_authenticated);
+}
+
 TEST_CASE("Handoff: provisioning keeps BLE window lifecycle without spinning the event loop",
           "[Orchestrator][handoff][timeout][regression]") {
   const bool locked = GENERATE(false, true);
@@ -14455,6 +14949,7 @@ TEST_CASE("Automatic setup is limited to cold boot and an explicit Wi-Fi enable"
 TEST_CASE("Sleeping fallback uses the configured GPS interval regardless of elapsed time",
           "[Orchestrator][fallback][gps]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.settings.wifi_enabled = true;
   f.settings.idle_interval_seconds = 900;
   auto orch = f.make_orchestrator();
@@ -14609,6 +15104,7 @@ TEST_CASE("Failed tracking reset clears intent and starts recording while GPS sl
 TEST_CASE("Tracking restart persistence failures do not issue an unsafe reset",
           "[Orchestrator][gps_restart]") {
   TestFixture f;
+  f.settings.onboarding_done = true;
   f.stub_bms.status.power_source = BmsPowerSource::None;
   auto orch = f.make_orchestrator();
   test_spy::gps_remaining_ms = 300000;
@@ -15176,14 +15672,17 @@ TEST_CASE("Measurement History commands dispatch independently of tracking ident
   Event event{};
   event.type = EventType::BleHistoryWrite;
   test_spy::ble_history_decode_result.op = BleHistoryOp::List;
+  test_spy::ble_pending_history_len = 1;
   A::dispatch(orch, event);
   CHECK(test_spy::ble_measurement_list_after == 7);
   CHECK_FALSE(test_spy::ble_history_list_called);
   test_spy::ble_history_decode_result.op = BleHistoryOp::Start;
+  test_spy::ble_pending_history_len = 1;
   A::dispatch(orch, event);
   CHECK(test_spy::ble_measurement_start == session);
   CHECK_FALSE(test_spy::ble_history_start_called);
   test_spy::ble_history_decode_result.op = BleHistoryOp::Delete;
+  test_spy::ble_pending_history_len = 1;
   A::dispatch(orch, event);
   CHECK(test_spy::ble_measurement_delete == session);
   CHECK_FALSE(test_spy::ble_history_delete_called);
@@ -15316,21 +15815,25 @@ TEST_CASE("Tracking duration BLE commands reject invalid requests without changi
   request.duration_minutes = 30;
   Event event{};
   event.type = EventType::BleConfigWrite;
+  test_spy::ble_pending_config_len = 1;
   A::dispatch(orch, event);
   CHECK_FALSE(test_spy::ble_last_command_success);
   CHECK(std::string(test_spy::ble_last_command_error) == "not_tracking");
   request.cmd = BleCommand::StartTracking;
+  test_spy::ble_pending_config_len = 1;
   A::dispatch(orch, event);
   REQUIRE(test_spy::ble_last_command_success);
   CHECK(A::tracking_deadline(orch) == 30 * TRACKING_MINUTE_MS);
   request.cmd = BleCommand::SetTrackingDuration;
   request.duration_minutes = 0;
   request.has_invalid_config_values = true;
+  test_spy::ble_pending_config_len = 1;
   A::dispatch(orch, event);
   CHECK_FALSE(test_spy::ble_last_command_success);
   CHECK(std::string(test_spy::ble_last_command_error) == "invalid_config_value");
   CHECK(A::tracking_deadline(orch) == 30 * TRACKING_MINUTE_MS);
   request.has_invalid_config_values = false;
+  test_spy::ble_pending_config_len = 1;
   A::dispatch(orch, event);
   CHECK(test_spy::ble_last_command_success);
   CHECK(A::tracking_deadline(orch) == 0);
@@ -15460,4 +15963,466 @@ TEST_CASE("OTA is ignored in Recording and Paused without interrupting the sessi
     A::dispatch(orch, event);
     CHECK(test_spy::ota_run_wifi_count == 0);
   }
+}
+
+static void check_ble_idle(Orchestrator &orch) {
+  A::check_ble_idle_timeout(orch);
+  A::connectivity(orch);
+}
+
+static void connect_idle_ble(Orchestrator &orch) {
+  A::unlock(orch);
+  REQUIRE(test_spy::ble_initialized);
+  test_spy::ble_connected = true;
+  test_spy::ble_authenticated = true;
+  Event event{};
+  event.type = EventType::BleConnected;
+  A::dispatch(orch, event);
+  A::lock(orch);
+  check_ble_idle(orch);
+}
+
+TEST_CASE("BLE icons: idle timeout submits disconnected state even while display is busy",
+          "[Orchestrator][ble_icons]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  REQUIRE(DisplayService::spy_last_update_connectivity.ble_connected);
+  const auto updates = DisplayService::spy_update_count;
+  DisplayService::spy_worker_busy = true;
+  now += 60000;
+  A::check_ble_idle_timeout(orch);
+  CHECK_FALSE(test_spy::ble_initialized);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  CHECK(DisplayService::spy_last_update_wait);
+  CHECK_FALSE(DisplayService::spy_worker_busy);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_enabled);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_connected);
+  A::check_ble_idle_timeout(orch);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+}
+
+TEST_CASE("BLE icons: delayed activation paints once after Wi-Fi cleanup",
+          "[Orchestrator][ble_icons]") {
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  A::unlock(orch);
+  REQUIRE_FALSE(DisplayService::spy_last_update_connectivity.ble_enabled);
+  const auto updates = DisplayService::spy_update_count;
+  now += 3000;
+  test_spy::wifi_suspend_ready = false;
+  A::connectivity(orch);
+  REQUIRE(A::handoff(orch));
+  REQUIRE_FALSE(test_spy::ble_initialized);
+  CHECK(DisplayService::spy_update_count == updates);
+  DisplayService::spy_worker_busy = true;
+  test_spy::wifi_suspend_ready = true;
+  A::finish_wifi_suspend(orch);
+  REQUIRE(test_spy::ble_initialized);
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_enabled);
+  DisplayService::spy_worker_busy = false;
+  now += 100;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+  CHECK(DisplayService::spy_last_update_connectivity.ble_enabled);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_connected);
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+}
+
+TEST_CASE("BLE icons: failed activation waits for successful retry before repainting",
+          "[Orchestrator][ble_icons]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  test_spy::ble_start_advertising_result = false;
+  A::unlock(orch);
+  REQUIRE_FALSE(test_spy::ble_initialized);
+  REQUIRE_FALSE(DisplayService::spy_last_update_connectivity.ble_enabled);
+  const auto updates = DisplayService::spy_update_count;
+  now += 1000;
+  A::connectivity(orch);
+  REQUIRE_FALSE(test_spy::ble_initialized);
+  CHECK(DisplayService::spy_update_count == updates);
+  test_spy::ble_start_advertising_result = true;
+  DisplayService::spy_worker_busy = true;
+  now += 1000;
+  A::connectivity(orch);
+  REQUIRE(test_spy::ble_initialized);
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 1);
+  CHECK_FALSE(DisplayService::spy_last_update_connectivity.ble_enabled);
+  DisplayService::spy_worker_busy = false;
+  now += 100;
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+  CHECK(DisplayService::spy_last_update_connectivity.ble_enabled);
+  A::check_timers(orch);
+  CHECK(DisplayService::spy_update_count == updates + 2);
+}
+
+TEST_CASE("BLE icons: activation and idle timeout preserve background screen suppression",
+          "[Orchestrator][ble_icons]") {
+  const auto screen = GENERATE(Screen::MainMenu, Screen::PairingPasskey);
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  SECTION("activation retry") {
+    test_spy::ble_start_advertising_result = false;
+    A::unlock(orch);
+    f.ui_manager.set_screen(screen);
+    const auto updates = DisplayService::spy_update_count;
+    test_spy::ble_start_advertising_result = true;
+    now += 1000;
+    A::connectivity(orch);
+    CHECK(test_spy::ble_initialized);
+    A::check_timers(orch);
+    CHECK(DisplayService::spy_update_count == updates);
+  }
+  SECTION("idle timeout") {
+    connect_idle_ble(orch);
+    f.ui_manager.set_screen(screen);
+    const auto updates = DisplayService::spy_update_count;
+    now += 60000;
+    A::check_ble_idle_timeout(orch);
+    CHECK_FALSE(test_spy::ble_initialized);
+    CHECK(DisplayService::spy_update_count == updates);
+  }
+  CHECK(f.ui_manager.current_screen() == screen);
+}
+
+TEST_CASE("BLE idle: Locked Idle releases after 60 seconds across clock wrap",
+          "[Orchestrator][ble_idle]") {
+  for (uint32_t start : {0u, 100u, UINT32_MAX - 30000u}) {
+    TestFixture f;
+    f.settings.wifi_enabled = false;
+    auto orch = f.make_orchestrator();
+    uint32_t now = start;
+    ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+    connect_idle_ble(orch);
+    check_ble_idle(orch);
+    CHECK(test_spy::ble_connected);
+    // Zero is reserved for an inactive timer; a start at zero uses tick one.
+    now = (start == 0 ? 1u : start) + 59999;
+    // Periodic publication must not extend the lifetime of a subscribed client.
+    f.ble_service.notify_measures({}, {}, 0);
+    f.ble_service.update_config(A::settings(orch));
+    check_ble_idle(orch);
+    CHECK(test_spy::ble_connected);
+    ++now;
+    check_ble_idle(orch);
+    CHECK_FALSE(test_spy::ble_connected);
+    CHECK_FALSE(test_spy::ble_connectable);
+    CHECK_FALSE(test_spy::ble_notify_command_result_called);
+    CHECK_FALSE(test_spy::ble_initialized);
+    CHECK_FALSE(A::window_active(orch));
+    CHECK_FALSE(A::settings(orch).wifi_enabled);
+  }
+}
+
+TEST_CASE("BLE idle: unlocked and either tracking state defer the full idle interval",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  f.settings.auto_lock_seconds = 0;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  SECTION("unlocked") { A::unlock(orch); }
+  SECTION("recording") { REQUIRE(A::start_tracking(orch)); }
+  SECTION("paused") {
+    REQUIRE(A::start_tracking(orch));
+    REQUIRE(A::pause_tracking(orch));
+  }
+  now += 120000;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  if (A::tracking_active(orch)) {
+    A::stop_tracking(orch);
+  }
+  A::lock(orch);
+  check_ble_idle(orch);
+  now += 59999;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  ++now;
+  check_ble_idle(orch);
+  CHECK_FALSE(test_spy::ble_connected);
+}
+
+TEST_CASE("BLE idle: accepted writes renew the timer and invalid writes do not",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  CP2_ALLOW_CONFIG_WRITES(f);
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  now += 50000;
+  Event event{};
+  bool accepted = true;
+  SECTION("Config set") {
+    test_spy::ble_pending_config_len = 1;
+    test_spy::ble_config_decode_result.op = BleConfigOp::Set;
+    event.type = EventType::BleConfigWrite;
+  }
+  SECTION("History list") {
+    test_spy::ble_pending_history_len = 1;
+    test_spy::ble_history_decode_result.op = BleHistoryOp::List;
+    event.type = EventType::BleHistoryWrite;
+  }
+  SECTION("malformed Config") {
+    accepted = false;
+    test_spy::ble_pending_config_len = 1;
+    test_spy::ble_config_decode_result.op = BleConfigOp::Invalid;
+    event.type = EventType::BleConfigWrite;
+  }
+  SECTION("malformed History") {
+    accepted = false;
+    test_spy::ble_pending_history_len = 1;
+    test_spy::ble_history_decode_result.op = BleHistoryOp::Invalid;
+    event.type = EventType::BleHistoryWrite;
+  }
+  SECTION("rejected command") {
+    accepted = false;
+    test_spy::ble_pending_config_len = 1;
+    test_spy::ble_config_decode_result.op = BleConfigOp::Command;
+    test_spy::ble_config_decode_result.cmd = BleCommand::SetTrackingDuration;
+    event.type = EventType::BleConfigWrite;
+  }
+  A::dispatch(orch, event);
+  now += 10000;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected == accepted);
+  if (accepted) {
+    now += 49999;
+    check_ble_idle(orch);
+    CHECK(test_spy::ble_connected);
+    ++now;
+    check_ble_idle(orch);
+    CHECK_FALSE(test_spy::ble_connected);
+  }
+}
+
+TEST_CASE("BLE idle: History stays owned after done until the client sends end",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  // Both route and measurement streams retain this flag after their done notification.
+  BleServiceTestAccess::exporting(f.ble_service, true);
+  now += 600000;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  CHECK_FALSE(test_spy::ble_history_end_called);
+  test_spy::ble_pending_history_len = 1;
+  test_spy::ble_history_decode_result.op = BleHistoryOp::End;
+  Event event{};
+  event.type = EventType::BleHistoryWrite;
+  A::dispatch(orch, event);
+  REQUIRE(test_spy::ble_history_end_called);
+  now += 59999;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  ++now;
+  check_ble_idle(orch);
+  CHECK_FALSE(test_spy::ble_connected);
+}
+
+TEST_CASE("BLE idle: calibration keeps the connection until its result then restarts idle",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  test_spy::ble_pending_config_len = 1;
+  test_spy::ble_config_decode_result.op = BleConfigOp::Command;
+  test_spy::ble_config_decode_result.cmd = BleCommand::Co2Calibration;
+  Event event{};
+  event.type = EventType::BleConfigWrite;
+  A::dispatch(orch, event);
+  REQUIRE(test_spy::co2_calibration_requested);
+  now += 120000;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  event.type = EventType::Co2CalibrationDone;
+  event.co2_cal_result = static_cast<uint8_t>(Co2CalibrationResult::Failed);
+  A::dispatch(orch, event);
+  now += 59999;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  ++now;
+  check_ble_idle(orch);
+  CHECK_FALSE(test_spy::ble_connected);
+}
+
+TEST_CASE("BLE idle: pending writes wait for event dispatch before expiry",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  now += 60000;
+  test_spy::ble_pending_history_len = 1;
+  test_spy::ble_history_decode_result.op = BleHistoryOp::List;
+  A::check_timers(orch);
+  CHECK(test_spy::ble_connected);
+  CHECK_FALSE(test_spy::ble_history_list_called);
+  REQUIRE(f.ble_service.has_pending_writes());
+  Event event{};
+  event.type = EventType::BleHistoryWrite;
+  A::dispatch(orch, event);
+  REQUIRE(test_spy::ble_history_list_called);
+  CHECK_FALSE(f.ble_service.has_pending_writes());
+  now += 59999;
+  A::check_timers(orch);
+  CHECK(test_spy::ble_connected);
+  ++now;
+  A::check_timers(orch);
+  CHECK_FALSE(test_spy::ble_connected);
+}
+
+TEST_CASE("BLE idle: setup provisioning and OTA block release at expiry",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  now += 60000;
+  SECTION("setup") { A::set_setup_session_active(orch, true); }
+  SECTION("provisioning") { test_spy::wifi_provisioning_active = true; }
+  SECTION("OTA START before the OTA poll") { test_spy::ota_is_ble_active = true; }
+  SECTION("queued provisioning") { WifiServiceTestAccess::pending_request(f.wifi_service); }
+  SECTION("physical unlock") { A::unlock(orch); }
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+}
+
+TEST_CASE("BLE idle: reconnect starts a fresh interval", "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  now += 59000;
+  test_spy::ble_connected = false;
+  Event event{};
+  event.type = EventType::BleDisconnected;
+  A::dispatch(orch, event);
+  connect_idle_ble(orch);
+  now += 59999;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  ++now;
+  check_ble_idle(orch);
+  CHECK_FALSE(test_spy::ble_connected);
+}
+
+TEST_CASE("BLE idle: release resumes retained Wi-Fi through the existing handoff",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  f.settings.local_server_enabled = true;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  test_spy::wifi_has_saved_networks = true;
+  test_spy::wifi_is_online = true;
+  test_spy::wifi_has_been_online = true;
+  A::unlock(orch);
+  now += 3000;
+  check_ble_idle(orch);
+  connect_idle_ble(orch);
+  now += 60000;
+  check_ble_idle(orch);
+  CHECK_FALSE(test_spy::ble_initialized);
+  CHECK(A::wifi_active(orch));
+  CHECK(A::settings(orch).wifi_enabled);
+  CHECK(test_spy::wifi_resume_count == 1);
+  CHECK(test_spy::cloud_start_count == 1);
+  CHECK(f.local_api.access() == ConfigAccess::ReadWrite);
+  CHECK(f.stub_bms.reset_requests == 0);
+}
+
+TEST_CASE("BLE idle: provisioning dispatch and scan completion restart idle",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 100;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  A::unlock(orch);
+  now += 3000;
+  check_ble_idle(orch);
+  connect_idle_ble(orch);
+  now += 60000;
+  WifiServiceTestAccess::pending_request(f.wifi_service);
+  A::check_timers(orch);
+  CHECK_FALSE(test_spy::wifi_provisioning_active);
+  REQUIRE(f.wifi_service.has_pending_ble_provisioning_request());
+  Event request{};
+  request.type = EventType::BleProvisioningRequest;
+  A::dispatch(orch, request);
+  REQUIRE(test_spy::wifi_provisioning_active);
+  CHECK_FALSE(f.wifi_service.has_pending_ble_provisioning_request());
+  now += 120000;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  Event event{};
+  event.type = EventType::BleProvisioningScanComplete;
+  A::dispatch(orch, event);
+  now += 59999;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  ++now;
+  check_ble_idle(orch);
+  CHECK_FALSE(test_spy::ble_connected);
+}
+
+TEST_CASE("BLE idle: an accepted write at clock rollover restarts the zero-sentinel timer",
+          "[Orchestrator][ble_idle]") {
+  TestFixture f;
+  f.settings.wifi_enabled = false;
+  auto orch = f.make_orchestrator();
+  uint32_t now = UINT32_MAX - 50000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  connect_idle_ble(orch);
+  now = 0;
+  test_spy::ble_pending_history_len = 1;
+  test_spy::ble_history_decode_result.op = BleHistoryOp::List;
+  Event event{};
+  event.type = EventType::BleHistoryWrite;
+  A::dispatch(orch, event);
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  now = 60000;
+  check_ble_idle(orch);
+  CHECK(test_spy::ble_connected);
+  now = 60001;
+  check_ble_idle(orch);
+  CHECK_FALSE(test_spy::ble_connected);
 }

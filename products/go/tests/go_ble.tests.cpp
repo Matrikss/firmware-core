@@ -655,9 +655,11 @@ TEST_CASE("BLE: on_config_write stores data and take retrieves it") {
 
   uint8_t write_data[] = {0xA1, 0x62, 0x6F, 0x70};
   BleServiceTestAccess::on_config_write(svc, write_data, sizeof(write_data));
+  CHECK(svc.has_pending_writes());
 
   uint8_t buf[256];
   size_t len = svc.take_pending_config_write(buf, sizeof(buf));
+  CHECK_FALSE(svc.has_pending_writes());
   REQUIRE(len == sizeof(write_data));
   CHECK(memcmp(buf, write_data, len) == 0);
 
@@ -718,9 +720,11 @@ TEST_CASE("BLE: on_history_write stores data and take retrieves it") {
 
   uint8_t write_data[] = {0xB1, 0x22, 0x33};
   BleServiceTestAccess::on_history_write(svc, write_data, sizeof(write_data));
+  CHECK(svc.has_pending_writes());
 
   uint8_t buf[256];
   size_t len = svc.take_pending_history_write(buf, sizeof(buf));
+  CHECK_FALSE(svc.has_pending_writes());
   REQUIRE(len == sizeof(write_data));
   CHECK(memcmp(buf, write_data, len) == 0);
 
@@ -3424,16 +3428,34 @@ TEST_CASE("BLE handoff suppresses disconnect advertising and reuses the stack") 
   StorageService storage(*null_cache_ptr, *null_nand_ptr);
   MockBleServer server;
   BleService svc(nullptr, storage, server);
+  CHECK_FALSE(svc.is_connectable());
   REQUIRE(svc.start_advertising());
+  CHECK(svc.is_connectable());
   BleServiceTestAccess::on_connect(svc, 1);
   REQUIRE(svc.set_connectable(false));
+  CHECK_FALSE(svc.is_connectable());
   const auto starts = server.start_advertising_count;
   BleServiceTestAccess::on_disconnect(svc, 1, 0);
   CHECK(server.start_advertising_count == starts);
   CHECK(svc.is_initialized());
   REQUIRE(svc.set_connectable(true));
+  CHECK(svc.is_connectable());
   CHECK(server.start_advertising_count == starts + 1);
   CHECK(server.deinit_count == 0);
+  svc.deinit();
+  CHECK_FALSE(svc.is_connectable());
+}
+
+TEST_CASE("BLE connectability stays disabled when advertising restart fails") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  MockBleServer server;
+  BleService svc(nullptr, storage, server);
+  REQUIRE(svc.start_advertising());
+  REQUIRE(svc.set_connectable(false));
+  server.start_advertising_result = false;
+  CHECK_FALSE(svc.set_connectable(true));
+  CHECK(svc.is_initialized());
+  CHECK_FALSE(svc.is_connectable());
 }
 
 TEST_CASE("BLE: notify_command_result encodes release_ble cmd string") {

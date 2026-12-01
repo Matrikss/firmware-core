@@ -85,6 +85,7 @@ static constexpr uint32_t BMS_INIT_RETRY_DELAY_MS = 100;
 static constexpr uint8_t CHARGING_BOOT_STATUS_ATTEMPTS = 3;
 static constexpr uint32_t CHARGING_BOOT_STATUS_RETRY_MS = 100;
 static constexpr uint32_t CHARGING_ONLY_POLL_INTERVAL_MS = 2000;
+static constexpr uint32_t BOOT_FEEDBACK_DELAY_MS = 500;
 
 namespace {
 struct FastPathWifiScan {
@@ -381,6 +382,9 @@ void GoApp::run_factory_learning_path(const RtcAppState & /*state*/) {
 
 bool GoApp::prepare_gps_for_sleep(RtcAppState &state, bool probe_receiver) {
   const auto settings = _board.load_settings();
+  if (!settings.onboarding_done) {
+    return false; // Leave the receiver available for manufacturing diagnostics.
+  }
   if (is_gps_active_at_boot(settings, state)) {
     state.gps_wake_deadline_ms = 0;
     return false;
@@ -1143,6 +1147,10 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
       led.back_set_brightness(settings.back_led_brightness);
       led.back_animate(BackAnimation::Boot);
       buzzer.play(PATTERN_BOOT, PATTERN_BOOT_COUNT);
+      if (settings.buzzer_enabled || settings.back_led_brightness != LedBrightness::Off) {
+        // Allow the melody and LED chase to progress before radio startup.
+        RTOS::delay_ms(BOOT_FEEDBACK_DELAY_MS);
+      }
     }
   }
 

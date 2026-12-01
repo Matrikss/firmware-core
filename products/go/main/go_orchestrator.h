@@ -127,6 +127,8 @@ private:
   enum class BleWindow : uint8_t { Closed, Pending, Open };
   BleWindow _ble_window = BleWindow::Closed;
   uint32_t _ble_window_deadline_ms = 0;
+  uint32_t _ble_idle_since_ms = 0; // Zero means the idle timer is inactive.
+  bool _co2_calibration_pending = false;
   bool _wifi_fallback = false;
   bool _wifi_setup_pending = false;
 
@@ -152,8 +154,8 @@ private:
   uint32_t _last_input_ms = 0; ///< Inactivity baseline: input or explicit UI exit
   bool _shutting_down = false;
   uint32_t _snackbar_refresh_deadline_ms = 0; ///< 0 = inactive; non-zero = absolute deadline
-  bool _display_feedback_pending = false;
-  uint32_t _display_feedback_retry_ms = 0;
+  bool _display_feedback_pending = false;     ///< Current UI state still needs an accepted frame.
+  uint32_t _display_feedback_retry_ms = 0;    ///< Absolute uptime deadline for a Home retry.
   bool _display_has_snackbar = false; ///< Last accepted frame, including an in-flight refresh
   bool _first_measurement_done = false;
   bool _tracking_status_was_visible = false; ///< Detect Status exit once; not RTC-persisted
@@ -357,8 +359,12 @@ private:
   void refresh_tracking_status();
   uint32_t compute_queue_timeout_ms() const;
   void check_timers();
+  bool ble_idle_timeout_allowed() const;
+  void reset_ble_idle_timer();
+  void check_ble_idle_timeout();
   void on_bms_timer();
   void on_bms_status_timer();
+  void update_charging_feedback();
   void on_inactivity_timeout();
   void reschedule_sensor_timer(const GoSettings &previous_settings);
 
