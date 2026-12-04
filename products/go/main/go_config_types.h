@@ -56,7 +56,7 @@ enum class GoConfigField : uint32_t {
 constexpr int TRACKING_INTERVAL_SECONDS_MIN = 1;
 constexpr int TRACKING_INTERVAL_SECONDS_MAX = 3600;
 constexpr int TRACKING_INTERVAL_SECONDS_DEFAULT = 10;
-constexpr int IDLE_INTERVAL_SECONDS_MIN = TRACKING_INTERVAL_SECONDS_MIN;
+constexpr int IDLE_INTERVAL_SECONDS_MIN = 300;
 constexpr int IDLE_INTERVAL_SECONDS_MAX = TRACKING_INTERVAL_SECONDS_MAX;
 constexpr int IDLE_INTERVAL_SECONDS_DEFAULT = 300;
 
@@ -79,7 +79,7 @@ inline bool is_idle_interval_seconds_valid(int value) {
 
 inline bool is_gps_mode_valid(int value) {
   return value >= static_cast<int>(GpsMode::AlwaysOff) &&
-         value <= static_cast<int>(GpsMode::AlwaysOn);
+         value <= static_cast<int>(GpsMode::OnWhenTracking);
 }
 
 inline bool is_led_brightness_valid(int value) {

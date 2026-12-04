@@ -208,7 +208,7 @@ TEST_CASE("energy saving interval migrates independently of the normal interval"
 }
 
 TEST_CASE("Idle interval preserves valid seconds across Wi-Fi changes", "[settings][interval]") {
-  for (int interval : {1, 3, 10, 17, 30, 60, 299, 300, 301, 420, 900, 3599, 3600}) {
+  for (int interval : {300, 301, 420, 900, 3599, 3600}) {
     CAPTURE(interval);
     FakeConfigStore store;
     GoSettings settings;
@@ -229,7 +229,7 @@ TEST_CASE("Idle interval preserves valid seconds across Wi-Fi changes", "[settin
 
 TEST_CASE("Idle rejects out-of-range intervals and recovers invalid stored values",
           "[settings][interval]") {
-  for (int interval : {-1, 0, 3601}) {
+  for (int interval : {-1, 0, 1, 3, 10, 17, 30, 60, 299, 3601}) {
     CAPTURE(interval);
     FakeConfigStore store;
     GoSettings settings;
@@ -238,7 +238,16 @@ TEST_CASE("Idle rejects out-of-range intervals and recovers invalid stored value
     CHECK_FALSE(save_go_settings(store, settings));
     CHECK(store.write_attempt_count() == 0);
     REQUIRE(store.set_int("es_mi", interval) == ConfigStoreResult::OK);
-    CHECK(load_go_settings(store).idle_interval_seconds == 300);
+    REQUIRE(store.set_int("mi", 17) == ConfigStoreResult::OK);
+    const int writes_before_load = store.write_attempt_count();
+    const auto loaded = load_go_settings(store);
+    CHECK(loaded.idle_interval_seconds == 300);
+    CHECK(loaded.tracking_interval_seconds == 17);
+    CHECK(store.write_attempt_count() == writes_before_load);
+    REQUIRE(save_go_settings(store, loaded));
+    int persisted = 0;
+    REQUIRE(store.get_int("es_mi", persisted) == ConfigStoreResult::OK);
+    CHECK(persisted == 300);
   }
 }
 
@@ -285,7 +294,7 @@ TEST_CASE("save then load round-trips all fields", "[settings]") {
 
   GoSettings original;
   original.tracking_interval_seconds = 60;
-  original.gps_mode = GpsMode::AlwaysOn;
+  original.gps_mode = GpsMode::AlwaysOff;
   original.wifi_enabled = false;
   original.use_fahrenheit = true;
   original.use_feet = true;
@@ -363,7 +372,7 @@ TEST_CASE("shared Go config validation covers interface-managed fields", "[setti
 
   REQUIRE(is_gps_mode_valid(static_cast<int>(GpsMode::AlwaysOff)));
   REQUIRE(is_gps_mode_valid(static_cast<int>(GpsMode::OnWhenTracking)));
-  REQUIRE(is_gps_mode_valid(static_cast<int>(GpsMode::AlwaysOn)));
+  REQUIRE_FALSE(is_gps_mode_valid(2));
   REQUIRE_FALSE(is_gps_mode_valid(-1));
   REQUIRE_FALSE(is_gps_mode_valid(3));
 
@@ -709,12 +718,6 @@ TEST_CASE("round-trip preserves each GpsMode value", "[settings]") {
     REQUIRE(save_go_settings(store, s));
     REQUIRE(load_go_settings(store).gps_mode == GpsMode::OnWhenTracking);
   }
-
-  SECTION("AlwaysOn") {
-    s.gps_mode = GpsMode::AlwaysOn;
-    REQUIRE(save_go_settings(store, s));
-    REQUIRE(load_go_settings(store).gps_mode == GpsMode::AlwaysOn);
-  }
 }
 
 TEST_CASE("save rejects invalid tracking_interval_seconds", "[settings][validation]") {
@@ -733,8 +736,10 @@ TEST_CASE("save rejects invalid gps_mode", "[settings][validation]") {
   GoSettings s;
 
   // Force an out-of-range enum value
-  s.gps_mode = static_cast<GpsMode>(3);
-  REQUIRE_FALSE(save_go_settings(store, s));
+  for (const int value : {2, 3}) {
+    s.gps_mode = static_cast<GpsMode>(value);
+    REQUIRE_FALSE(save_go_settings(store, s));
+  }
 }
 
 TEST_CASE("all Auto Lock choices survive save and reload", "[settings][auto-lock]") {
@@ -1066,13 +1071,13 @@ TEST_CASE("mode migration preserves numeric intervals and ignores every legacy m
     REQUIRE(store.set_int("opm", legacy_mode) == ConfigStoreResult::OK);
     REQUIRE(store.set_int("mi", 17) == ConfigStoreResult::OK);
     REQUIRE(store.set_int("es_mi", 901) == ConfigStoreResult::OK);
-    REQUIRE(store.set_int("gpm", static_cast<int>(GpsMode::AlwaysOn)) == ConfigStoreResult::OK);
+    REQUIRE(store.set_int("gpm", static_cast<int>(GpsMode::AlwaysOff)) == ConfigStoreResult::OK);
     auto settings = load_go_settings(store);
     CHECK_FALSE(settings.wifi_enabled);
     CHECK_FALSE(settings.local_server_enabled);
     CHECK(settings.tracking_interval_seconds == 17);
     CHECK(settings.idle_interval_seconds == 901);
-    CHECK(settings.gps_mode == GpsMode::AlwaysOn);
+    CHECK(settings.gps_mode == GpsMode::AlwaysOff);
     settings.wifi_enabled = true;
     REQUIRE(save_go_settings(store, settings));
     CHECK(load_go_settings(store).wifi_enabled);
@@ -1102,11 +1107,11 @@ TEST_CASE("Wi-Fi disable preserves explicit Home Assistant preference", "[settin
 
 TEST_CASE("runtime policy separates cadence GPS sleep and correction selection",
           "[settings][policy]") {
-  for (int interval : {1, 299, 300, 301, 3600}) {
+  for (int interval : {300, 301, 3600}) {
     for (auto tracking : {TrackingState::Idle, TrackingState::Recording, TrackingState::Paused}) {
       for (bool wifi : {false, true}) {
         for (bool fallback : {false, true}) {
-          for (auto gps : {GpsMode::AlwaysOff, GpsMode::OnWhenTracking, GpsMode::AlwaysOn}) {
+          for (auto gps : {GpsMode::AlwaysOff, GpsMode::OnWhenTracking}) {
             CAPTURE(interval, tracking, wifi, fallback, gps);
             GoSettings settings;
             settings.idle_interval_seconds = interval;
@@ -1124,8 +1129,7 @@ TEST_CASE("runtime policy separates cadence GPS sleep and correction selection",
             CHECK(policy.sleep_allowed() == sleeps);
             CHECK(policy.bypass_temp_hum_corrections() == bypass);
             CHECK(policy.wifi_allowed() == (wifi && !active));
-            CHECK(policy.gps_active() ==
-                  (gps == GpsMode::AlwaysOn || (gps == GpsMode::OnWhenTracking && active)));
+            CHECK(policy.gps_active() == (gps == GpsMode::OnWhenTracking && active));
             const auto corrections =
                 effective_measurement_corrections(settings, tracking, fallback);
             CHECK(corrections.temperature.algorithm ==
@@ -1228,4 +1232,26 @@ TEST_CASE("Tracking restart does not set its latch when saving readings fails",
   const TrackingStartSnapshot readings{};
   CHECK_FALSE(save_pending_tracking_start(store, true, readings));
   CHECK_FALSE(pending_tracking_start(store));
+}
+
+TEST_CASE("retired Always On GPS setting falls back to tracking without a load-time write",
+          "[settings][migration][gps]") {
+  FakeConfigStore store;
+  constexpr int RETIRED_GPS_ALWAYS_ON = 2;
+  REQUIRE(store.set_int("gpm", RETIRED_GPS_ALWAYS_ON) == ConfigStoreResult::OK);
+  REQUIRE(store.set_int("mi", 17) == ConfigStoreResult::OK);
+  REQUIRE(store.set_int("es_mi", 901) == ConfigStoreResult::OK);
+
+  const auto settings = load_go_settings(store);
+  CHECK(settings.gps_mode == GpsMode::OnWhenTracking);
+  CHECK(settings.tracking_interval_seconds == 17);
+  CHECK(settings.idle_interval_seconds == 901);
+  int stored_mode = -1;
+  REQUIRE(store.get_int("gpm", stored_mode) == ConfigStoreResult::OK);
+  CHECK(stored_mode == RETIRED_GPS_ALWAYS_ON);
+
+  REQUIRE(save_go_settings(store, settings));
+  REQUIRE(store.get_int("gpm", stored_mode) == ConfigStoreResult::OK);
+  CHECK(stored_mode == 1);
+  CHECK(load_go_settings(store).gps_mode == GpsMode::OnWhenTracking);
 }

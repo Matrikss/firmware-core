@@ -97,8 +97,11 @@ a new session. It restores the saved display readings and renders the started
 session before sensor warmup finishes; see the
 [silent restart flow](gps_service.md#starting-tracking-while-gps-sleeps).
 It does not restore stale receiver deadlines after the power cycle.
-Timer and button wake with Wi-Fi enabled imply runtime fallback; a scan-selected
-SSID in the handoff permits a new connection attempt.
+Interactive startup clears runtime Wi-Fi fallback regardless of wake cause.
+With Wi-Fi enabled and saved credentials, connectivity reconciliation allows a
+fresh connection window once BLE releases ownership. A scan-selected SSID in
+the handoff supplies the first target; selection is not required for a timer
+wake that has already promoted to the orchestrator.
 
 Measurement logs have a separate resume sequence: cold boot clears the selected
 log, while a sleep wake resumes the retained sequence when logging is enabled.
@@ -188,8 +191,10 @@ creates a new route from its one-shot start intent.
 `init()` reconciles connectivity after sensor and power baselines are ready.
 Wi-Fi initializes lazily. A `NetworkFound` boot handoff supplies the SSID selected
 by the fast-path scan and starts a fresh connection window in the orchestrator.
-Button wake uses BLE for interaction and can retain runtime Wi-Fi fallback until
-a later timer-wake scan or explicit Wi-Fi re-enable permits a new attempt.
+Button wake uses BLE for interaction first. Manual lock, expiry of the auto-lock
+BLE window, or client disconnect while locked leads through the existing
+[BLE return delay](#connectivity-ownership) before Wi-Fi can start. Wi-Fi disabled
+remains off; a wake without saved credentials does not automatically open setup.
 
 ## Application State
 
@@ -236,7 +241,7 @@ the nearest deadline.
 
 | Timer | Interval | Active When |
 |---|---|---|
-| PM pre-wake | `measure_interval - CONFIG_SENSOR_WARMUP_DURATION_MS` | Runtime policy does not allow MCU sleep, interval ≥ `pm_sleep_threshold_ms`, PM asleep, sensitive services not paused |
+| PM pre-wake | `measure_interval - CONFIG_SENSOR_WARMUP_DURATION_MS` | PM asleep, sensitive services not paused; independent of MCU sleep eligibility |
 | Sensor (all groups) | `active_measure_interval_seconds(_tracking_state) * 1000` | PM ready, no measurement pending, sensitive services not paused |
 | BMS full poll | `BMS_POLL_INTERVAL_MS` (30000 ms) | Sensitive services not paused |
 | BMS status poll | `BMS_STATUS_POLL_INTERVAL_MS` (5000 ms) | Sensitive services not paused |
@@ -317,7 +322,7 @@ Events are dispatched by type:
 | `Co2CalibrationDone` | Show result snackbar, notify BLE command result, update display |
 | `Co2AbcPeriodDone`, `TvocNoxLearningOffsetDone` | Report asynchronous sensor-setting outcomes |
 | `WifiConnected` | `on_wifi_connected()` — outside provisioning, show bring-up success or reconnect feedback, activate local HTTP, and start/arm cloud |
-| `WifiDisconnected` | `on_wifi_disconnected()` — `cloud.disarm()` then disconnect-policy router. Before first online, connectivity failures open provisioning; after first online, every reason except `requested_by_user` requests reconnect. |
+| `WifiDisconnected` | `on_wifi_disconnected()` — disarm cloud and apply [disconnect policy](#disconnect-policy): automatic connection failures retry within the armed window; explicit setup and manufacturing have separate handling. |
 | `WifiConnectionTimeout` | End a bounded connection window: open explicit setup or enter fallback; manufacturing uses its failure/reboot flow |
 | `CloudStopped` / `WifiSuspendComplete` | Advance asynchronous connectivity cleanup |
 | `BleProvisioningRequest` / `BleProvisioningScanComplete` | Admit or finish attached provisioning through `WifiService` |
@@ -685,6 +690,11 @@ is Idle. `on_sensor_data()` appends scheduled samples with UTC and the latest
 battery percentage; Refresh, Recording, and Paused samples are excluded. GPS
 and display corrections are not included. The chart cache remains independent.
 
+`build_context()` sets `logging_active` when the saved preference is enabled
+and tracking is Idle. The display uses it for the
+[hollow-ring indicator](display_service.md#status-bar--tracking-and-logging-indicators),
+which remains active between samples and does not acknowledge storage writes.
+
 | Transition | Measurement Log Action |
 |---|---|
 | Cold boot | Finish the selected log; next append creates a new file |
@@ -768,9 +778,10 @@ and charging-only boot have their own shutdown handling in `GoApp`.
 5. Persist state: stop tracking if active, back up chart cache, and flush/close
    the measurement log
 6. Isolate the PM bus with `set_pm_power(false)` and stop the GPS worker without
-   sending sleep
+   sending sleep. Queue `back_off()` when back-LED brightness is not `Off`.
 7. Slow down before power cut (`SHUTDOWN_POWER_OFF_SETTLE_MS`, 500 ms) so the
-   painted reason screen remains visible and the `disc` notice can drain
+   painted reason screen remains visible, the `disc` notice can drain, and the
+   LED worker has time to apply the off command before reboot or power-off
 8. User shutdown with confirmed external input saves `ChargingOnlyRequested`
    and calls `PowerService::reboot()` for a timer-woken charging-only boot.
    Battery-only user shutdown and protective shutdowns call
@@ -900,10 +911,11 @@ gated on the broader `_setup_session_active` so users on
 `on_wifi_disconnected()` first checks connection eligibility. Own teardown
 (`requested_by_user`) is ignored. Other reasons disarm cloud and clear RSSI.
 
-| Context | Terminal Failure Policy |
+| Context | Failure Policy |
 |---|---|
 | Explicit Wi-Fi setup, saved-network attempt | Open the provisioning page |
-| Automatic initial connection | Enter runtime Wi-Fi fallback |
+| Automatic initial connection with an armed window | Retry every non-user disconnect reason within the original 30-second window; enter fallback on expiry |
+| Automatic initial connection without an armed window | Enter runtime Wi-Fi fallback |
 | Previously online | Schedule delayed retries within a shared 30-second recovery window; enter fallback on exhaustion |
 | Manufacturing startup | Wait for the 15-second factory window, paint failure, hold one second, and reboot to onboarding |
 | Manufacturing after successful IP | Retry the transient factory network |
@@ -911,9 +923,15 @@ gated on the broader `_setup_session_active` so users on
 `enter_wifi_fallback()` preserves the saved Wi-Fi preference and reconciles
 radio shutdown. It allows Idle power saving when activity gates clear. While the
 orchestrator remains awake, sensor deadlines do not restart Wi-Fi. Explicit
-Wi-Fi re-enable or a later boot handoff with a scanned saved SSID permits a new
-connection attempt. Successful IP clears fallback and recomputes corrections.
-See [timer-wake scanning](power_management.md#fast-path-timer-wake).
+Wi-Fi re-enable or a later interactive startup permits a new connection attempt.
+A timer wake that returns directly to sleep never starts the orchestrator; see
+[timer-wake scanning](power_management.md#fast-path-timer-wake). Successful IP
+clears fallback and recomputes corrections.
+
+Automatic retries include authentication, handshake, association, DHCP, and
+AP-not-found failures, even before the first successful IP. Retries do not renew
+the connection deadline. See [retry timing](wifi_service.md#runtime-reconnect)
+for the service-owned delay and deadline behavior.
 
 ### Provisioning Event Routing
 
@@ -1079,6 +1097,23 @@ The `BuildContext` requires a `const Measures &` reference. The orchestrator
 maintains a `mutable Measures _display_measures` member that is populated
 from the cached `MeasuresAGo` each time `build_context()` is called.
 
+### Datetime Status
+
+`build_context()` evaluates `is_utc_time_valid(time(nullptr))` for every frame
+and supplies the result as `datetime_valid`. There is no separate cached
+validity flag or periodic validity timer. The display owns the
+[missing-datetime symbol and validity threshold](display_service.md#status-bar--missing-datetime).
+
+GPS and BLE time aiding can set the system clock; Go has no network time-sync
+path. Outside GPS Test, `on_gps_fix()` requests a background display update
+when a GPS timestamp first becomes valid and system UTC is valid, even if
+position-fix validity has not changed. BLE `SetAiding` applies supplied UTC
+and requests an update when system-time validity changes. These requests
+follow the usual background suppression and busy-display retry rules.
+
+Wake frames evaluate the current system clock rather than restore the previous
+icon state. A clock that remains valid through sleep keeps the symbol hidden.
+
 ### Background Display Suppression
 
 Ordinary display-update call sites are split into two categories:
@@ -1093,7 +1128,8 @@ settings activation, `clear_data()`, `factory_reset()`, `save_tag()`,
 `on_sensor_data()` when no refresh is pending, `on_ble_connected()`,
 `on_ble_disconnected()`,
 `on_ble_auth_complete()`, `on_ble_config_write()` (Set branch),
-`on_gps_fix()` when validity changes outside GPS Test, `update_charging_feedback()`
+`on_gps_fix()` when fix validity changes or time is acquired outside GPS Test,
+BLE `SetAiding` when system-time validity changes, `update_charging_feedback()`
 from either BMS polling path,
 snackbar refresh timer in `check_timers()`.
 
@@ -1139,8 +1175,9 @@ That decision belongs to `DisplayService::update()`, including the
 
 `try_enter_sleep()` requires a completed first measurement, Idle, locked state,
 and Wi-Fi off or runtime fallback. BLE need, an open connection window, handoff
-or cleanup, pending measurements, setup/splash, manufacturing, hardware tests,
-and OTA block entry. `PowerService::decide_sleep()` subtracts awake time from
+or cleanup, pending measurements, PM sleep/preparation transitions, setup/splash,
+manufacturing, hardware tests, and OTA block entry. The producer finishes PM
+transitions before teardown takes sensor ownership. `PowerService::decide_sleep()` subtracts awake time from
 the Idle interval and returns Deep only when enough time remains.
 
 The orchestrator records the planned wake deadline before teardown, then subtracts
@@ -1161,9 +1198,9 @@ sequenceDiagram
     O->>O: Clear pending refresh and snackbar timers
     O->>D: Submit final frame without snackbars, wait=true
     O->>O: Save RTC display snapshot from submitted values
-    O->>P: Decide PM warm hold for remaining sleep
+    O->>P: Decide PM warm hold from readiness and remaining sleep
     O->>W: Stop BLE, sensors, GPS, and input
-    Note over O,W: Sensor stop sleeps PM only when warm hold is false
+    Note over O,W: Keep ready PM warm for short sleeps, leave already-asleep PM alone
     O->>D: Stop worker, then put panel to sleep
     O->>S: Close measurement log and route, back up chart cache
     O->>W: Request interval sleep for inactive GPS
@@ -1190,16 +1227,15 @@ after `stop()` to ensure the worker task is no longer using the SPI bus.
 | GpsMode | Result |
 |---|---|
 | `AlwaysOff` | `false` |
-| `AlwaysOn` | `true` |
 | `OnWhenTracking` | `tracking_session_active(_tracking_state)` — Recording or Paused |
 
 This method gates cached GPS updates and the start/stop decisions for the
 receiver. Pause and Resume leave the receiver and cached fix intact. Inactive
 GPS maintains timed sleep after onboarding. Before onboarding and during
-manufacturing, inactive GPS leaves the worker stopped and UART closed; Always On
-and explicit GPS tests can start it. Completing onboarding restores the normal
-sleep policy. An existing
-receiver sleep deadline remains in force. See [GPS Service](gps_service.md#sleep-policy).
+manufacturing, inactive GPS leaves the worker stopped and UART closed. Tracking
+with On When Tracking selected and explicit GPS tests can start acquisition.
+Completing onboarding restores the normal sleep policy. An existing receiver
+sleep deadline remains in force. See [GPS Service](gps_service.md#sleep-policy).
 
 ## Sensor Scheduling
 
@@ -1252,11 +1288,16 @@ allows the orchestrator to isolate the bus. Boot preparation also reports
 without changing PM state.
 
 After each result, the orchestrator computes the time remaining until the
-next regular measurement, clamping overdue deadlines to zero. Ready PM sleeps only when runtime policy does not allow MCU sleep and
-`PowerService::should_sleep_pm_sensor(remaining_ms)` permits it. The existing
+next regular measurement, clamping overdue deadlines to zero. Ready PM sleeps
+when no read, refresh, or Peripheral Test needs it and
+`PowerService::should_sleep_pm_sensor(remaining_ms)` permits it, independently of
+Wi-Fi, tracking, or lock state. The existing
 threshold is 20 s by default. Thus a manual refresh near the next regular
-measurement leaves PM awake instead of requiring another warmup. The regular
-pre-wake timer prepares an asleep sensor one warmup duration before its deadline.
+measurement leaves PM awake instead of requiring another warmup. While the MCU
+is awake, the regular pre-wake timer prepares an asleep sensor one warmup
+duration before the measurement deadline, regardless of Wi-Fi policy or the
+PM sleep threshold. See [PM wake scheduling](power_management.md#pre-wake-scheduling)
+for the handoff to the boot path when the MCU enters deep sleep.
 
 Peripheral Test wakes PM on entry and holds it awake through the summary.
 Its sweep waits for PM readiness and any outstanding normal measurement, then

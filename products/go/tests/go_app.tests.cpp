@@ -7,6 +7,7 @@
  */
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <functional>
 #include <algorithm>
@@ -96,8 +97,11 @@ public:
 namespace test_spy {
 extern uint32_t buzzer_play_count;
 extern uint32_t led_animation_count;
+extern bool led_preserve_output;
 extern uint32_t synced_melody_count;
 extern WifiScanCompleteCallback wake_wifi_scan_callback;
+extern WifiScanConfig wake_wifi_scan_config;
+extern std::vector<WifiSavedNetwork> wake_wifi_saved_networks;
 extern std::string wake_wifi_selected_ssid;
 extern WifiStatus wake_wifi_start_result;
 extern WifiStatus wake_wifi_stop_result;
@@ -1249,13 +1253,6 @@ TEST_CASE("Charging-only polling: failed and unknown readings keep the applicati
 // Tests: is_gps_active_at_boot
 // ============================================================================
 
-TEST_CASE("is_gps_active_at_boot: AlwaysOn -> true") {
-  GoSettings s{};
-  s.gps_mode = GpsMode::AlwaysOn;
-  RtcAppState state{};
-  CHECK(is_gps_active_at_boot(s, state) == true);
-}
-
 TEST_CASE("is_gps_active_at_boot: AlwaysOff -> false") {
   GoSettings s{};
   s.gps_mode = GpsMode::AlwaysOff;
@@ -1340,6 +1337,37 @@ TEST_CASE("measures_to_ago: invalid fields preserved") {
 // Tests: build_fast_path_display
 // ============================================================================
 
+TEST_CASE("Clock status uses live UTC on timer and button wake", "[status]") {
+  const int64_t utc = GENERATE(int64_t{-1}, int64_t{0}, GO_MIN_VALID_UTC - 1, GO_MIN_VALID_UTC,
+                               GO_MIN_VALID_UTC + 1000);
+  const auto fast = build_fast_path_display({}, {}, GoSettings{}, false, utc);
+  CHECK(fast.header.datetime_valid == (utc >= GO_MIN_VALID_UTC));
+
+  RtcDisplaySnapshot snapshot{};
+  const bool snapshot_valid = GENERATE(false, true);
+  const auto wake = build_wake_values(snapshot, snapshot_valid, utc);
+  CHECK(wake.header.datetime_valid == fast.header.datetime_valid);
+}
+
+TEST_CASE("Logging status survives timer and button wake", "[status][logs]") {
+  const bool logging = GENERATE(false, true);
+  GoSettings settings{};
+  settings.log_measurements = logging;
+  const auto fast = build_fast_path_display({}, {}, settings);
+  CHECK(fast.header.logging_active == logging);
+
+  RtcDisplaySnapshot snapshot{};
+  snapshot.logging_active = logging;
+  snapshot.tracking_state = TrackingState::Idle;
+  const auto wake = build_wake_values(snapshot, true);
+  CHECK(wake.header.logging_active == logging);
+
+  snapshot.tracking_state = GENERATE(TrackingState::Recording, TrackingState::Paused);
+  CHECK_FALSE(build_wake_values(snapshot, true).header.logging_active);
+  const auto invalid = build_wake_values(snapshot, false);
+  CHECK_FALSE(invalid.header.logging_active);
+}
+
 TEST_CASE("build_fast_path_display: valid sensors -> values populated") {
   MeasuresAGo m{};
   m.co2.co2 = 600;
@@ -1408,7 +1436,7 @@ TEST_CASE("build_fast_path_display: invalid sensors -> sentinels preserved") {
 }
 
 TEST_CASE("build_fast_path_display: corrections follow sleep policy and Idle interval") {
-  for (int interval : {1, 299, 300, 301, 3600}) {
+  for (int interval : {300, 301, 3600}) {
     for (bool wifi_enabled : {false, true}) {
       CAPTURE(wifi_enabled, interval);
       const bool bypass = !wifi_enabled && interval >= 300;
@@ -1453,6 +1481,17 @@ TEST_CASE("build_fast_path_display: corrections follow sleep policy and Idle int
 // ============================================================================
 // Tests: build_wake_values
 // ============================================================================
+
+TEST_CASE("build_wake_values: restores external power only from a valid snapshot") {
+  RtcDisplaySnapshot snapshot{};
+  snapshot.is_plugged_in = GENERATE(false, true);
+  snapshot.is_battery_charging = GENERATE(false, true);
+  const bool snapshot_valid = GENERATE(false, true);
+
+  const auto values = build_wake_values(snapshot, snapshot_valid);
+  CHECK(values.header.battery.is_plugged_in == (snapshot_valid && snapshot.is_plugged_in));
+  CHECK(values.header.battery.is_charging == (snapshot_valid && snapshot.is_battery_charging));
+}
 
 TEST_CASE("build_wake_values: snapshot valid -> values seeded") {
   RtcDisplaySnapshot snap{};
@@ -2047,7 +2086,7 @@ TEST_CASE("execute_fast_path: Energy Saving ignores retained tracking and route 
   test_spy::reset();
   MockBoard board;
   board.settings.wifi_enabled = false;
-  board.settings.gps_mode = GpsMode::AlwaysOn;
+  board.settings.gps_mode = GpsMode::OnWhenTracking;
   GoApp app(board);
   GoAppTestAccess access(app);
   RtcAppState state{};
@@ -2733,12 +2772,6 @@ TEST_CASE("run_fast_path: inactive GPS uses the idle interval without shortening
   SECTION("retained paused tracking cannot activate GPS") {
     state.tracking_state = TrackingState::Paused;
   }
-  SECTION("Always On permits ESP sleep without a receiver sleep request") {
-    board.settings.gps_mode = GpsMode::AlwaysOn;
-    expected_requests = 0;
-    expected_gps_sleep_ms = 0;
-    expected_deadline = 0;
-  }
 
   GoApp app(board);
   GoAppTestAccess access(app);
@@ -2848,6 +2881,23 @@ TEST_CASE("fast path promotes when the GPS retry leaves insufficient sleep time"
   CHECK(test_spy::orchestrator_handoff.measurement_completed);
 }
 
+TEST_CASE("GoApp: only deep-sleep startup preserves LED output", "[GoApp][led][wake]") {
+  test_spy::reset();
+  MockBoard board;
+  board.board_variant = GENERATE(BoardVariant::V1, BoardVariant::V2);
+  GoApp app(board);
+  GoAppTestAccess access(app);
+  bool expected_preserve = true;
+  SECTION("button wake") { access.run_button_wake_path({}); }
+  SECTION("timer promotion") { access.run_interactive(WakeCause::Timer); }
+  SECTION("power on") {
+    expected_preserve = false;
+    access.run_interactive(WakeCause::PowerOn);
+  }
+  CHECK(test_spy::orchestrator_init_called);
+  CHECK(test_spy::led_preserve_output == expected_preserve);
+}
+
 TEST_CASE("GoApp: deep-sleep wake restores GPS deadline and derives baud from application state") {
   test_spy::reset();
   ScopedRetainedClock clock(200999);
@@ -2861,11 +2911,6 @@ TEST_CASE("GoApp: deep-sleep wake restores GPS deadline and derives baud from ap
   SECTION("inactive GPS retains its sleep deadline") {}
   SECTION("retained tracking does not activate GPS") {
     state.tracking_state = TrackingState::Recording;
-    state.gps_wake_deadline_ms = 0;
-  }
-  SECTION("Always On activates GPS while awake") {
-    expected_baud = GpsDriver::MODULE_ACTIVE_BAUD;
-    board.settings.gps_mode = GpsMode::AlwaysOn;
     state.gps_wake_deadline_ms = 0;
   }
   GoApp app(board);
@@ -2891,9 +2936,9 @@ TEST_CASE("GoApp: interactive GPS initialization uses the supplied boot state") 
     state.gps_wake_deadline_ms = clock.retained_ms + 60000;
     expected_deadline_ms = state.gps_wake_deadline_ms;
   }
-  SECTION("cold boot uses default baud even with Always On") {
+  SECTION("cold boot uses default baud") {
     cause = WakeCause::PowerOn;
-    board.settings.gps_mode = GpsMode::AlwaysOn;
+    board.settings.gps_mode = GpsMode::OnWhenTracking;
   }
   GoApp app(board);
   GoAppTestAccess access(app);
@@ -2983,7 +3028,7 @@ TEST_CASE("build_fast_path_display: Idle interval always permits thermal display
   MeasuresAGo m{};
   m.temp_hum_a = {25.0f, 60.0f};
   GoSettings settings{};
-  for (int interval : {60, 299, 300, 301}) {
+  for (int interval : {300, 301, 900, 3600}) {
     CAPTURE(interval);
     settings.idle_interval_seconds = interval;
     const auto v = build_fast_path_display(m, {}, settings);
@@ -3160,6 +3205,11 @@ TEST_CASE("fast path: Energy Saving charts raw temperature and humidity", "[corr
 TEST_CASE("Fallback measurement wake scans once and hands only the selected SSID to runtime",
           "[app][wifi-fallback]") {
   test_spy::reset();
+  const auto band = GENERATE(WifiScanBand::Both, WifiScanBand::Ghz2_4, WifiScanBand::Ghz5);
+  const auto last_band = band == WifiScanBand::Ghz2_4 ? WifiBand::Ghz2_4
+                         : band == WifiScanBand::Ghz5 ? WifiBand::Ghz5
+                                                      : WifiBand::Unknown;
+  test_spy::wake_wifi_saved_networks = {{"HomeNet", last_band}};
   ScopedRetainedClock clock(1000);
   clock.now = 1234;
   MockBoard board;
@@ -3209,6 +3259,7 @@ TEST_CASE("Fallback measurement wake scans once and hands only the selected SSID
   GoApp app(board);
   const auto result = GoAppTestAccess(app).execute_fast_path(state, button);
   CHECK(test_spy::wake_wifi_scan_count == 1);
+  CHECK(test_spy::wake_wifi_scan_config.band == band);
   CHECK(test_spy::cached_measurements.size() == 1);
   CHECK(result.has_measures);
   CHECK((result.handoff.wifi_state == BootWifiState::NetworkFound) == expect_found);
@@ -3232,18 +3283,66 @@ TEST_CASE("Fallback measurement wake scans once and hands only the selected SSID
   CHECK(clock.queue_waits.front() <= 10000);
 }
 
-TEST_CASE("Fallback wake skips WiFi when disabled", "[app][wifi-fallback]") {
+TEST_CASE("Timer wake selects scan bands from every saved SSID", "[app][wifi-fallback]") {
+  test_spy::reset();
+  ScopedRetainedClock clock(1000);
+  MockBoard board;
+  board.settings.wifi_enabled = true;
+  test_spy::wifi_has_saved_networks = true;
+  test_spy::gas_begin_ok = true;
+  WifiScanBand expected = WifiScanBand::Both;
+  auto &saved = test_spy::wake_wifi_saved_networks;
+  SECTION("all three are 2.4 GHz") {
+    saved = {{"Home", WifiBand::Ghz2_4}, {"Office", WifiBand::Ghz2_4}, {"Phone", WifiBand::Ghz2_4}};
+    expected = WifiScanBand::Ghz2_4;
+  }
+  SECTION("all three are 5 GHz") {
+    saved = {{"Home", WifiBand::Ghz5}, {"Office", WifiBand::Ghz5}, {"Phone", WifiBand::Ghz5}};
+    expected = WifiScanBand::Ghz5;
+  }
+  SECTION("mixed bands include the oldest SSID") {
+    saved = {{"Home", WifiBand::Ghz2_4}, {"Office", WifiBand::Ghz2_4}, {"Phone", WifiBand::Ghz5}};
+  }
+  SECTION("unknown in any slot requires both bands") {
+    const auto known = GENERATE(WifiBand::Ghz2_4, WifiBand::Ghz5);
+    const size_t unknown_slot = GENERATE(0, 1, 2);
+    saved = {{"Home", known}, {"Office", known}, {"Phone", known}};
+    saved[unknown_slot].last_band = WifiBand::Unknown;
+  }
+  SECTION("legacy credentials without band metadata") {
+    saved = {{"Home", WifiBand::Unknown}, {"Office", WifiBand::Unknown}};
+  }
+  clock.on_queue_wait = [&](uint32_t) {
+    clock.now += 100;
+    REQUIRE(test_spy::wake_wifi_scan_callback);
+    test_spy::wake_wifi_scan_callback(nullptr, 0);
+  };
+  volatile bool button = false;
+  GoApp app(board);
+  const auto result = GoAppTestAccess(app).execute_fast_path(RtcAppState{}, button);
+  CHECK(test_spy::wake_wifi_scan_config.band == expected);
+  CHECK(test_spy::wake_wifi_scan_count == 1);
+  CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
+  CHECK(test_spy::wake_wifi_stop_count == 1);
+}
+
+TEST_CASE("Fallback wake skips WiFi when disabled, unsaved, or already unlocked",
+          "[app][wifi-fallback]") {
   test_spy::reset();
   ScopedRetainedClock clock(1000);
   MockBoard board;
   test_spy::wifi_has_saved_networks = true;
   RtcAppState state{};
-  board.settings.wifi_enabled = false;
+  board.settings.wifi_enabled = true;
   volatile bool button = false;
+  SECTION("Wi-Fi disabled") { board.settings.wifi_enabled = false; }
+  SECTION("no credentials") { test_spy::wifi_has_saved_networks = false; }
+  SECTION("button already pressed") { button = true; }
   GoApp app(board);
   const auto result = GoAppTestAccess(app).execute_fast_path(state, button);
   CHECK(test_spy::wake_wifi_scan_count == 0);
-  CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
+  CHECK(result.outcome ==
+        (button ? GoAppTestAccess::Outcome::Promote : GoAppTestAccess::Outcome::Sleep));
 }
 
 TEST_CASE("Finding Wi-Fi keeps fallback corrections until runtime actually connects",

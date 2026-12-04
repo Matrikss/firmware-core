@@ -54,6 +54,24 @@ static BuildContext make_default_ctx() {
   };
 }
 
+TEST_CASE("UI status header preserves clock validity independently of connectivity",
+          "[ui][status]") {
+  UIManager ui(DEFAULT_UI_CONFIG);
+  auto ctx = make_default_ctx();
+  ctx.datetime_valid = GENERATE(false, true);
+  ctx.connectivity = {};
+  const auto values = ui.build_values(ctx);
+  CHECK(values.header.datetime_valid == ctx.datetime_valid);
+}
+
+TEST_CASE("UI status header preserves active logging state", "[ui][status]") {
+  UIManager ui(DEFAULT_UI_CONFIG);
+  auto ctx = make_default_ctx();
+  ctx.logging_active = GENERATE(false, true);
+  const auto values = ui.build_values(ctx);
+  CHECK(values.header.logging_active == ctx.logging_active);
+}
+
 /// Simulate a short press from the given source.
 static UIActionResult press(UIManager &ui, InputSource source) {
   return ui.handle_input(source, InputType::ShortPress);
@@ -180,10 +198,10 @@ TEST_CASE("UIManager: V2 hides Touch LED without breaking Display & Touch naviga
 
 TEST_CASE("UIManager: Idle interval menu edits only its own preference",
           "[UIManager][settings][interval]") {
-  const int intervals[] = {3, 10, 30, 60, 300, 900, 3600};
-  const char *labels[] = {"3s", "10s", "30s", "60s", "5m", "15m", "1h"};
-  for (uint8_t from = 0; from < 7; ++from) {
-    for (uint8_t to = 0; to < 7; ++to) {
+  const int intervals[] = {300, 900, 3600};
+  const char *labels[] = {"5m", "15m", "1h"};
+  for (uint8_t from = 0; from < 3; ++from) {
+    for (uint8_t to = 0; to < 3; ++to) {
       UIManager ui(DEFAULT_UI_CONFIG);
       GoSettings settings;
       settings.wifi_enabled = false;
@@ -196,7 +214,7 @@ TEST_CASE("UIManager: Idle interval menu edits only its own preference",
       CHECK(std::string(values.list.rows[values.list.selected_row].text) ==
             std::string("Idle int. ") + labels[from]);
       press(ui, InputSource::TouchEnter);
-      check_rows(ui, {"Exit", "Back", "3s", "10s", "30s", "60s", "5m", "15m", "1h"});
+      check_rows(ui, {"Exit", "Back", "5m", "15m", "1h"});
       CHECK(ui.build_values(make_default_ctx()).list.selected_row == from + 2);
       CHECK(open_row(ui, labels[to]).action == UIAction::SettingsChanged);
       ui.apply_to_settings(settings);
@@ -219,6 +237,33 @@ TEST_CASE("UIManager: Idle interval menu edits only its own preference",
   }
 }
 
+TEST_CASE("UIManager: custom Idle interval is preserved or replaced by a valid fixed choice",
+          "[UIManager][settings][interval]") {
+  for (const auto *choice : {"Custom (420s)", "5m", "15m", "1h"}) {
+    CAPTURE(choice);
+    UIManager ui(DEFAULT_UI_CONFIG);
+    GoSettings settings;
+    settings.idle_interval_seconds = 420;
+    settings.tracking_interval_seconds = 17;
+    ui.sync_settings(settings);
+    go_to_group(ui, "Operations");
+    open_row(ui, "Idle int.");
+    check_rows(ui, {"Exit", "Back", "Custom (420s)", "5m", "15m", "1h"});
+    CHECK(ui.build_values(make_default_ctx()).list.selected_row == 2);
+    CHECK(open_row(ui, choice).action == UIAction::SettingsChanged);
+    ui.apply_to_settings(settings);
+    const std::string selected = choice;
+    CHECK(settings.idle_interval_seconds == (selected == "5m"    ? 300
+                                             : selected == "15m" ? 900
+                                             : selected == "1h"  ? 3600
+                                                                 : 420));
+    CHECK(settings.tracking_interval_seconds == 17);
+    open_row(ui, "Idle int.");
+    const auto values = ui.build_values(make_default_ctx());
+    CHECK(std::string(values.list.rows[values.list.selected_row].text) == choice);
+  }
+}
+
 TEST_CASE("UIManager: group choice returns and exit gestures", "[UIManager][nav][redesign]") {
   struct ChoiceCase {
     const char *group;
@@ -228,7 +273,7 @@ TEST_CASE("UIManager: group choice returns and exit gestures", "[UIManager][nav]
   };
   const ChoiceCase choices[] = {
       {"Operations", "Tracking int.", "10s", Screen::Operations},
-      {"Operations", "GPS:", "Always On", Screen::Operations},
+      {"Operations", "GPS:", "Always Off", Screen::Operations},
       {"Operations", "Buzzer:", "On", Screen::Operations},
       {"Operations", "Log Measurement", "On", Screen::Operations},
       {"Display & Touch", "PM Display:", "USAQI", Screen::DisplayTouch},
@@ -1519,7 +1564,7 @@ TEST_CASE("UIManager: sync_settings from GoSettings", "[UIManager][sync]") {
     s.use_feet = true;
     s.pm_use_usaqi = true;
     s.tracking_interval_seconds = 60;
-    s.gps_mode = GpsMode::AlwaysOn;
+    s.gps_mode = GpsMode::OnWhenTracking;
     s.wifi_enabled = true;
     s.auto_lock_seconds = 30;
 
@@ -1592,9 +1637,9 @@ TEST_CASE("UIManager: sync_settings from GoSettings", "[UIManager][sync]") {
     ui.sync_settings(s);
     // Internal state is _setting_gps_mode = 0. Verified indirectly.
 
-    s.gps_mode = GpsMode::AlwaysOn;
+    s.gps_mode = GpsMode::OnWhenTracking;
     ui.sync_settings(s);
-    // Internal state is _setting_gps_mode = 2.
+    // Internal state is _setting_gps_mode = 1.
   }
 }
 
@@ -3144,5 +3189,25 @@ TEST_CASE("UIManager: duration choices return minutes and expiry leaves the pick
       CHECK(double_press(ui).action == UIAction::None);
       CHECK(ui.current_screen() == Screen::Home);
     }
+  }
+}
+
+TEST_CASE("UIManager: GPS choices contain only Off and On When Tracking", "[UIManager][gps]") {
+  for (const auto initial : {GpsMode::AlwaysOff, GpsMode::OnWhenTracking}) {
+    UIManager ui(DEFAULT_UI_CONFIG);
+    GoSettings settings{};
+    settings.gps_mode = initial;
+    ui.sync_settings(settings);
+    go_to_group(ui, "Operations");
+    open_row(ui, "GPS:");
+    check_rows(ui, {"Exit", "Back", "Always Off", "On When Tracking"});
+    auto values = ui.build_values(make_default_ctx());
+    CHECK(std::string(values.list.rows[values.list.selected_row].text) ==
+          (initial == GpsMode::AlwaysOff ? "Always Off" : "On When Tracking"));
+    const auto next = initial == GpsMode::AlwaysOff ? GpsMode::OnWhenTracking : GpsMode::AlwaysOff;
+    CHECK(open_row(ui, next == GpsMode::AlwaysOff ? "Always Off" : "On When Tracking").action ==
+          UIAction::SettingsChanged);
+    ui.apply_to_settings(settings);
+    CHECK(settings.gps_mode == next);
   }
 }

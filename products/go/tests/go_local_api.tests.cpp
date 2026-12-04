@@ -354,7 +354,7 @@ TEST_CASE("Go local API maps the supported active config subset") {
   settings.disable_cloud = true;
   settings.configuration_control = ConfigurationControl::Local;
   settings.tracking_interval_seconds = 30;
-  settings.gps_mode = GpsMode::AlwaysOn;
+  settings.gps_mode = GpsMode::AlwaysOff;
   settings.back_led_brightness = LedBrightness::Mid;
   settings.touch_led_intensity = TouchLedIntensity::Bright;
   settings.buzzer_enabled = true;
@@ -373,7 +373,7 @@ TEST_CASE("Go local API maps the supported active config subset") {
   CHECK_FALSE(*config.cloud_connection);
   CHECK(*config.configuration_control == "local");
   CHECK(config.tracking_interval_seconds == 30);
-  CHECK(config.gps_mode == "always");
+  CHECK(config.gps_mode == "off");
   CHECK(config.back_led_brightness == static_cast<int>(LedBrightness::Mid));
   CHECK(config.touch_led_intensity == static_cast<int>(TouchLedIntensity::Bright));
   CHECK(config.buzzer_enabled == true);
@@ -1415,7 +1415,8 @@ TEST_CASE("Go local API indicator honors control policy and cannot ride a recove
 
 TEST_CASE("Go local API intervals validate independently and publish only after activation") {
   for (bool idle : {false, true}) {
-    for (int seconds : {-1, 0, 1, 17, 3600, 3601, std::numeric_limits<int>::max()}) {
+    for (int seconds :
+         {-1, 0, 1, 17, 299, 300, 301, 420, 3600, 3601, std::numeric_limits<int>::max()}) {
       CAPTURE(idle, seconds);
       Fixture fixture;
       GoSettings settings{};
@@ -1430,7 +1431,7 @@ TEST_CASE("Go local API intervals validate independently and publish only after 
         partial.tracking_interval_seconds = seconds;
       }
       const auto result = fixture.service->submit_config(partial);
-      if (seconds < 1 || seconds > 3600) {
+      if (seconds < (idle ? 300 : 1) || seconds > 3600) {
         require_status(result, ConfigSubmitStatus::InvalidValue,
                        idle ? ConfigFieldId::IdleInterval : ConfigFieldId::TrackingInterval);
         CHECK(GoLocalApiServiceTestAccess::request_count(*fixture.service) == 0);
@@ -1494,7 +1495,7 @@ TEST_CASE("Go local API interval fields cannot bypass Cloud authority through co
 TEST_CASE("Go logging HTTP setting is admitted independently and publishes after activation") {
   Fixture fixture;
   GoSettings settings;
-  settings.idle_interval_seconds = 17;
+  settings.idle_interval_seconds = 420;
   settings.tracking_interval_seconds = 30;
   fixture.service->publish_config_snapshot(settings);
   fixture.service->set_access(ConfigAccess::ReadWrite);
@@ -1509,7 +1510,7 @@ TEST_CASE("Go logging HTTP setting is admitted independently and publishes after
   settings.log_measurements = true;
   fixture.service->publish_config_snapshot(settings);
   CHECK(fixture.service->get_config().log_measurements == true);
-  CHECK(fixture.service->get_config().idle_interval_seconds == 17);
+  CHECK(fixture.service->get_config().idle_interval_seconds == 420);
   CHECK(fixture.service->get_config().tracking_interval_seconds == 30);
   partial.log_measurements = false;
   require_status(fixture.service->submit_config(partial), ConfigSubmitStatus::Accepted);
@@ -1532,4 +1533,17 @@ TEST_CASE("HTTP logging follows authority including the control-only recovery ex
   require_status(fixture.service->submit_config(partial), ConfigSubmitStatus::Accepted);
   CHECK(fixture.receive_request().config.update_mask ==
         field_mask(GoConfigField::ConfigurationControl));
+}
+
+TEST_CASE("Go local API rejects retired Always On GPS before queueing any fields") {
+  Fixture fixture;
+  fixture.service->set_access(ConfigAccess::ReadWrite);
+  LocalServerConfig partial{};
+  partial.gps_mode = "always";
+  partial.temperature_unit = "f";
+  require_status(fixture.service->submit_config(partial), ConfigSubmitStatus::InvalidValue,
+                 ConfigFieldId::GpsMode);
+  CHECK(GoLocalApiServiceTestAccess::request_count(*fixture.service) == 0);
+  Event event{};
+  CHECK_FALSE(RTOS::queue_receive(fixture.event_queue, &event, 0));
 }

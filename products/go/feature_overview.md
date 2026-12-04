@@ -78,14 +78,16 @@ paused.
 
 Pause stops new sensor/GPS route points while retaining the session. Resume
 continues the same route without filling in the paused interval. Live readings,
-charts, GPS, and existing data export continue. The display replaces the recording
-dot with a pause icon. A paused route must be stopped before it can be deleted.
+charts, GPS when enabled for tracking, and existing data export continue. The
+display replaces the recording dot with a pause icon. A paused route must be
+stopped before it can be deleted.
 
 Starting tracking turns Wi-Fi off and makes Bluetooth available. Locking or
 unlocking does not end the session. GPS may still be obtaining a fix while
 sensor points are recorded. If GPS has more than a minute of sleep remaining,
 Start can silently restart Go to wake it; a connected app must reconnect.
-Selecting GPS Always Off permits recording without location.
+GPS On When Tracking is the default and keeps GPS running while recording or
+paused. Selecting Always Off permits recording without location.
 
 The device also keeps a short temporary measurement history for on-device charts.
 This chart data is separate from the persistent route log.
@@ -113,12 +115,20 @@ The display can show:
 
 - Current air quality readings.
 - Battery and charging status.
-- GPS, BLE, Wi-Fi, and tracking status icons.
+- GPS, BLE, Wi-Fi, tracking, and measurement logging indicators.
+- A warning when the date and time have not been set.
 - Menu screens and settings.
 - Pairing passkeys.
 - Setup and provisioning screens.
 - Warning and shutdown messages.
 - Small charts based on recent measurements.
+
+A hollow ring near the battery icon means measurement logging is on while no
+route is being tracked. It stays visible between measurements. When tracking
+starts, a filled dot appears in its place; pausing tracking shows two pause bars.
+
+A clock marked with an X in the middle of the top bar means Go's date and time
+have not been set. It disappears once Go receives the time from GPS or a phone.
 
 User navigation is handled through three touch areas and physical buttons.
 Common actions include opening the menu, changing settings, starting or stopping
@@ -249,7 +259,8 @@ Local clients can change this selected configuration:
 - Temperature unit: Celsius or Fahrenheit.
 - Altitude unit: meters or feet for the device display.
 - Pinned Home chart.
-- Separate Idle and Tracking intervals: any whole second from 1 through 3600.
+- Separate intervals in whole seconds: Idle from 300 through 3600; Tracking
+  from 1 through 3600.
 - GPS mode, LED indicator and brightness, touch LED intensity on V1, and buzzer.
 - Cloud connection enabled or disabled.
 - Configuration source: cloud, local, or both.
@@ -293,8 +304,8 @@ may leave too little time to sleep.
 
 Eligible measurement wakes update the display and briefly broadcast readings
 that nearby scanners can receive without pairing. Pressing Power wakes Go for
-interaction and Bluetooth access. GPS follows its saved preference; Always On
-keeps the receiver running even while Go sleeps.
+interaction and Bluetooth access. GPS saves power while Go sleeps between
+measurements.
 
 ## Battery and Charging Features
 
@@ -388,13 +399,14 @@ The Go stores user settings on the device, so they survive power cycles.
 
 Common configurable settings include:
 
-- Idle and Tracking interval choices of 3s, 10s, 30s, 60s, 5m, 15m, and 1h.
+- Idle interval choices of 5m, 15m, and 1h. Tracking also offers 3s, 10s, 30s,
+  and 60s.
   Other valid values supplied through the app or local API appear as custom
   intervals. Defaults are five minutes for Idle and ten seconds for Tracking.
 - Temperature unit: Celsius or Fahrenheit.
 - Altitude unit: meters or feet.
 - PM display: micrograms per cubic meter or US AQI.
-- GPS mode: always off, on when tracking, or always on.
+- GPS mode: Always Off or On When Tracking (default).
 - Wi-Fi On/Off and Home Assistant On/Off.
 - Auto-lock timeout.
 - LED Indicator (AQI or CO2) and LED Brightness.

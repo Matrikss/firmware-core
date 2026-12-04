@@ -142,7 +142,8 @@ CONFIG_READ_KEYS = {
 # Read (CONFIG_READ_KEYS, no "type").
 CONFIG_NOTIFY_TYPE = "config"
 
-INTERVAL_SECONDS_MIN = 1
+TRACKING_INTERVAL_SECONDS_MIN = 1
+IDLE_INTERVAL_SECONDS_MIN = 300
 INTERVAL_SECONDS_MAX = 3600
 CO2_ABC_DAYS_DISABLED = -1
 CO2_ABC_DAYS_MIN = 1
@@ -175,7 +176,7 @@ CONFIG_FIELD_TYPES: dict[str, tuple[type, ...]] = {
 }
 
 BACK_LED_INDICATORS = {"aqi", "co2"}
-GPS_MODES = {"off", "tracking", "always"}
+GPS_MODES = {"off", "tracking"}
 
 CORRECTION_MAP_KEYS = {"pm25_corr", "temp_corr", "hum_corr"}
 CORRECTION_SCHEMA_VERSION = 1

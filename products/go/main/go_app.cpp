@@ -95,6 +95,29 @@ struct FastPathWifiScan {
   uint64_t deadline_ms = 0;
 };
 
+WifiScanBand saved_network_scan_band(WifiManager &manager) {
+  WifiSavedNetwork saved[WIFI_MAX_SAVED_NETWORKS];
+  const uint8_t count = manager.list_saved_networks(saved, WIFI_MAX_SAVED_NETWORKS);
+  bool has_2g = false;
+  bool has_5g = false;
+  for (uint8_t i = 0; i < count; ++i) {
+    switch (saved[i].last_band) {
+    case WifiBand::Ghz2_4:
+      has_2g = true;
+      break;
+    case WifiBand::Ghz5:
+      has_5g = true;
+      break;
+    default:
+      return WifiScanBand::Both;
+    }
+  }
+  if (has_2g == has_5g) {
+    return WifiScanBand::Both;
+  }
+  return has_2g ? WifiScanBand::Ghz2_4 : WifiScanBand::Ghz5;
+}
+
 void finish_wifi_scan(FastPathWifiScan &scan, const volatile bool &button_pressed,
                       uint32_t max_wait_ms) {
   if (scan.manager == nullptr) {
@@ -504,6 +527,8 @@ GoApp::FastPathResult GoApp::execute_fast_path(const RtcAppState &state,
     wifi_scan.result = RTOS::queue_create(1, sizeof(wifi_scan.ssid));
     if (wifi_scan.result != nullptr && wifi_scan.manager->initialize() == WifiStatus::Ok &&
         wifi_scan.manager->set_mode(WifiMode::Sta) == WifiStatus::Ok) {
+      WifiScanConfig scan_config;
+      scan_config.band = saved_network_scan_band(*wifi_scan.manager);
       wifi_scan.manager->set_on_scan_complete(
           [manager = wifi_scan.manager, result = wifi_scan.result](const WifiScanEntry *results,
                                                                    uint16_t count) {
@@ -512,7 +537,7 @@ GoApp::FastPathResult GoApp::execute_fast_path(const RtcAppState &state,
             RTOS::queue_send(result, ssid);
           });
       const uint64_t scan_started_ms = RTOS::get_time_ms();
-      if (wifi_scan.manager->start_scan() == WifiStatus::Ok) {
+      if (wifi_scan.manager->start_scan(scan_config) == WifiStatus::Ok) {
         wifi_scan.deadline_ms = scan_started_ms + WIFI_RECOVERY_SCAN_TIMEOUT_MS;
       }
     }
@@ -615,7 +640,7 @@ GoApp::FastPathResult GoApp::execute_fast_path(const RtcAppState &state,
   }
   DisplayService &disp = _board.display();
   DisplayValues values =
-      build_fast_path_display(ago, power_snapshot, settings, settings.wifi_enabled);
+      build_fast_path_display(ago, power_snapshot, settings, settings.wifi_enabled, time(nullptr));
   values.header.connectivity.wifi_enabled = settings.wifi_enabled;
   values.header.connectivity.wifi_connected = false;
   // Rendering is synchronous even when panel refresh is deferred. Keep the
@@ -784,7 +809,7 @@ void GoApp::run_button_wake_path(const RtcAppState &state) {
           snapshot.gps_enabled, snapshot.gps_fix, static_cast<int>(snapshot.tracking_state),
           snapshot.ble_enabled, snapshot.use_fahrenheit, snapshot.use_feet, snapshot.pm_use_usaqi);
 
-  DisplayValues wake_values = build_wake_values(snapshot, snapshot_valid);
+  DisplayValues wake_values = build_wake_values(snapshot, snapshot_valid, time(nullptr));
 
   // Returns in ~10 ms.  Worker task handles the SPI full refresh (~3 s).
   disp.init(wake_values, /* defer_refresh= */ true);
@@ -918,7 +943,7 @@ void GoApp::run_button_wake_path(const RtcAppState &state) {
   }
   // LED service — init and start before orchestrator.
   LedService &led = _board.led_service();
-  led.init();
+  led.init(/*preserve_output=*/true);
   led.start();
 
   // Buzzer service — init and start before orchestrator.
@@ -996,7 +1021,7 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
       early_display.init(initial_values, false, /*skip_initial_refresh=*/true);
     } else {
       if (handoff.display_snapshot != nullptr) {
-        initial_values = build_wake_values(*handoff.display_snapshot, true);
+        initial_values = build_wake_values(*handoff.display_snapshot, true, time(nullptr));
       } else {
         initial_values = build_boot_splash_values();
         initial_values.info_text = splash_text;
@@ -1023,7 +1048,7 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
 
   // --- LED boot animation (fire early so it feels immediate) ---
   LedService &led = _board.led_service();
-  led.init();
+  led.init(/*preserve_output=*/cause != WakeCause::PowerOn);
   led.start();
 
   // --- Buzzer service ---
@@ -1224,7 +1249,8 @@ MeasuresAGo measures_to_ago(const Measures &m) {
 }
 
 DisplayValues build_fast_path_display(const MeasuresAGo &measures, const PowerSnapshot &bms,
-                                      const GoSettings &settings, bool wifi_fallback) {
+                                      const GoSettings &settings, bool wifi_fallback,
+                                      int64_t utc_seconds) {
   const MeasuresAGo corrected = apply_measurement_corrections(
       measures, effective_measurement_corrections(settings, TrackingState::Idle, wifi_fallback));
   DisplayValues v{};
@@ -1262,6 +1288,8 @@ DisplayValues build_fast_path_display(const MeasuresAGo &measures, const PowerSn
       bms_power_source_has_external_input(bms.charger_status.power_source);
 
   v.header.locked = true;
+  v.header.datetime_valid = is_utc_time_valid(utc_seconds);
+  v.header.logging_active = settings.log_measurements;
   v.screen = Screen::Home;
 
   v.preferences.use_fahrenheit = settings.use_fahrenheit;
@@ -1283,7 +1311,8 @@ DisplayValues build_boot_splash_values() {
   return v;
 }
 
-DisplayValues build_wake_values(const RtcDisplaySnapshot &snapshot, bool snapshot_valid) {
+DisplayValues build_wake_values(const RtcDisplaySnapshot &snapshot, bool snapshot_valid,
+                                int64_t utc_seconds) {
   DisplayValues v{};
 
   if (snapshot_valid) {
@@ -1297,9 +1326,12 @@ DisplayValues build_wake_values(const RtcDisplaySnapshot &snapshot, bool snapsho
     v.home.readings.altitude_m = snapshot.altitude_m;
     v.header.battery.pct = snapshot.battery_pct;
     v.header.battery.is_charging = snapshot.is_battery_charging;
+    v.header.battery.is_plugged_in = snapshot.is_plugged_in;
     v.header.connectivity.gps_enabled = snapshot.gps_enabled;
     v.header.connectivity.gps_fix = snapshot.gps_fix;
     v.header.tracking_state = snapshot.tracking_state;
+    v.header.logging_active =
+        snapshot.logging_active && snapshot.tracking_state == TrackingState::Idle;
     v.header.connectivity.ble_enabled = snapshot.ble_enabled;
     v.preferences.use_fahrenheit = snapshot.use_fahrenheit;
     v.preferences.use_feet = snapshot.use_feet;
@@ -1310,6 +1342,7 @@ DisplayValues build_wake_values(const RtcDisplaySnapshot &snapshot, bool snapsho
 
   v.screen = Screen::Home;
   v.header.locked = false;
+  v.header.datetime_valid = is_utc_time_valid(utc_seconds);
   v.home.display_off = false;
   v.snackbar_text = "Unlocked";
 

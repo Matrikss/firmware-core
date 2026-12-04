@@ -35,8 +35,8 @@ static constexpr MeasureIntervalOption MEASURE_INTERVAL_OPTIONS[] = {
 };
 static constexpr uint8_t MEASURE_INTERVAL_COUNT =
     sizeof(MEASURE_INTERVAL_OPTIONS) / sizeof(MEASURE_INTERVAL_OPTIONS[0]);
-static const char *const GPS_MODE_OPTIONS[] = {"Always Off", "On When Tracking", "Always On"};
-static constexpr uint8_t GPS_MODE_COUNT = 3;
+static const char *const GPS_MODE_OPTIONS[] = {"Always Off", "On When Tracking"};
+static constexpr uint8_t GPS_MODE_COUNT = 2;
 
 static const char *const AUTO_LOCK_OPTIONS[] = {"Off", "10 Seconds", "30 Seconds", "60 Seconds"};
 static constexpr uint8_t AUTO_LOCK_COUNT = 4;
@@ -169,6 +169,14 @@ static int measure_interval_option_index(int seconds) {
 
 static bool is_custom_measure_interval(int seconds) {
   return measure_interval_option_index(seconds) < 0;
+}
+
+static uint8_t measure_interval_option_start(bool idle) {
+  const int minimum = idle ? IDLE_INTERVAL_SECONDS_MIN : TRACKING_INTERVAL_SECONDS_MIN;
+  uint8_t start = 0;
+  while (start < MEASURE_INTERVAL_COUNT && MEASURE_INTERVAL_OPTIONS[start].seconds < minimum)
+    ++start;
+  return start;
 }
 
 static void copy_tracking_duration(DisplayValues &v, uint8_t row, const char *label,
@@ -315,6 +323,8 @@ DisplayValues UIManager::build_values(const BuildContext &ctx) const {
   v.header.connectivity = ctx.connectivity;
   v.header.locked = ctx.locked;
   v.header.tracking_state = ctx.tracking_state;
+  v.header.datetime_valid = ctx.datetime_valid;
+  v.header.logging_active = ctx.logging_active;
   v.home.display_off = ctx.display_off;
   v.preferences.use_fahrenheit = (_setting_units == 1);
   v.preferences.use_feet = (_setting_altitude_unit == 1);
@@ -555,9 +565,6 @@ void UIManager::sync_settings(const GoSettings &s) {
   case GpsMode::OnWhenTracking:
     _setting_gps_mode = 1;
     break;
-  case GpsMode::AlwaysOn:
-    _setting_gps_mode = 2;
-    break;
   }
 
   // Auto-lock: 0=Off, 10=1, 30=2, 60=3
@@ -595,9 +602,6 @@ void UIManager::apply_to_settings(GoSettings &settings) const {
     break;
   case 1:
     settings.gps_mode = GpsMode::OnWhenTracking;
-    break;
-  case 2:
-    settings.gps_mode = GpsMode::AlwaysOn;
     break;
   default:
     settings.gps_mode = GpsMode::OnWhenTracking;
@@ -1042,7 +1046,8 @@ uint8_t UIManager::setting_option_count(SettingId setting_id) const {
     return CHART_OPTION_COUNT;
   case SettingId::TrackingInterval:
   case SettingId::IdleInterval: {
-    uint8_t option_count = MEASURE_INTERVAL_COUNT;
+    uint8_t option_count = MEASURE_INTERVAL_COUNT -
+                           measure_interval_option_start(setting_id == SettingId::IdleInterval);
     if (is_custom_measure_interval(editing_measure_interval_seconds(setting_id)))
       ++option_count;
     return option_count;
@@ -1085,7 +1090,8 @@ uint8_t UIManager::setting_current_option(SettingId setting_id) const {
   case SettingId::IdleInterval:
     if (is_custom_measure_interval(editing_measure_interval_seconds(setting_id)))
       return 0;
-    return (uint8_t)measure_interval_option_index(editing_measure_interval_seconds(setting_id));
+    return (uint8_t)(measure_interval_option_index(editing_measure_interval_seconds(setting_id)) -
+                     measure_interval_option_start(setting_id == SettingId::IdleInterval));
   case SettingId::GpsMode:
     return _setting_gps_mode;
   case SettingId::LogMeasurements:
@@ -1137,6 +1143,7 @@ void UIManager::apply_setting_choice(uint8_t option_index) {
         break;
       --option_index;
     }
+    option_index += measure_interval_option_start(_editing_setting_id == SettingId::IdleInterval);
     if (option_index < MEASURE_INTERVAL_COUNT) {
       if (_editing_setting_id == SettingId::IdleInterval)
         _setting_idle_interval_seconds = MEASURE_INTERVAL_OPTIONS[option_index].seconds;
@@ -1934,7 +1941,7 @@ void UIManager::populate_settings_group_rows(DisplayValues &v) const {
       break;
     case SettingId::GpsMode: {
       // Keep the longest summary within the 19-character list-row width.
-      static const char *const GPS_SUMMARIES[] = {"Always Off", "When tracking", "Always On"};
+      static const char *const GPS_SUMMARIES[] = {"Always Off", "When tracking"};
       (void)snprintf(label, sizeof(label), "GPS: %s", GPS_SUMMARIES[_setting_gps_mode]);
     } break;
     case SettingId::AutoLock: {
@@ -2061,6 +2068,7 @@ void UIManager::populate_measure_interval_choice_rows(DisplayValues &v) const {
       uint8_t fixed_index = option_index;
       if (has_custom)
         --fixed_index;
+      fixed_index += measure_interval_option_start(_editing_setting_id == SettingId::IdleInterval);
       copy_row(v, (uint8_t)(2 + visible), MEASURE_INTERVAL_OPTIONS[fixed_index].label, false);
     }
     ++visible;

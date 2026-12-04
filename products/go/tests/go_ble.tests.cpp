@@ -987,7 +987,7 @@ TEST_CASE("BLE: encode_config values match settings") {
   s.tracking_interval_seconds = 30;
   s.use_fahrenheit = true;
   s.use_feet = true;
-  s.gps_mode = GpsMode::AlwaysOn;
+  s.gps_mode = GpsMode::AlwaysOff;
   s.wifi_enabled = true;
   s.buzzer_enabled = true;
   s.co2_abc_days = CO2_ABC_DAYS_DISABLED;
@@ -1009,7 +1009,7 @@ TEST_CASE("BLE: encode_config values match settings") {
   CHECK(find_entry(entries, "disp_int") == nullptr);
   CHECK(find_entry(entries, "temp_f")->bool_val == true);
   CHECK(find_entry(entries, "alt_ft")->bool_val == true);
-  CHECK(find_entry(entries, "gps_mode")->text_val == "always");
+  CHECK(find_entry(entries, "gps_mode")->text_val == "off");
   CHECK(find_entry(entries, "buz")->bool_val == true);
   CHECK(find_entry(entries, "abc")->int_val == CO2_ABC_DAYS_DISABLED);
   CHECK(find_entry(entries, "tlo")->uint_val == LEARNING_OFFSET_HOURS_MIN);
@@ -1975,6 +1975,7 @@ TEST_CASE("BLE: decode_config_write rejects invalid requested config values") {
     len = encode_set_uint(buf, sizeof(buf), "tracking_int", TRACKING_INTERVAL_SECONDS_MIN - 1);
   }
   SECTION("GPS mode") { len = encode_set_text(buf, sizeof(buf), "gps_mode", "sometimes"); }
+  SECTION("retired Always On") { len = encode_set_text(buf, sizeof(buf), "gps_mode", "always"); }
   SECTION("back LED") {
     len =
         encode_set_uint(buf, sizeof(buf), "bled", static_cast<uint64_t>(LedBrightness::Bright) + 1);
@@ -2433,7 +2434,6 @@ TEST_CASE("BLE: charging_state_to_str maps all values") {
 TEST_CASE("BLE: gps_mode_to_str maps all values") {
   CHECK(std::string(BleServiceTestAccess::gps_mode_to_str(GpsMode::AlwaysOff)) == "off");
   CHECK(std::string(BleServiceTestAccess::gps_mode_to_str(GpsMode::OnWhenTracking)) == "tracking");
-  CHECK(std::string(BleServiceTestAccess::gps_mode_to_str(GpsMode::AlwaysOn)) == "always");
 }
 
 TEST_CASE("BLE: notify_measures sets value but skips notify when not connected") {
@@ -3493,18 +3493,26 @@ TEST_CASE("BLE: interval writes update only their named preference and notify th
   BleServiceTestAccess::set_connected(svc, true);
 
   for (const auto *key : {"idle_int", "tracking_int"}) {
-    for (uint64_t seconds : {1u, 17u, 900u, 3600u}) {
+    for (uint64_t seconds : {1u, 17u, 299u, 300u, 301u, 420u, 900u, 3600u}) {
       CAPTURE(key, seconds);
       GoSettings previous{};
+      previous.idle_interval_seconds = 600;
       GoSettings settings = previous;
       uint8_t buf[64]{};
       const auto len = encode_set_uint(buf, sizeof(buf), key, seconds);
       const auto result = BleService::decode_config_write(buf, len, settings);
       REQUIRE(result.op == BleConfigOp::Set);
       CHECK_FALSE(result.has_unknown_keys);
-      CHECK_FALSE(result.has_invalid_config_values);
       CHECK(result.recognized_config_key_count == 1);
       const bool idle = std::strcmp(key, "idle_int") == 0;
+      if (idle && seconds < 300) {
+        CHECK(result.has_invalid_config_values);
+        CHECK(settings.idle_interval_seconds == previous.idle_interval_seconds);
+        CHECK(settings.tracking_interval_seconds == previous.tracking_interval_seconds);
+        continue;
+      }
+      CHECK_FALSE(result.has_invalid_config_values);
+
       CHECK(settings.idle_interval_seconds == (idle ? seconds : previous.idle_interval_seconds));
       CHECK(settings.tracking_interval_seconds ==
             (idle ? previous.tracking_interval_seconds : seconds));
