@@ -30,6 +30,7 @@
 #include "go_settings.h"
 #include "go_storage.h"
 #include "go_types.h"
+#include "tracking/go_tracking_session.h"
 #include "go_runtime_policy.h"
 #include "go_ui.h"
 #include "go_board_capabilities.h"
@@ -135,10 +136,7 @@ private:
   Behavior _behavior = Behavior::Idle;
   LockState _lock_state = LockState::Locked;
   bool _gps_enabled = true;
-  TrackingState _tracking_state = TrackingState::Idle;
-  uint32_t _tracking_session_id = 0;
-  TrackingTiming _tracking_timing{};
-  uint64_t _tracking_stop_ms = 0; ///< Monotonic deadline; zero means Off, never RTC-retained.
+  TrackingSession _tracking{_svc.storage_service};
 
   // --- Cached data ---
   MeasuresAGo _raw_measures{};       ///< Authoritative sensor results for cloud/storage
@@ -326,12 +324,12 @@ private:
   bool restart_for_tracking_if_needed(uint16_t duration_minutes);
   /// Open the route and initialize session state for interactive start or silent boot.
   bool begin_tracking_session(uint16_t duration_minutes = 0);
+  bool set_tracking_duration(uint16_t minutes);
+  void notify_tracking_status();
   bool pause_tracking();
   bool resume_tracking();
   void stop_tracking(TrackingStopReason reason = TrackingStopReason::User);
-  bool set_tracking_duration(uint16_t minutes);
   void check_tracking_deadline();
-  uint32_t tracking_remaining_minutes() const;
   /// Boot-button manufacturing shortcut: skip onboarding and enter
   /// Stationary ephemerally (no NVS persist) for production testing.
   void enter_manufacturing_mode();
@@ -522,9 +520,6 @@ private:
   void reconcile_runtime(bool reset_cadence);
   void activate_gps();
   void deactivate_gps();
-
-  /// Recording requires an open route; Paused retains only the session ID.
-  bool is_recording() const;
 
   RtcAppState snapshot_state() const;
 };

@@ -60,6 +60,7 @@ inline constexpr const char *BLE_KEY_CHARGING = "charging";
 inline constexpr const char *BLE_KEY_TRACKING = "tracking";
 inline constexpr const char *BLE_KEY_TRACKING_STATE = "trk";
 inline constexpr const char *BLE_KEY_STOP_REASON = "stop";
+inline constexpr const char *BLE_KEY_REMAINING_MIN = "rem_min";
 inline constexpr const char *BLE_KEY_DURATION_MIN = "duration_min";
 inline constexpr const char *BLE_VAL_CMD_TRACKING_DURATION = "tracking_duration";
 inline constexpr const char *BLE_KEY_FLASH_KB = "flash_kb";
@@ -112,6 +113,7 @@ inline constexpr const char *BLE_KEY_TIME_ACC = "time_acc";
 // History characteristic keys
 // ---------------------------------------------------------------------------
 
+inline constexpr const char *BLE_KEY_NAME = "name";
 inline constexpr const char *BLE_KEY_SESSIONS = "sessions";
 inline constexpr const char *BLE_KEY_ID = "id";
 inline constexpr const char *BLE_KEY_PTS = "pts";
@@ -132,6 +134,7 @@ inline constexpr const char *BLE_VAL_TYPE_SESSIONS = "sessions";
 inline constexpr const char *BLE_VAL_TYPE_STARTED = "started";
 inline constexpr const char *BLE_VAL_TYPE_DONE = "done";
 inline constexpr const char *BLE_VAL_TYPE_ENDED = "ended";
+inline constexpr const char *BLE_VAL_TYPE_NAME_SET = "name_set";
 inline constexpr const char *BLE_VAL_TYPE_DELETED = "deleted";
 inline constexpr const char *BLE_VAL_TYPE_ERROR = "error";
 
@@ -155,6 +158,7 @@ inline constexpr const char *BLE_VAL_OP_LIST = "list";
 inline constexpr const char *BLE_VAL_OP_START = "start";
 inline constexpr const char *BLE_VAL_OP_FILL = "fill";
 inline constexpr const char *BLE_VAL_OP_END = "end";
+inline constexpr const char *BLE_VAL_OP_SET_NAME = "set_name";
 inline constexpr const char *BLE_VAL_OP_DELETE = "delete";
 
 // ---------------------------------------------------------------------------
@@ -162,6 +166,7 @@ inline constexpr const char *BLE_VAL_OP_DELETE = "delete";
 // ---------------------------------------------------------------------------
 
 // History errors
+inline constexpr const char *BLE_VAL_ERR_INVALID_NAME = "invalid_name";
 inline constexpr const char *BLE_VAL_ERR_SESSION_NOT_FOUND = "session_not_found";
 inline constexpr const char *BLE_VAL_ERR_FLASH_ERROR = "flash_error";
 inline constexpr const char *BLE_VAL_ERR_NO_ACTIVE_DOWNLOAD = "no_active_download";

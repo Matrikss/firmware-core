@@ -50,8 +50,8 @@ correction logic — `cache_measurement()` calls `push()`,
 | Survives power-off? | Yes |
 | File format | Sequential `RoutePoint` structs, no header or framing |
 | Directory | `<mount_path>/routes/` |
-| File naming | `route_NNNNN.bin` (zero-padded 5-digit session ID, e.g. `route_12345.bin`) |
-| One file per | Tracking session identified by a 5-digit random session ID (10000–99999) |
+| Session files | `route_NNNNN.bin` holds the points. [Route Session Metadata](#route-session-metadata) describes the `route_NNNNN.meta` companion. |
+| Session ID | Five-digit random integer (10000–99999) shared by both filenames |
 
 ### Persistent (Measurement Logs)
 
@@ -80,7 +80,7 @@ stored as zero (unknown); later clock synchronization does not rewrite them.
 
 ```cpp
 struct RoutePoint {
-    time_t      timestamp;            // System time (synced from GPS via settimeofday)
+    time_t      timestamp;            // Whole seconds on the tracking session timeline
     GpsData     gps;                  // Position, altitude, fix type, DOP, satellite count
     MeasuresAGo sensors;              // Primary sensor readings at this point
     float       battery_percentage;   // Battery SOC (0–100 %), -1 = invalid
@@ -230,6 +230,80 @@ a known zero count from an unavailable count. The legacy
 `get_session_point_count()` and its callers keep their file-size-only behavior,
 returning zero for both empty and unavailable sessions.
 
+### Route Session Metadata
+
+A session starts when Go creates its binary route file. At that point
+`TrackingSession` asks storage to create an empty `route_NNNNN.meta` in the
+same directory, even for a session that stops before recording a point. If
+metadata initialization fails, recording continues. The session retries on
+a later record, clock correction, pause, or stop. Repeating initialization
+preserves any fields already saved. Older routes without a companion remain
+readable and can acquire one on their first metadata edit.
+
+The companion stores one `key=value` per LF-terminated line. Callers pass
+only the fields they own to `update_route_metadata()`. Storage reads the
+latest file on each attempt, including retries, and copies all other lines
+verbatim. One storage mutex covers the route existence check through
+publication. Metadata reads, route creation, deletion, and clearing take
+the same mutex.
+
+#### Route Name
+
+`set_route_name()` writes the `name` field for an existing session. Clearing
+the name writes an empty value (`name=`). Both operations preserve the timing
+fields and route points. A later clock correction preserves the name.
+
+`read_route_name()` returns the stored text in the caller's buffer. A cleared
+field returns an empty string. A missing field, an unreadable file, or a value
+that cannot fit with its NUL terminator returns false. The BLE service includes
+the name only after a successful read of nonempty text. See the
+[BLE naming command](../go_ble_client.md#set-a-route-name)
+for client input rules.
+
+#### Companion Timing Metadata
+
+Tracking timestamps each point using wall time at session start plus elapsed
+retained monotonic time. The first fresh GPS or BLE time sample during
+Recording or Paused corrects the starting estimate. Tracking uses the
+corrected timeline for subsequent points and saves two decimal fields together.
+
+| Key | Field | Meaning |
+|---|---|---|
+| `d` | `correction_s` | Signed seconds to add to each provisional timestamp |
+| `n` | `prefix_count` | Number of complete points written before Tracking adopted the correction |
+
+An empty file means the session has no saved timing correction. A saved
+`d=0` with a valid `n` means the clock sample agreed with the estimate.
+Tracking freezes both values when it adopts the sample. The count includes a
+complete point even if the subsequent sync failed and survives Pause. If the
+write fails, Tracking retries the same pair on a later record, pause, or stop.
+
+History adds `d` to each returned point with a zero-based index below `n`.
+The session list uses the same corrected first point as export. If the
+companion is missing or unreadable, or the timing pair is invalid, History
+returns stored timestamps. The reader requires one signed 64-bit `d` and one
+unsigned 32-bit `n`, rejects incomplete lines, and ignores unrelated keys.
+A point keeps its stored timestamp if the corrected sum falls outside the
+unsigned 32-bit History range. Reading preserves the binary route records.
+
+#### Metadata Replacement and Recovery
+
+FATFS requires the destination of a rename to be absent. Storage writes the
+merged contents to `.meta.tmp`, flushes, syncs, and closes it, then renames
+the previous `.meta` to `.meta.bak`. It publishes the temporary file as
+`.meta` before removing the backup. A failed read or incomplete source line
+aborts the update and preserves the previous metadata.
+
+If publication stops between the two renames, the next metadata read or
+update restores the backup. If both the final file and backup exist, the
+final file takes precedence. A temporary file alone is never promoted.
+
+Session listings use the binary route files. Deleting a route removes its
+backup, temporary file, and companion before deleting the binary file.
+A cleanup failure leaves the binary file in place. Clearing routes also
+removes orphan companions. Creating a route with a reused ID must clear
+stale metadata first. Resuming an existing route preserves its metadata.
+
 ### Durability Budget
 
 Route creation, the first append, and subsequent appends have separate
@@ -310,7 +384,8 @@ surfacing, and `_last_fsync_ms` update behavior directly via call counts
 without depending on libc buffering or FATFS cache semantics. Production
 builds compile to direct `fflush` / `fsync` calls with no overhead.
 
-The seam also injects partial measurement writes, capacity-query failure, and
+The seam also injects metadata write, flush, sync, close, removal, and rename
+failures, partial measurement writes, capacity-query failure, and
 free-space/reclamation results for log tests. The normal host capacity query
 uses `statvfs()`; firmware uses `esp_vfs_fat_info()`.
 
@@ -405,7 +480,7 @@ it Paused. Stop ends the session and preserves the file for later export.
 Timer wakes never reopen or append routes.
 
 ```text
-Start:  create_route(N) -> append points
+Start:  create_route(N) -> ensure_route_metadata(N) -> append points
 Pause:  end_route() -> retain state and ID in orchestrator
 Resume: resume_route(N) -> append more points
 Stop:   end_route() -> clear state and ID in orchestrator
@@ -482,8 +557,8 @@ when budgeting retention; native host sizes can differ.
 
 `append_route_point()` enforces the durability budget — at 1 s sample with a
 30 s window the steady-state cost is ~2 NAND syncs per minute, plus the
-empty-file sync on each `create_route()` and the unconditional first-append
-sync. At long sample cadences (period ≥ window) every append syncs anyway
+empty route and metadata file syncs at session start and the unconditional
+first-append sync. At long sample cadences (period ≥ window) every append syncs anyway
 because each one is at least one window after the previous successful sync.
 
 ## Verification
@@ -492,6 +567,9 @@ because each one is at least one window after the previous successful sync.
 empty-file and first-append synchronization, sync failures, and torn-record
 truncation, shared-writer ownership, measurement rotation, sequence recovery,
 oldest-file reclamation, download protection, and log read/delete failures.
+Metadata tests cover initialization retries, concurrent field edits and deletion,
+legacy routes, backup recovery, session ID reuse, and timestamp correction on
+export. Orchestrator tests also cover stopping before the first clock sync.
 [`go_orchestrator.tests.cpp`](../tests/go_orchestrator.tests.cpp) and
 [`go_app.tests.cpp`](../tests/go_app.tests.cpp) cover logging policy and boot paths.
 Use the

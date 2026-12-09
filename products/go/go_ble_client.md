@@ -87,15 +87,15 @@ for 5 seconds from that accepted report, without extending the window for
 duplicates. Accept a changed payload immediately. This is a deduplication
 convention, not a guarantee that reports belong to the same measurement cycle.
 
-The [Python listener](../../scripts/ago_listen_measurements.py) prints every
-matching scanner report as JSON, including duplicates; invalid values become
-`null`, and `received_at` is the client's reception time. From the repo root:
+The example Python listener prints every matching scanner report as JSON,
+including duplicates. Invalid values become `null`, and `received_at` is
+the client's reception time. Run it from the directory containing the script:
 
 ```sh
 python3 -m pip install bleak
-python3 scripts/ago_listen_measurements.py
+python3 ago_listen_measurements.py
 # Or run with uv:
-uv run --with bleak python scripts/ago_listen_measurements.py
+uv run --with bleak python ago_listen_measurements.py
 ```
 
 Stop with Ctrl+C. Optional `--address` filters by Bluetooth address or macOS
@@ -249,7 +249,7 @@ There is no supported build-time or runtime option to disable BLE security.
 | Measures | `d1c0c0a1-...` | Read, Notify | Live sensor + GPS data |
 | Status | `d1c0c0a2-...` | Read, Notify | Device status snapshot |
 | Config | `d1c0c0a3-...` | Read, Write, Notify | Get/set config, execute commands |
-| History | `d1c0c0a4-...` | Write, Notify | Stored route and measurement-log export |
+| History | `d1c0c0a4-...` | Write, Notify | Stored route and measurement-log export, route naming |
 
 All UUIDs share the base `d1c0c0aX-6b48-4b2a-9b1d-59f9f2b0a1e1` where `X`
 is the characteristic index (1–4).
@@ -310,10 +310,10 @@ contains the full snapshot.
 |---|---:|---:|---|
 | Measures | ~120 B | ~135 B | One notification when MTU is at least 138 |
 | Status Read | Varies | ≤256 B | Read; notifications carry small deltas |
-| Status Tracking Notify | 33–35 B while active | 35 B | One notification carrying `tracking`, `session`, `trk`, and `stop` |
+| Status Tracking Notify | 42–46 B while active | 46 B | One notification carrying `tracking`, `session`, `trk`, `stop`, and `rem_min` |
 | Config Read | — | <512 B | Read-Long / Read Blob |
 | Config Notify | — | <180 B | One notification when MTU is at least 185 |
-| History control | ~40 B; larger for lists | Varies with list metadata | One notification per response; request MTU 512 |
+| History control | ~40 B; larger for lists | Up to 253 B for a route list page | One notification per response; request MTU 512 |
 | History data | 159 B (4 measurements), 227 B (4 route points) | 227 B | Up to four records on Start, one on Fill; see §12 for MTU requirements |
 | OTA data | — | `MTU - 3` (509 B at MTU 512) | Sequential Write Without Response |
 
@@ -352,9 +352,7 @@ apply those settings locally or use their own correction policy.
 
 Temperature and humidity custom correction is `scale * raw + intercept`. PM
 custom preserves exact raw zero; otherwise it computes
-`max(0, scale * raw + intercept)`. See
-[Measurement Corrections](docs/measurement_corrections.md) for
-field-validity behavior and consumer ownership.
+`max(0, scale * raw + intercept)`.
 
 ### Payload
 
@@ -447,7 +445,7 @@ A Status **NOTIFY carries only a delta** — never the full snapshot. There are
 **three delta shapes**, distinguished by which keys are present (there is **no**
 `"type"` discriminator on Status notifications):
 
-- **Tracking transition** — `{"tracking": <bool>, "session": <uint>, "trk": <uint>, "stop": <uint>}`.
+- **Tracking transition** — `{"tracking": <bool>, "session": <uint>, "trk": <uint>, "stop": <uint>, "rem_min": <uint or null>}`.
 - **Charging transition** — `{"charging": <text>, "bat_pct": <uint>, "bat_v":
   <float32>}`, pushed when the user plugs in, unplugs, or the battery finishes
   charging.
@@ -456,7 +454,7 @@ A Status **NOTIFY carries only a delta** — never the full snapshot. There are
 
 The shapes have **disjoint keys**, so just **merge whichever keys arrive** into
 your local model. A notification is a single ATT PDU and is kept bounded by
-sending the relevant state fields. The **Read** value remains the full 11-key snapshot
+sending the relevant state fields. The **Read** value remains the full 12-key snapshot
 (see Payload); re-read Status for the full state on connect.
 
 | Event | NOTIFY? | Payload Reflects |
@@ -466,6 +464,7 @@ sending the relevant state fields. The **Read** value remains the full 11-key sn
 | `pause_tracking` from Recording | Yes, including sync/close failure | `tracking: true`, same `session: N`, `trk: 2` |
 | `resume_tracking` from Paused succeeded | Yes | `tracking: true`, same `session: N`, `trk: 1` |
 | `stop_tracking` from Recording or Paused | Yes | `tracking: false`, `session: 0`, `trk: 0` |
+| Countdown replaced or cancelled from Go or BLE | Yes | Same session and state, updated `rem_min` |
 | Duration expires in Recording or Paused | Yes | `tracking: false`, `session: 0`, `trk: 0`, `stop: 2` |
 | Charging transition (plug in / unplug / charge complete) | Yes | `charging`, `bat_pct`, `bat_v` |
 | Device about to shut down | Yes | `disc` |
@@ -504,7 +503,7 @@ state without restarting Go, it produces **two** notifications on different
 characteristics:
 
 1. **Status NOTIFY** (this characteristic) — broadcasts the state change
-   (`tracking`, `session`, `trk`, `stop`).
+   (`tracking`, `session`, `trk`, `stop`, `rem_min`).
 2. **Config NOTIFY** (`type: "cmd_result"`) — the response to the issued
    command, carrying `ok` and optionally `err`.
 
@@ -532,7 +531,7 @@ state and downloaded data separately.
 
 ### Payload
 
-The **Read** value is a CBOR map with **all 11 keys always present**. A **NOTIFY**
+The **Read** value is a CBOR map with **all 12 keys always present**. A **NOTIFY**
 payload carries only one of the delta shapes (tracking transition, charging
 transition, or the NOTIFY-only `disc` notice); every snapshot key is available
 via Read. The `disc` key is never part of the Read snapshot.
@@ -548,6 +547,7 @@ via Read. The `disc` key is never part of the Read snapshot.
 | `"session"` | uint | Yes (tracking delta) | Current session ID, retained while Paused; 0 when Idle |
 | `"trk"` | uint | Yes (tracking delta) | Tracking state: `0` = Idle, `1` = Recording, `2` = Paused |
 | `"stop"` | uint | Yes (tracking delta) | Stop reason: `0` = none (boot/successful Start), `1` = user (normal Stop), `2` = duration expired; retained across BLE reconnects, not reboots |
+| `"rem_min"` | uint or null | Yes (tracking delta) | Minutes until auto-stop, rounded up. `null` means Idle or auto-stop off. Older firmware may omit this key. |
 | `"flash_kb"` | uint | No (Read-only) | Total flash storage capacity in KB |
 | `"used_kb"` | uint | No (Read-only) | Used flash storage in KB |
 
@@ -600,6 +600,7 @@ they are not a continuous battery telemetry stream.
   "session": 10042,
   "trk": 1,
   "stop": 0,
+  "rem_min": 5,
   "flash_kb": 262144,
   "used_kb": 8192
 }
@@ -875,7 +876,7 @@ tracking-start power reset can occur before its result is sent.
   enters Paused. Resume reports the same error if reopening fails and remains
   Paused. Both retain the session ID.
 - Tracking state changes also push **Status NOTIFY** with `tracking`, `session`,
-  `trk`, and `stop`. Repeated Pause/Resume in the requested state succeeds without a
+  `trk`, `stop`, and `rem_min`. Repeated Pause/Resume in the requested state succeeds without a
   Status push (see §6).
 - `"set_aiding"` accepts optional position and/or time fields (see below).
   At least one useful piece of data must be present; otherwise the command
@@ -913,7 +914,7 @@ and cancel auto-stop without stopping tracking.
 - For `tracking_duration`, zero cancels auto-stop.
 - Pause does **not** pause the countdown.
 
-Replacement and cancellation return a Config result:
+Replacement and cancellation send a tracking Status delta and return a Config result:
 
 ```json
 {"type": "cmd_result", "cmd": "tracking_duration", "ok": true}
@@ -922,13 +923,14 @@ Replacement and cancellation return a Config result:
 When time expires, Go stops tracking and sends a **Status notification**:
 
 ```json
-{"tracking": false, "session": 0, "trk": 0, "stop": 2}
+{"tracking": false, "session": 0, "trk": 0, "stop": 2, "rem_min": null}
 ```
 
 Invalid arguments return `invalid_config_value`. Changing duration while Idle
 returns `not_tracking`.
 
-BLE does not report remaining time. Avoid automatically retrying a duration
+Read Status to refresh `rem_min` between tracking notifications. Ordinary minute
+changes do not trigger a notification. Avoid automatically retrying a duration
 change after a timeout: each accepted request restarts the countdown.
 
 #### Release BLE
@@ -991,12 +993,9 @@ The phone should send this command shortly after connecting, using the
 phone's own location and clock as the data source. It can also be re-sent
 whenever the phone obtains a significantly updated position.
 
-**System clock side effect:** the BLE command handler immediately sets the
-system clock whenever a non-zero `"epoch"` is supplied, even if GPS previously
-synchronized it. The GPS worker separately applies aiding to the receiver; a
-successful command result does not prove receiver acceptance or a new fix.
-Send trustworthy UTC time because subsequent timestamps can change. See
-[GPS clock behavior](docs/gps_service.md) for worker synchronization rules.
+Send trustworthy UTC time: a non-zero `"epoch"` immediately sets the device
+clock, even if GPS previously synchronized it. A successful command result
+acknowledges the aiding data. Read `gps_fix` in Status to check the current fix.
 
 ### 7.4 Notify: Config Changed
 
@@ -1144,7 +1143,7 @@ Every History notification starts with a **1-byte type tag**:
 
 | Tag | Content | Meaning |
 |---|---|---|
-| `0x00` | CBOR map | Control response (session list, started, done, ended, error) |
+| `0x00` | CBOR map | Control response (session list, name_set, started, done, ended, error) |
 | `0x01` | Binary data | Route or measurement record chunk |
 
 **Important**: Strip the first byte before decoding. CBOR payloads start at
@@ -1171,6 +1170,26 @@ For measurement logs, request one file at a time using a sequence cursor:
 
 Use the response's `next` as the next request's `after` (default 0).
 Stop when `logs` is empty and `next` is 0.
+
+#### Set a Route Name
+
+BLE History is the only interface for editing a route name. Use `set_name`
+while the session is Recording, Paused, or stopped. Use the numeric
+`session` ID from Status for the current
+route, or the `id` from the [session list](#session-list) for any stored route.
+Omit `kind`. Different routes can share a name.
+
+```json
+{"op": "set_name", "session": 10042, "name": "Morning walk"}
+```
+
+The required `name` field is CBOR text, up to **32 UTF-8 bytes**. Go preserves
+spaces and punctuation. Carriage return, line feed, and NUL are invalid.
+To clear the name, send the same request with `"name": ""`.
+
+Subscribe to History before writing. Wait for [`name_set`](#route-name-saved)
+with the matching session ID before showing the edit as saved. If the
+connection drops before the reply, re-list the route to check its saved name.
 
 #### Start Download
 
@@ -1261,11 +1280,12 @@ with pagination metadata. Collect pages until `"pg" == "tpg"`.
 {
   "type": "sessions",
   "sessions": [
-    {"id": 10001, "pts": 150, "ts": 1737000000},
-    {"id": 10002, "pts": 300, "ts": 1737100000}
+    {"id": 10001, "pts": 150, "ts": 1737000000, "name": "Morning walk"},
+    {"id": 10002, "pts": 300, "ts": 1737100000},
+    {"id": 10003, "pts": 0, "ts": 0}
   ],
   "pg": 1,
-  "tpg": 3,
+  "tpg": 5,
   "cnt": 13
 }
 ```
@@ -1273,13 +1293,14 @@ with pagination metadata. Collect pages until `"pg" == "tpg"`.
 | Field | Type | Description |
 |---|---|---|
 | `"id"` | uint | Session ID |
+| `"name"` | text | Optional route name. Unnamed sessions, including older routes and cleared names, omit this field. |
 | `"pts"` | uint | Number of route points in this session |
 | `"ts"` | uint | Session start time (unix seconds), or 0 when the session has no points |
 | `"pg"` | uint | Current page number (1-based) |
 | `"tpg"` | uint | Total number of pages |
 | `"cnt"` | uint | Total number of sessions across all pages |
 
-Sessions are paginated in groups of 6 per notification. There is no hard
+Sessions are paginated in groups of 3 per notification. There is no hard
 cap on the total number of sessions — all sessions stored on the device
 are included. If the device has no sessions, a single page is sent with
 an empty `"sessions"` array and `"cnt": 0`.
@@ -1415,6 +1436,14 @@ Sent in response to a successful `{"op": "delete"}`.
 |---|---|---|
 | `"session"` | uint | Route session ID or measurement file sequence that was deleted |
 
+#### Route Name Saved
+
+Go sends the same acknowledgment after saving or clearing a route name.
+
+```json
+{"type": "name_set", "session": 10042}
+```
+
 #### Error
 
 Sent when an operation fails.
@@ -1426,8 +1455,9 @@ Sent when an operation fails.
 | Error String | Cause |
 |---|---|
 | `"session_not_found"` | The requested route session ID does not exist |
+| `"invalid_name"` | `set_name` has a missing or invalid name, a missing or zero session ID, or `kind:"measurements"`. The previous name is preserved. |
 | `"no_active_download"` | `fill` was sent without an active export |
-| `"flash_error"` | Measurement snapshot setup failed (including missing file or sync failure), or a record read failed |
+| `"flash_error"` | Measurement snapshot setup failed (including missing file or sync failure), a record read failed, or a route name could not be saved |
 | `"delete_failed"` | File deletion failed, including a missing log or the current measurement writer |
 | `"unsupported_export"` | Export exceeds 65,535 records |
 | `"invalid_index"` | A measurement `fill` index is outside the fixed export count |
@@ -1948,6 +1978,8 @@ finish without a timeout.
 - **History notifications**: initial binary chunks contain up to four records:
   227 application bytes for routes (MTU at least 230), or 159 for measurement logs
   (MTU at least 162). These binary minima do not cover all CBOR control responses.
+  A route list page with three named sessions can reach
+  **253 bytes including its tag**, requiring a negotiated **MTU of at least 256**.
   Request the preferred **MTU 512** to leave room for CBOR list responses.
   Batches do not shrink to fit a smaller MTU. Fill responses contain one record.
 - **OTA Data writes**: use Write Without Response with chunks no larger than
@@ -1969,8 +2001,9 @@ errors and [Config Response](#response) for validation and persistence behavior.
 | Error | Meaning | Recovery |
 |---|---|---|
 | `"session_not_found"` | Route session ID does not exist | Re-list route sessions |
+| `"invalid_name"` | Route-name request failed validation | Check the [name, session ID, and request fields](#set-a-route-name) before retrying |
 | `"no_active_download"` | No export is active | Send `start` again |
-| `"flash_error"` | Measurement snapshot setup or a record read failed | Re-list, then retry `start` or skip the file |
+| `"flash_error"` | Measurement snapshot setup, a record read, or a route name save failed | Re-list, then retry `start` or skip the file. For a name edit, retry `set_name`. |
 | `"delete_failed"` | Delete failed or file is the current measurement writer | End logging to close the writer, or retry a different file |
 | `"unsupported_export"` | More than 65,535 records | Skip the export; this protocol cannot transfer it |
 | `"invalid_index"` | Measurement `fill` index is outside the snapshot | Use indices below `started.total` |
@@ -2048,7 +2081,10 @@ notification handling.
 ## Appendix: RoutePointWire Binary Format
 
 Each route point is 56 bytes, packed little-endian. Use this layout to parse
-binary data from History notifications.
+binary data from History notifications. Use the timestamps as received in
+both downloads and `fill` responses. They already include any available time
+correction for early points. For a nonempty route, the session list reports
+the timestamp of the first exported point.
 
 | Offset | Size | Type | Field | Invalid Sentinel |
 |---|---|---|---|---|
@@ -2132,9 +2168,9 @@ elif history_bytes[0] == 0x01:
     packed_records = history_bytes[3:]  # Use started.kind/version/pt_size.
 ```
 
-See [`ago_protocol.py`](tests/ble-integration/ago_protocol.py) for complete
-route History framing and binary decoding used by the integration tests.
-The measurement-record layout above defines the additional log format.
+Decode each packed record using the layout for the requested dataset:
+[route points](#appendix-routepointwire-binary-format) or
+[measurement records](#appendix-measurement-record-binary-format).
 
 ---
 

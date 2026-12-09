@@ -31,6 +31,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -71,11 +72,11 @@ static constexpr size_t CBOR_BUF_SIZE = 256;
 /// ceiling that Read-Long can serve, giving the snapshot room to grow.
 static constexpr size_t CONFIG_SNAPSHOT_BUF_SIZE = 512;
 
-/// Status delta buffer — fits tracking with stop reason (up to 35 B) and charging (~39 B).
+/// Status delta buffer — fits tracking with stop reason (up to 46 B) and charging (~39 B).
 static constexpr size_t STATUS_DELTA_BUF_SIZE = 64;
 
 // NOTIFY single-PDU budget note: every Config/Status notification is bounded at
-// the source (single-field config delta, fixed command strings, 2-key status
+// the source (single-field config delta, fixed command strings, small status
 // delta) so it fits a conservative ~180-byte budget (the 185-byte minimum
 // negotiated MTU yields an MTU-3 = 182-byte PDU). This is a correctness
 // invariant, enforced by host tests (TEST_NOTIFY_BUDGET in go_ble.tests.cpp),
@@ -103,8 +104,9 @@ static constexpr size_t MAX_NOTIFY_PAYLOAD = 244;
 static constexpr uint16_t HISTORY_READ_BATCH = 4;
 static constexpr uint32_t NOTIFY_RETRY_DELAY_MS = 1;
 
-/// Sessions per page in paginated list response.
-static constexpr uint16_t SESSIONS_PER_PAGE = 6;
+/// Maximum number of tracking sessions per BLE History list notification.
+/// Three named sessions can use 252 CBOR bytes plus the one-byte History tag.
+static constexpr uint16_t SESSIONS_PER_PAGE = 3;
 
 namespace {
 
@@ -192,6 +194,23 @@ void encode_pm25_correction(CborEncoder &map, const Pm25Correction &correction) 
   cbor_encoder_close_container(&value, &values);
 
   cbor_encoder_close_container(&map, &value);
+}
+
+bool decode_route_name(const CborValue &value,
+                       char (&name)[BleHistoryDecodeResult::MAX_NAME_BYTES + 1]) {
+  using namespace std::string_view_literals;
+  if (!cbor_value_is_text_string(&value)) {
+    return false;
+  }
+  size_t length = sizeof(name);
+  if (cbor_value_copy_text_string(&value, name, &length, nullptr) != CborNoError ||
+      length > BleHistoryDecodeResult::MAX_NAME_BYTES) {
+    return false;
+  }
+  if (cbor_value_validate(&value, CborValidateUtf8) != CborNoError) {
+    return false;
+  }
+  return std::string_view(name, length).find_first_of("\r\n\0"sv) == std::string_view::npos;
 }
 
 bool read_uint(CborValue &value, uint64_t &out) {
@@ -891,13 +910,14 @@ void BleService::notify_measures(const MeasuresAGo &measures, const GpsData &gps
 // ---------------------------------------------------------------------------
 
 void BleService::update_status(const PowerSnapshot &power, const GpsData &gps, uint32_t session_id,
-                               TrackingState tracking_state) {
+                               TrackingState tracking_state, uint32_t remaining_minutes) {
   if (_status_char == nullptr) {
     return;
   }
 
   uint8_t buf[CBOR_BUF_SIZE];
-  size_t len = encode_status(buf, sizeof(buf), power, gps, session_id, tracking_state);
+  size_t len =
+      encode_status(buf, sizeof(buf), power, gps, session_id, tracking_state, remaining_minutes);
   if (len == 0) {
     AG_LOGW(TAG, "status encode failed");
     return;
@@ -907,17 +927,19 @@ void BleService::update_status(const PowerSnapshot &power, const GpsData &gps, u
 }
 
 void BleService::notify_tracking_status(const PowerSnapshot &power, const GpsData &gps,
-                                        uint32_t session_id, TrackingState tracking_state) {
-  // Refresh the full 11-key snapshot through the sole writer (READ stays full).
-  update_status(power, gps, session_id, tracking_state);
+                                        uint32_t session_id, TrackingState tracking_state,
+                                        uint32_t remaining_minutes) {
+  // Refresh the full Status snapshot through the sole writer (READ stays full).
+  update_status(power, gps, session_id, tracking_state, remaining_minutes);
 
   if (!_connected.load() || _status_char == nullptr) {
     return;
   }
 
-  // NOTIFY carries the tracking transition delta ({tracking, session, trk, stop}).
+  // NOTIFY carries the tracking transition delta ({tracking, session, trk, stop, rem_min}).
   uint8_t delta[STATUS_DELTA_BUF_SIZE];
-  size_t len = encode_status_transition(delta, sizeof(delta), session_id, tracking_state);
+  size_t len =
+      encode_status_transition(delta, sizeof(delta), session_id, tracking_state, remaining_minutes);
   if (len == 0) {
     return; // encoder overflow guard (logged in encode_status_transition)
   }
@@ -925,9 +947,10 @@ void BleService::notify_tracking_status(const PowerSnapshot &power, const GpsDat
 }
 
 void BleService::notify_charging_status(const PowerSnapshot &power, const GpsData &gps,
-                                        uint32_t session_id, TrackingState tracking_state) {
-  // Refresh the full 11-key snapshot through the sole writer (READ stays full).
-  update_status(power, gps, session_id, tracking_state);
+                                        uint32_t session_id, TrackingState tracking_state,
+                                        uint32_t remaining_minutes) {
+  // Refresh the full Status snapshot through the sole writer (READ stays full).
+  update_status(power, gps, session_id, tracking_state, remaining_minutes);
 
   if (!_connected.load() || _status_char == nullptr) {
     return;
@@ -1111,7 +1134,14 @@ void BleService::handle_history_list() {
     for (uint16_t i = 0; i < page_count; i++) {
       uint16_t idx = start + i;
       CborEncoder sess_map;
-      cbor_encoder_create_map(&arr, &sess_map, 3);
+      char name[BleHistoryDecodeResult::MAX_NAME_BYTES + 1];
+      const bool named =
+          _storage.read_route_name(session_ids[idx], name, sizeof(name)) && name[0] != '\0';
+      cbor_encoder_create_map(&arr, &sess_map, named ? 4 : 3);
+      if (named) {
+        cbor_encode_text_stringz(&sess_map, BLE_KEY_NAME);
+        cbor_encode_text_stringz(&sess_map, name);
+      }
 
       cbor_encode_text_stringz(&sess_map, BLE_KEY_ID);
       cbor_encode_uint(&sess_map, session_ids[idx]);
@@ -1140,6 +1170,10 @@ void BleService::handle_history_list() {
 
     cbor_encoder_close_container(&encoder, &map);
 
+    if (cbor_encoder_get_extra_bytes_needed(&encoder) != 0) {
+      AG_LOGW(TAG, "session list encode overflow");
+      return;
+    }
     size_t len = cbor_encoder_get_buffer_size(&encoder, buf);
     if (!send_history_cbor(buf, len)) {
       return;
@@ -1258,14 +1292,32 @@ void BleService::handle_history_delete(uint32_t session_id) {
     return;
   }
 
-  // Send "deleted" CBOR response: {"type": "deleted", "session": <id>}
+  notify_history_session(BLE_VAL_TYPE_DELETED, session_id);
+}
+
+void BleService::handle_history_set_name(uint32_t session_id, const char *name) {
+  if (!is_authenticated() || _history_char == nullptr) {
+    return;
+  }
+  if (!_storage.route_file_exists(session_id)) {
+    notify_history_error(BLE_VAL_ERR_SESSION_NOT_FOUND);
+    return;
+  }
+  if (!_storage.set_route_name(session_id, name)) {
+    notify_history_error(BLE_VAL_ERR_FLASH_ERROR);
+    return;
+  }
+  notify_history_session(BLE_VAL_TYPE_NAME_SET, session_id);
+}
+
+void BleService::notify_history_session(const char *type, uint32_t session_id) {
   uint8_t buf[CBOR_BUF_SIZE];
   CborEncoder encoder;
   cbor_encoder_init(&encoder, buf, sizeof(buf), 0);
   CborEncoder map;
   cbor_encoder_create_map(&encoder, &map, 2);
   cbor_encode_text_stringz(&map, BLE_KEY_TYPE);
-  cbor_encode_text_stringz(&map, BLE_VAL_TYPE_DELETED);
+  cbor_encode_text_stringz(&map, type);
   cbor_encode_text_stringz(&map, BLE_KEY_SESSION);
   cbor_encode_uint(&map, session_id);
   cbor_encoder_close_container(&encoder, &map);
@@ -1585,16 +1637,37 @@ size_t BleService::encode_measures(uint8_t *buf, size_t buf_size, const Measures
 // CBOR encoding: Status
 // ---------------------------------------------------------------------------
 
+static void encode_tracking_fields(CborEncoder &map, uint32_t session_id,
+                                   TrackingState tracking_state, TrackingStopReason stop_reason,
+                                   uint32_t remaining_minutes) {
+  cbor_encode_text_stringz(&map, BLE_KEY_TRACKING);
+  cbor_encode_boolean(&map, tracking_session_active(tracking_state));
+
+  cbor_encode_text_stringz(&map, BLE_KEY_SESSION);
+  cbor_encode_uint(&map, session_id);
+
+  cbor_encode_text_stringz(&map, BLE_KEY_TRACKING_STATE);
+  cbor_encode_uint(&map, static_cast<uint8_t>(tracking_state));
+  cbor_encode_text_stringz(&map, BLE_KEY_STOP_REASON);
+  cbor_encode_uint(&map, static_cast<uint8_t>(stop_reason));
+  cbor_encode_text_stringz(&map, BLE_KEY_REMAINING_MIN);
+  if (remaining_minutes == TRACKING_TIME_INVALID_S) {
+    cbor_encode_null(&map);
+  } else {
+    cbor_encode_uint(&map, remaining_minutes);
+  }
+}
+
 size_t BleService::encode_status(uint8_t *buf, size_t buf_size, const PowerSnapshot &power,
                                  const GpsData &gps, uint32_t session_id,
-                                 TrackingState tracking_state) {
+                                 TrackingState tracking_state, uint32_t remaining_minutes) {
   CborEncoder encoder;
   cbor_encoder_init(&encoder, buf, buf_size, 0);
 
-  // All 11 keys are always present. Firmware version is intentionally not
+  // All 12 keys are always present. Firmware version is intentionally not
   // exposed here; it lives only in DIS Firmware Revision (0x2A26).
   CborEncoder map;
-  cbor_encoder_create_map(&encoder, &map, 11);
+  cbor_encoder_create_map(&encoder, &map, 12);
 
   cbor_encode_text_stringz(&map, BLE_KEY_GPS_FIX);
   cbor_encode_uint(&map, static_cast<uint64_t>(gps.fix.fix_type));
@@ -1615,16 +1688,7 @@ size_t BleService::encode_status(uint8_t *buf, size_t buf_size, const PowerSnaps
   cbor_encode_text_stringz(&map, BLE_KEY_CHARGING);
   cbor_encode_text_stringz(&map, charging_state_to_str(power.charging_status));
 
-  cbor_encode_text_stringz(&map, BLE_KEY_TRACKING);
-  cbor_encode_boolean(&map, tracking_session_active(tracking_state));
-
-  cbor_encode_text_stringz(&map, BLE_KEY_SESSION);
-  cbor_encode_uint(&map, session_id);
-
-  cbor_encode_text_stringz(&map, BLE_KEY_TRACKING_STATE);
-  cbor_encode_uint(&map, static_cast<uint8_t>(tracking_state));
-  cbor_encode_text_stringz(&map, BLE_KEY_STOP_REASON);
-  cbor_encode_uint(&map, static_cast<uint8_t>(_stop_reason));
+  encode_tracking_fields(map, session_id, tracking_state, _stop_reason, remaining_minutes);
 
   cbor_encode_text_stringz(&map, BLE_KEY_FLASH_KB);
   cbor_encode_uint(&map, _storage.total_capacity_kb());
@@ -1642,25 +1706,17 @@ size_t BleService::encode_status(uint8_t *buf, size_t buf_size, const PowerSnaps
 }
 
 size_t BleService::encode_status_transition(uint8_t *buf, size_t buf_size, uint32_t session_id,
-                                            TrackingState tracking_state) {
+                                            TrackingState tracking_state,
+                                            uint32_t remaining_minutes) {
   CborEncoder encoder;
   cbor_encoder_init(&encoder, buf, buf_size, 0);
 
   // Tracking delta includes the reason for the most recent stop.
   // No "type" — the Status characteristic carries only status notifications.
   CborEncoder map;
-  cbor_encoder_create_map(&encoder, &map, 4);
+  cbor_encoder_create_map(&encoder, &map, 5);
 
-  cbor_encode_text_stringz(&map, BLE_KEY_TRACKING);
-  cbor_encode_boolean(&map, tracking_session_active(tracking_state));
-
-  cbor_encode_text_stringz(&map, BLE_KEY_SESSION);
-  cbor_encode_uint(&map, session_id);
-
-  cbor_encode_text_stringz(&map, BLE_KEY_TRACKING_STATE);
-  cbor_encode_uint(&map, static_cast<uint8_t>(tracking_state));
-  cbor_encode_text_stringz(&map, BLE_KEY_STOP_REASON);
-  cbor_encode_uint(&map, static_cast<uint8_t>(_stop_reason));
+  encode_tracking_fields(map, session_id, tracking_state, _stop_reason, remaining_minutes);
 
   cbor_encoder_close_container(&encoder, &map);
 
@@ -2553,39 +2609,45 @@ BleHistoryDecodeResult BleService::decode_history_write(const uint8_t *buf, size
       cbor_value_enter_container(&root, &it) != CborNoError) {
     return {};
   }
-  char op[16]{};
+  bool valid_name = false;
+  char op_text[16];
+  std::string_view op;
   while (!cbor_value_at_end(&it)) {
-    char key[32]{};
-    size_t size = sizeof(key);
+    char key_text[32];
+    size_t size = sizeof(key_text);
     if (!cbor_value_is_text_string(&it) ||
-        cbor_value_copy_text_string(&it, key, &size, &it) != CborNoError) {
+        cbor_value_copy_text_string(&it, key_text, &size, &it) != CborNoError) {
       return {};
     }
-    if (strcmp(key, BLE_KEY_OP) == 0) {
-      size = sizeof(op);
+    const std::string_view key(key_text, size);
+    if (key == BLE_KEY_OP) {
+      size = sizeof(op_text);
       if (!cbor_value_is_text_string(&it) ||
-          cbor_value_copy_text_string(&it, op, &size, nullptr) != CborNoError) {
+          cbor_value_copy_text_string(&it, op_text, &size, nullptr) != CborNoError) {
         return {};
       }
-    } else if (strcmp(key, "kind") == 0) {
+      op = {op_text, size};
+    } else if (key == BLE_KEY_NAME) {
+      valid_name = decode_route_name(it, result.name);
+    } else if (key == "kind") {
       bool matches = false;
       if (!cbor_value_is_text_string(&it) ||
           cbor_value_text_string_equals(&it, "measurements", &matches) != CborNoError || !matches) {
         return {};
       }
       result.measurement_log = true;
-    } else if (strcmp(key, "after") == 0 || strcmp(key, BLE_KEY_SESSION) == 0) {
+    } else if (key == "after" || key == BLE_KEY_SESSION) {
       uint64_t value = 0;
       if (!cbor_value_is_unsigned_integer(&it) ||
           cbor_value_get_uint64(&it, &value) != CborNoError || value > UINT32_MAX) {
         return {};
       }
-      if (strcmp(key, "after") == 0) {
+      if (key == "after") {
         result.after = static_cast<uint32_t>(value);
       } else {
         result.session_id = static_cast<uint32_t>(value);
       }
-    } else if (strcmp(key, BLE_KEY_PTS) == 0) {
+    } else if (key == BLE_KEY_PTS) {
       CborValue arr;
       if (!cbor_value_is_array(&it) || cbor_value_enter_container(&it, &arr) != CborNoError) {
         return {};
@@ -2615,16 +2677,20 @@ BleHistoryDecodeResult BleService::decode_history_write(const uint8_t *buf, size
   if (cbor_value_leave_container(&root, &it) != CborNoError) {
     return {};
   }
-  if (strcmp(op, BLE_VAL_OP_LIST) == 0) {
+  if (op == BLE_VAL_OP_LIST) {
     result.op = BleHistoryOp::List;
-  } else if (strcmp(op, BLE_VAL_OP_START) == 0) {
+  } else if (op == BLE_VAL_OP_START) {
     result.op = BleHistoryOp::Start;
-  } else if (strcmp(op, BLE_VAL_OP_FILL) == 0) {
+  } else if (op == BLE_VAL_OP_FILL) {
     result.op = BleHistoryOp::Fill;
-  } else if (strcmp(op, BLE_VAL_OP_END) == 0) {
+  } else if (op == BLE_VAL_OP_END) {
     result.op = BleHistoryOp::End;
-  } else if (strcmp(op, BLE_VAL_OP_DELETE) == 0) {
+  } else if (op == BLE_VAL_OP_DELETE) {
     result.op = BleHistoryOp::Delete;
+  } else if (op == BLE_VAL_OP_SET_NAME) {
+    result.op = valid_name && result.session_id != 0 && !result.measurement_log
+                    ? BleHistoryOp::SetName
+                    : BleHistoryOp::InvalidName;
   }
   return result;
 }

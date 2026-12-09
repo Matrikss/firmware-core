@@ -104,7 +104,8 @@ ordering and [`go_ble.h`](../main/go_ble.h) for full signatures.
 
 | Method | Description |
 |---|---|
-| `handle_history_list()` | Reads sessions from storage, sends paginated CBOR session list notifications (6 per page). |
+| `handle_history_list()` | Reads sessions from storage, sends paginated CBOR session list notifications (3 per page). Includes a name when `read_route_name()` returns nonempty text. |
+| `handle_history_set_name(session_id, name)` | Saves or clears the route name through `StorageService::set_route_name()` and acknowledges a successful save. |
 | `handle_history_start(session_id)` | Verifies the route file exists, sends `"started"`, streams all points as binary, then sends `"done"`. Existing empty sessions complete with zero points. Aborts with `"error"` on flash failure. |
 | `handle_history_fill(point_indices, count)` | Sends binary notifications for requested points, then `"done"`. |
 | `handle_history_end()` | Releases the active export and measurement-file protection, then sends `"ended"` when authenticated. |
@@ -242,8 +243,11 @@ durable. See [Tracking Lifecycle](orchestrator.md#tracking-lifecycle).
 The orchestrator sets the cached stop reason before publishing tracking status.
 The same `stop` value appears in full Reads and tracking deltas. It resets on
 successful Start, survives BLE reconnects, and is not persisted across reboots.
-Duration arguments are command data in `BleConfigDecodeResult`, not settings;
-accepted duration updates emit only a command result. See the
+The orchestrator samples `TrackingSession::remaining_minutes()` on each Status
+refresh. Tracking and charging helpers both update the readable snapshot.
+Only the tracking delta includes the countdown. A duration edit from the menu
+or BLE publishes that delta immediately. For a BLE edit, the orchestrator
+then sends the Config command result. See the
 [duration contract](../go_ble_client.md#tracking-duration).
 
 `notify_config(prev, cur)` refreshes the full Read snapshot before publishing a
@@ -353,8 +357,9 @@ The firmware keeps an export session open after the initial stream so clients
 can request missing point indices with `fill`; `done` marks completion of one
 send pass, while `end` releases the export session.
 
-History reads raw routes and measurement logs through `StorageService`;
-correction policy belongs to the client. Export never rewrites stored points. The orchestrator rejects
+History uses the same [route timestamps](storage_service.md#companion-timing-metadata)
+for session listing, downloads, and fill requests. Sensor readings in routes and
+measurement logs remain raw for client-side measurement corrections. The orchestrator rejects
 deletion of its current Recording or Paused session before delegating to BLE.
 
 Session listing allocates a vector of IDs and sends paginated results. Start
@@ -416,9 +421,9 @@ stateDiagram-v2
     Ready --> Idle: delete exported session
 ```
 
-- **Idle**: `_export_active = false`. Accepts `list`, `start`, and `delete`.
+- **Idle**: `_export_active = false`. Accepts `list`, `set_name`, `start`, and `delete`.
 - **Streaming**: Server is in blocking loop. Transitions to Ready when done.
-- **Ready**: `_export_active = true`. Accepts `fill`, `end`, `list`, `start`
+- **Ready**: `_export_active = true`. Accepts `fill`, `end`, `list`, `set_name`, `start`
   (new start implicitly ends current), and `delete` (ends export if deleting
   the exported session).
 - **list** is allowed regardless of export state once the orchestrator can

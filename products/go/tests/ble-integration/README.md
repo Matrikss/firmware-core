@@ -97,6 +97,9 @@ export any routes and measurement logs you need to keep, and run one test proces
   restart during notification tests. The original session is not restored.
 - `TestHistoryDelete::test_delete_session` deletes an existing non-active
   route. Deleted data is not restored.
+- `test_history_names.py` stops any active session, temporarily sets GPS Off,
+  and creates test routes. Cleanup deletes those routes and restores the GPS
+  preference.
 - `test_measurement_history.py::test_delete_closed_log_ends_export` deletes one
   existing measurement log when logging is already disabled. Other measurement
   History cases use existing logs and do not change the logging preference.
@@ -145,8 +148,8 @@ single notification, then validates it across all tests:
 Reads the Status characteristic once (module-scoped fixture), then validates
 the payload across all tests:
 
-- Payload is an 11-key CBOR map with all expected keys, including `trk` and `stop`
-- Field types match the spec (uint, float, str, bool)
+- Payload is a 12-key CBOR map with all expected keys
+- `rem_min` is null when Idle or untimed, or an unsigned minute count up to 1440
 - `trk` is an integer enum: 0 = Idle, 1 = Recording, 2 = Paused; the legacy
   `tracking` boolean and session ID agree with that state
 - `stop` is an integer: 0 = None, 1 = User, 2 = Duration; active sessions use 0
@@ -160,11 +163,11 @@ The firmware version is no longer part of Status; it is validated via DIS
 ### `test_status_notify.py` — Status Notifications
 
 Verifies tracking transitions through the existing Status and Config
-characteristics. Each tracking push is a **delta** carrying
-`{tracking, session, trk, stop}`, while Status READ returns the full 11-key snapshot:
+characteristics. The tests compare each tracking notification with the full
+Status Read snapshot:
 
 - `start_tracking` → `tracking=true`, `session>0`, `trk=1`, `stop=0`; matching Config
-  `cmd_result`; READ returns all 11 keys
+  `cmd_result`; READ returns all expected keys
 - `stop_tracking` → `tracking=false`, `session=0`, `trk=0`, `stop=1`; READ agrees
 - `pause_tracking` / `resume_tracking` → `trk=2` / `trk=1`; `tracking` remains
   true and the session ID stays unchanged in both NOTIFY and READ; each command
@@ -180,9 +183,10 @@ for compatibility. See the [BLE client guide](../../go_ble_client.md#6-status-ch
 ### `test_tracking_duration.py` — Tracking Duration
 
 Checks duration bounds and CBOR types, missing/duplicate/misplaced arguments,
-Idle rejection, and unchanged settings after rejected writes. Duration updates
-and cancellation produce only a Config `cmd_result`, without a preference delta
-or tracking transition.
+Idle rejection, and unchanged settings after rejected writes. For replacement
+and cancellation in Recording and Paused, the tests check the Config command
+result, the `rem_min` value in the tracking notification, and agreement with
+the subsequent Status Read.
 
 Six countdown cases take about seven minutes altogether. They verify expiry
 while Recording or Paused, resume preserving the deadline, replacement counting
@@ -258,6 +262,15 @@ least one point and at most 65,535 points; they skip when no eligible session ex
 - **Delete**: a nonexistent session returns `"session_not_found"`; deleting a
   listed non-active session returns `"deleted"` and removes only that session
 
+### `test_history_names.py` — Route Names
+
+Verifies setting a name while recording, renaming while paused and after Stop,
+and clearing the name. It checks the History acknowledgment and reads each
+change back from the session list. Rejected writes preserve the saved name.
+A second test creates four named routes to verify the three-entry page limit
+and read all four names back. Use a bonded Go with a negotiated MTU of at least
+256 for the largest session-list notification.
+
 ### `test_measurement_history.py` — Measurement Logs
 
 Checks `kind:"measurements"` cursor pagination, version-1 39-byte records,
@@ -270,7 +283,9 @@ route IDs; it skips while `log_m` is enabled.
 
 Checks command encoding, binary offsets, signed 64-bit UTC (including unknown
 time), invalid sentinels, malformed packets, route compatibility, and download
-helper behavior with simulated notifications. No device fixtures are used.
+helper behavior with simulated notifications. Tracking cleanup checks cover
+both delivery orders of the Stop acknowledgement and the Idle notification.
+No device fixtures are used.
 
 ### `test_device_info.py` — Device Information Service
 

@@ -96,11 +96,11 @@ MEASURES_FIELD_TYPES: dict[str, tuple[type, ...]] = {
 # only the transition delta (STATUS_NOTIFY_KEYS); the other keys come via Read.
 STATUS_ALL_KEYS = {
     "gps_fix", "gps_sat", "bat_pct", "bat_v", "charging",
-    "tracking", "session", "trk", "stop", "flash_kb", "used_kb",
+    "tracking", "session", "trk", "stop", "rem_min", "flash_kb", "used_kb",
 }
 
 # Tracking Status NOTIFY carries the session and its current state.
-STATUS_NOTIFY_KEYS = {"tracking", "session", "trk", "stop"}
+STATUS_NOTIFY_KEYS = {"tracking", "session", "trk", "stop", "rem_min"}
 STATUS_CHARGING_KEYS = {"charging", "bat_pct", "bat_v"}
 
 TRACKING_STATES = {"idle": 0, "recording": 1, "paused": 2}
@@ -116,6 +116,7 @@ STATUS_FIELD_TYPES: dict[str, tuple[type, ...]] = {
     "session": (int,),
     "trk": (int,),
     "stop": (int,),
+    "rem_min": (int, type(None)),
     "flash_kb": (int,),
     "used_kb": (int,),
 }
@@ -236,6 +237,7 @@ ROUTE_POINT_FIELDS = (
 )
 
 # History session list entry keys
+ROUTE_SESSIONS_PER_PAGE = 3
 SESSION_ENTRY_KEYS = {"id", "pts", "ts"}
 MEASUREMENT_LOG_ENTRY_KEYS = {"session", "count", "first_ts", "last_ts", "version"}
 MEASUREMENT_RECORD_WIRE_SIZE = 39
@@ -353,6 +355,11 @@ def encode_command(cmd: str, **arguments: Any) -> bytes:
 def encode_history_list() -> bytes:
     """Build a History write payload: list sessions."""
     return cbor2.dumps({"op": "list"})
+
+
+def encode_history_set_name(session_id: int, name: str) -> bytes:
+    """Set a route name, or clear it with an empty string."""
+    return cbor2.dumps({"op": "set_name", "session": session_id, "name": name})
 
 
 def encode_history_start(session_id: int) -> bytes:

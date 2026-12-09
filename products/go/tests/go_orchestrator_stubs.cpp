@@ -119,6 +119,11 @@ bool route_resumed = false; ///< set when resume_route() runs successfully
 uint32_t route_session_id = 0;
 bool route_point_appended = false;
 RoutePoint last_route_point{};
+RouteTimeMetadata route_metadata{};
+uint32_t metadata_session_id = 0;
+unsigned metadata_attempts = 0;
+unsigned metadata_init_attempts = 0;
+bool metadata_write_ok = true;
 bool route_ended = false;
 // Models the real is_route_active() state.  Survives reset() so that
 // end_route() after reset() still behaves like the real implementation.
@@ -170,6 +175,7 @@ BleDiscReason ble_last_disc_reason = BleDiscReason::User;
 TrackingStopReason ble_stop_reason = TrackingStopReason::None;
 bool ble_last_status_tracking = false;
 uint32_t ble_last_status_session = 0;
+uint32_t ble_remaining_minutes = TRACKING_TIME_INVALID_S;
 bool ble_update_config_called = false;
 bool ble_notify_config_called = false;
 bool ble_notify_command_progress_called = false;
@@ -192,6 +198,8 @@ bool ble_history_fill_called = false;
 bool ble_history_end_called = false;
 bool ble_history_delete_called = false;
 uint32_t ble_history_delete_session = 0;
+uint32_t ble_named_session = 0;
+std::string ble_session_name;
 bool ble_notify_history_error_called = false;
 const char *ble_last_history_error = nullptr;
 size_t ble_pending_config_len = 0;
@@ -378,6 +386,11 @@ void reset() {
   route_session_id = 0;
   route_point_appended = false;
   last_route_point = RoutePoint{};
+  route_metadata = {};
+  metadata_session_id = 0;
+  metadata_attempts = 0;
+  metadata_init_attempts = 0;
+  metadata_write_ok = true;
   route_ended = false;
   cache_backed_up = false;
   cache_restored = false;
@@ -414,6 +427,7 @@ void reset() {
   ble_last_disc_reason = BleDiscReason::User;
   ble_last_status_tracking = false;
   ble_last_status_session = 0;
+  ble_remaining_minutes = TRACKING_TIME_INVALID_S;
   ble_update_config_called = false;
   ble_notify_config_called = false;
   ble_notify_command_progress_called = false;
@@ -435,6 +449,8 @@ void reset() {
   ble_history_end_called = false;
   ble_history_delete_called = false;
   ble_history_delete_session = 0;
+  ble_named_session = 0;
+  ble_session_name.clear();
   ble_notify_history_error_called = false;
   ble_last_history_error = nullptr;
   ble_pending_config_len = 0;
@@ -748,6 +764,20 @@ bool StorageService::try_get_session_point_count(uint32_t session_id, uint32_t &
   return true;
 }
 
+bool StorageService::ensure_route_metadata(uint32_t session_id) {
+  ++test_spy::metadata_init_attempts;
+  test_spy::metadata_session_id = session_id;
+  return test_spy::route_point_counts.count(session_id) != 0 && test_spy::metadata_write_ok;
+}
+
+bool StorageService::write_route_time_metadata(uint32_t session_id,
+                                               const RouteTimeMetadata &metadata) {
+  ++test_spy::metadata_attempts;
+  test_spy::metadata_session_id = session_id;
+  test_spy::route_metadata = metadata;
+  return test_spy::metadata_write_ok;
+}
+
 bool StorageService::append_route_point(const RoutePoint &point) {
   test_spy::route_point_appended = true;
   test_spy::last_route_point = point;
@@ -911,7 +941,6 @@ void GpsService::task_entry(void * /*arg*/) {}
 void GpsService::run() {}
 void GpsService::update_latest_fix(const GpsData & /*data*/) {}
 void GpsService::post_fix_event() {}
-void GpsService::sync_system_clock(const GpsTimestamp & /*ts*/) {}
 
 // InputService private methods
 void InputService::process_touch_interrupt() {}
@@ -984,31 +1013,37 @@ void BleService::notify_measures(const MeasuresAGo &m, const GpsData & /*gps*/, 
   test_spy::ble_last_measures = m;
 }
 void BleService::update_status(const PowerSnapshot & /*power*/, const GpsData & /*gps*/,
-                               uint32_t session_id, TrackingState tracking_state) {
+                               uint32_t session_id, TrackingState tracking_state,
+                               uint32_t remaining_minutes) {
   test_spy::ble_tracking_state = tracking_state;
   test_spy::ble_update_status_called = true;
   test_spy::ble_stop_reason = _stop_reason;
   test_spy::ble_last_status_tracking = tracking_session_active(tracking_state);
   test_spy::ble_last_status_session = session_id;
+  test_spy::ble_remaining_minutes = remaining_minutes;
 }
 
 void BleService::notify_tracking_status(const PowerSnapshot & /*power*/, const GpsData & /*gps*/,
-                                        uint32_t session_id, TrackingState tracking_state) {
+                                        uint32_t session_id, TrackingState tracking_state,
+                                        uint32_t remaining_minutes) {
   test_spy::ble_tracking_state = tracking_state;
   test_spy::ble_notify_tracking_status_called = true;
   ++test_spy::ble_notify_tracking_status_count;
   test_spy::ble_stop_reason = _stop_reason;
   test_spy::ble_last_status_tracking = tracking_session_active(tracking_state);
   test_spy::ble_last_status_session = session_id;
+  test_spy::ble_remaining_minutes = remaining_minutes;
 }
 
 void BleService::notify_charging_status(const PowerSnapshot & /*power*/, const GpsData & /*gps*/,
-                                        uint32_t session_id, TrackingState tracking_state) {
+                                        uint32_t session_id, TrackingState tracking_state,
+                                        uint32_t remaining_minutes) {
   test_spy::ble_tracking_state = tracking_state;
   test_spy::ble_notify_charging_status_called = true;
   ++test_spy::ble_notify_charging_status_count;
   test_spy::ble_last_status_tracking = tracking_session_active(tracking_state);
   test_spy::ble_last_status_session = session_id;
+  test_spy::ble_remaining_minutes = remaining_minutes;
 }
 
 void BleService::notify_disconnect(BleDiscReason reason) {
@@ -1075,6 +1110,11 @@ void BleService::handle_history_end() {
   _storage.release_measurement_log();
 }
 
+void BleService::handle_history_set_name(uint32_t session_id, const char *name) {
+  test_spy::ble_named_session = session_id;
+  test_spy::ble_session_name = name;
+}
+
 void BleService::handle_history_delete(uint32_t session_id) {
   test_spy::ble_history_delete_called = true;
   test_spy::ble_history_delete_session = session_id;
@@ -1113,7 +1153,8 @@ size_t BleService::encode_measures(uint8_t * /*buf*/, size_t /*sz*/, const Measu
   return 0;
 }
 size_t BleService::encode_status(uint8_t * /*buf*/, size_t /*sz*/, const PowerSnapshot & /*p*/,
-                                 const GpsData & /*g*/, uint32_t /*s*/, TrackingState /*state*/) {
+                                 const GpsData & /*g*/, uint32_t /*s*/, TrackingState /*state*/,
+                                 uint32_t /*remaining_minutes*/) {
   return 0;
 }
 size_t BleService::encode_config(uint8_t * /*buf*/, size_t /*sz*/, const GoSettings & /*s*/) {

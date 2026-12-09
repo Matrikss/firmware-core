@@ -165,6 +165,7 @@ struct SessionEntry {
   uint32_t id;
   uint32_t point_count;
   time_t start_time;
+  std::string name{};
 };
 
 static std::vector<SessionEntry> sessions;
@@ -176,6 +177,7 @@ static uint32_t measurement_writer = 0;
 static uint32_t deleted_measurement = 0;
 static uint32_t total_capacity_kb = 0;
 static uint32_t used_kb = 0;
+static bool metadata_write_ok = true;
 static bool delete_route_returns = true;
 static uint32_t last_deleted_session_id = 0;
 
@@ -187,6 +189,7 @@ static void reset() {
   points.clear();
   total_capacity_kb = 0;
   used_kb = 0;
+  metadata_write_ok = true;
   delete_route_returns = true;
   last_deleted_session_id = 0;
 }
@@ -216,6 +219,24 @@ bool StorageService::resume_route(uint32_t /*session_id*/) { return true; }
 bool StorageService::route_file_exists(uint32_t session_id) const {
   return std::any_of(storage_spy::sessions.begin(), storage_spy::sessions.end(),
                      [session_id](const auto &session) { return session.id == session_id; });
+}
+bool StorageService::set_route_name(uint32_t session, std::string_view name) {
+  for (auto &entry : storage_spy::sessions) {
+    if (entry.id == session && storage_spy::metadata_write_ok) {
+      entry.name = name;
+      return true;
+    }
+  }
+  return false;
+}
+bool StorageService::read_route_name(uint32_t session, char *out, size_t capacity) const {
+  for (const auto &entry : storage_spy::sessions) {
+    if (entry.id == session && entry.name.size() < capacity) {
+      memcpy(out, entry.name.c_str(), entry.name.size() + 1);
+      return true;
+    }
+  }
+  return false;
 }
 bool StorageService::append_route_point(const RoutePoint & /*point*/) { return true; }
 bool StorageService::end_route() { return true; }
@@ -337,9 +358,9 @@ public:
     return svc.encode_measures(buf, sz, m, gps, ts);
   }
   static size_t encode_status(BleService &svc, uint8_t *buf, size_t sz, const PowerSnapshot &p,
-                              const GpsData &gps, uint32_t session_id,
-                              TrackingState tracking_state) {
-    return svc.encode_status(buf, sz, p, gps, session_id, tracking_state);
+                              const GpsData &gps, uint32_t session_id, TrackingState tracking_state,
+                              uint32_t remaining_minutes) {
+    return svc.encode_status(buf, sz, p, gps, session_id, tracking_state, remaining_minutes);
   }
   static size_t encode_config(BleService &svc, uint8_t *buf, size_t sz, const GoSettings &s) {
     return svc.encode_config(buf, sz, s);
@@ -349,8 +370,9 @@ public:
     return svc.encode_config_delta(buf, sz, prev, cur);
   }
   static size_t encode_status_transition(BleService &svc, uint8_t *buf, size_t sz,
-                                         uint32_t session_id, TrackingState tracking_state) {
-    return svc.encode_status_transition(buf, sz, session_id, tracking_state);
+                                         uint32_t session_id, TrackingState tracking_state,
+                                         uint32_t remaining_minutes) {
+    return svc.encode_status_transition(buf, sz, session_id, tracking_state, remaining_minutes);
   }
   static size_t encode_status_charging(BleService &svc, uint8_t *buf, size_t sz,
                                        const PowerSnapshot &p) {
@@ -895,13 +917,14 @@ TEST_CASE("BLE: encode_status retains existing fields and adds trk") {
   auto power = make_valid_power();
   auto gps = make_valid_gps();
 
-  uint8_t buf[512];
-  size_t len = BleServiceTestAccess::encode_status(svc, buf, sizeof(buf), power, gps, 10042,
-                                                   TrackingState::Recording);
+  uint8_t buf[256];
+  size_t len =
+      BleServiceTestAccess::encode_status(svc, buf, sizeof(buf), power, gps, 10042,
+                                          TrackingState::Recording, TRACKING_DURATION_MAX_MINUTES);
   REQUIRE(len > 0);
 
   auto entries = decode_cbor_map(buf, len);
-  CHECK(entries.size() == 11);
+  CHECK(entries.size() == 12);
 
   CHECK(find_entry(entries, "gps_fix")->uint_val == 3);
   CHECK(find_entry(entries, "gps_sat")->uint_val == 12);
@@ -924,9 +947,9 @@ TEST_CASE("BLE: encode_status clamps negative battery values to 0") {
   power.battery_percentage = -1.0f;
   GpsData gps{};
 
-  uint8_t buf[512];
+  uint8_t buf[256];
   size_t len = BleServiceTestAccess::encode_status(svc, buf, sizeof(buf), power, gps, 0,
-                                                   TrackingState::Idle);
+                                                   TrackingState::Idle, TRACKING_TIME_INVALID_S);
   REQUIRE(len > 0);
 
   auto entries = decode_cbor_map(buf, len);
@@ -1269,15 +1292,15 @@ TEST_CASE("BLE: status transition delta and cmd_result are within budget") {
   StorageService storage(*null_cache_ptr, *null_nand_ptr);
   BleService svc(nullptr, storage, default_ble_server);
 
-  uint8_t buf[256];
-  size_t len = BleServiceTestAccess::encode_status_transition(svc, buf, sizeof(buf), 0xFFFFFFFFu,
-                                                              TrackingState::Recording);
+  uint8_t buf[64];
+  size_t len = BleServiceTestAccess::encode_status_transition(
+      svc, buf, sizeof(buf), 0xFFFFFFFFu, TrackingState::Recording, TRACKING_DURATION_MAX_MINUTES);
   REQUIRE(len > 0);
-  CHECK(len == 35); // Full-width session ID and one-byte integer stop reason.
+  CHECK(len == 46); // Full-width session ID and maximum countdown.
   CHECK(len <= TEST_NOTIFY_BUDGET);
 
   auto entries = decode_cbor_map(buf, len);
-  CHECK(entries.size() == 4);
+  CHECK(entries.size() == 5);
   CHECK(find_entry(entries, "tracking") != nullptr);
   CHECK(find_entry(entries, "session") != nullptr);
   CHECK(find_entry(entries, "trk")->uint_val == 1);
@@ -2468,7 +2491,8 @@ TEST_CASE("BLE: update_status is no-op when char is null") {
   // _status_char is nullptr by default
 
   // Should not crash
-  svc.update_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle);
+  svc.update_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle,
+                    TRACKING_TIME_INVALID_S);
 }
 
 TEST_CASE("BLE: update_status sets value but does not notify") {
@@ -2481,7 +2505,8 @@ TEST_CASE("BLE: update_status sets value but does not notify") {
   // — it is the steady-state set-value-only path.
   BleServiceTestAccess::set_connected(svc, true);
 
-  svc.update_status(make_valid_power(), make_valid_gps(), 10042, TrackingState::Recording);
+  svc.update_status(make_valid_power(), make_valid_gps(), 10042, TrackingState::Recording,
+                    TRACKING_DURATION_MAX_MINUTES);
   CHECK(status_char.set_value_count == 1);
   CHECK(status_char.notify_count == 0);
 }
@@ -2497,17 +2522,20 @@ TEST_CASE("BLE: Status Read and tracking notifications report the enum alongside
     uint64_t wire_state;
     bool tracking;
     uint32_t session;
+    uint32_t remaining_minutes;
   };
-  const Case cases[] = {{TrackingState::Idle, 0, false, 0},
-                        {TrackingState::Recording, 1, true, 99999},
-                        {TrackingState::Paused, 2, true, 99999}};
+  const Case cases[] = {{TrackingState::Idle, 0, false, 0, TRACKING_TIME_INVALID_S},
+                        {TrackingState::Recording, 1, true, 99999, TRACKING_TIME_INVALID_S},
+                        {TrackingState::Recording, 1, true, 99999, 1440},
+                        {TrackingState::Paused, 2, true, 99999, 1}};
   for (const auto &c : cases) {
-    svc.notify_tracking_status(make_valid_power(), make_valid_gps(), c.session, c.state);
+    svc.notify_tracking_status(make_valid_power(), make_valid_gps(), c.session, c.state,
+                               c.remaining_minutes);
     const auto read = decode_cbor_map(status_char.last_value.data(), status_char.last_value.size());
     const auto notify = decode_cbor_map(status_char.last_notified_value.data(),
                                         status_char.last_notified_value.size());
-    REQUIRE(read.size() == 11);
-    REQUIRE(notify.size() == 4);
+    REQUIRE(read.size() == 12);
+    REQUIRE(notify.size() == 5);
     for (const auto &entries : {read, notify}) {
       REQUIRE(find_entry(entries, "trk") != nullptr);
       REQUIRE(find_entry(entries, "tracking") != nullptr);
@@ -2517,32 +2545,41 @@ TEST_CASE("BLE: Status Read and tracking notifications report the enum alongside
       CHECK(find_entry(entries, "tracking")->type == CborBooleanType);
       CHECK(find_entry(entries, "tracking")->bool_val == c.tracking);
       CHECK(find_entry(entries, "session")->uint_val == c.session);
+      const auto *remaining = find_entry(entries, "rem_min");
+      REQUIRE(remaining != nullptr);
+      if (c.remaining_minutes == TRACKING_TIME_INVALID_S) {
+        CHECK(remaining->type == CborNullType);
+      } else {
+        CHECK(remaining->type == CborIntegerType);
+        CHECK(remaining->uint_val == c.remaining_minutes);
+      }
       CHECK(find_entry(entries, "paused") == nullptr);
     }
   }
-  CHECK(status_char.notify_count == 3);
+  CHECK(status_char.notify_count == 4);
 }
 
-TEST_CASE("BLE: notify_tracking_status notifies 3-key delta while READ stays 10 keys") {
+TEST_CASE("BLE: notify_tracking_status sends tracking delta and stores full snapshot") {
   StorageService storage(*null_cache_ptr, *null_nand_ptr);
   BleService svc(nullptr, storage, default_ble_server);
   MockBleCharacteristic status_char;
   BleServiceTestAccess::set_status_char(svc, &status_char);
   BleServiceTestAccess::set_connected(svc, true);
 
-  svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 10042, TrackingState::Recording);
+  svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 10042, TrackingState::Recording,
+                             TRACKING_DURATION_MAX_MINUTES);
   CHECK(status_char.set_value_count == 1);
   CHECK(status_char.notify_count == 1);
 
-  // Stored value (READ) is the full 10-key snapshot.
+  // Stored value (READ) is the full Status snapshot.
   auto read_entries = decode_cbor_map(status_char.last_value.data(), status_char.last_value.size());
-  CHECK(read_entries.size() == 11);
+  CHECK(read_entries.size() == 12);
   CHECK(find_entry(read_entries, "type") == nullptr);
 
-  // NOTIFY carries the {tracking, session, trk} transition delta.
+  // NOTIFY carries the tracking fields.
   auto notify_entries = decode_cbor_map(status_char.last_notified_value.data(),
                                         status_char.last_notified_value.size());
-  CHECK(notify_entries.size() == 4);
+  CHECK(notify_entries.size() == 5);
   CHECK(find_entry(notify_entries, "tracking")->bool_val == true);
   CHECK(find_entry(notify_entries, "session")->uint_val == 10042);
   CHECK(find_entry(notify_entries, "trk")->uint_val == 1);
@@ -2555,7 +2592,8 @@ TEST_CASE("BLE: notify_tracking_status sets value but skips notify when not conn
   BleServiceTestAccess::set_status_char(svc, &status_char);
 
   // Disconnected (default): value still updated for the next Read.
-  svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle);
+  svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle,
+                             TRACKING_TIME_INVALID_S);
   CHECK(status_char.set_value_count == 1);
   CHECK(status_char.notify_count == 0);
 }
@@ -2564,26 +2602,30 @@ TEST_CASE("BLE: notify_tracking_status is no-op when char is null") {
   StorageService storage(*null_cache_ptr, *null_nand_ptr);
   BleService svc(nullptr, storage, default_ble_server);
   // _status_char is nullptr by default — must not crash.
-  svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle);
+  svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle,
+                             TRACKING_TIME_INVALID_S);
 }
 
-TEST_CASE("BLE: notify_charging_status notifies 3-key power delta while READ stays 10 keys") {
+TEST_CASE("BLE: notify_charging_status sends power delta and stores full snapshot") {
   StorageService storage(*null_cache_ptr, *null_nand_ptr);
   BleService svc(nullptr, storage, default_ble_server);
   MockBleCharacteristic status_char;
   BleServiceTestAccess::set_status_char(svc, &status_char);
   BleServiceTestAccess::set_connected(svc, true);
 
-  svc.notify_charging_status(make_valid_power(), make_valid_gps(), 10042, TrackingState::Paused);
+  svc.notify_charging_status(make_valid_power(), make_valid_gps(), 10042, TrackingState::Paused,
+                             12);
   CHECK(status_char.set_value_count == 1);
   CHECK(status_char.notify_count == 1);
 
-  // Stored value (READ) is the full 10-key snapshot, no discriminator.
+  // Stored value (READ) is the full Status snapshot, no discriminator.
   auto read_entries = decode_cbor_map(status_char.last_value.data(), status_char.last_value.size());
-  CHECK(read_entries.size() == 11);
+  CHECK(read_entries.size() == 12);
   CHECK(find_entry(read_entries, "tracking")->bool_val == true);
   CHECK(find_entry(read_entries, "session")->uint_val == 10042);
   CHECK(find_entry(read_entries, "trk")->uint_val == 2);
+  REQUIRE(find_entry(read_entries, "rem_min") != nullptr);
+  CHECK(find_entry(read_entries, "rem_min")->uint_val == 12);
   CHECK(find_entry(read_entries, "type") == nullptr);
 
   // NOTIFY carries only the {charging, bat_pct, bat_v} power delta — keys
@@ -2606,7 +2648,8 @@ TEST_CASE("BLE: notify_charging_status sets value but skips notify when not conn
   BleServiceTestAccess::set_status_char(svc, &status_char);
 
   // Disconnected (default): snapshot still refreshed for the next Read.
-  svc.notify_charging_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle);
+  svc.notify_charging_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle,
+                             TRACKING_TIME_INVALID_S);
   CHECK(status_char.set_value_count == 1);
   CHECK(status_char.notify_count == 0);
 }
@@ -2615,7 +2658,8 @@ TEST_CASE("BLE: notify_charging_status is no-op when char is null") {
   StorageService storage(*null_cache_ptr, *null_nand_ptr);
   BleService svc(nullptr, storage, default_ble_server);
   // _status_char is nullptr by default — must not crash.
-  svc.notify_charging_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle);
+  svc.notify_charging_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle,
+                             TRACKING_TIME_INVALID_S);
 }
 
 TEST_CASE("BLE: encode_status_charging overflows on undersized buffer") {
@@ -2918,10 +2962,10 @@ TEST_CASE("BLE: handle_history_list empty list sends one page with count zero") 
 TEST_CASE("BLE: handle_history_list paginates large session lists") {
   storage_spy::reset();
 
-  // 14 sessions → 3 pages (6 + 6 + 2)
-  for (uint32_t i = 0; i < 14; i++) {
-    storage_spy::sessions.push_back(
-        {10001 + i, static_cast<uint32_t>(100 + i * 10), static_cast<time_t>(1737000000 + i)});
+  // Page 257 exercises the widest possible pg, tpg and cnt encodings.
+  const std::string name(32, 'x');
+  for (uint32_t i = 0; i < 772; ++i) {
+    storage_spy::sessions.push_back({70000 + i, UINT32_MAX, INT64_MAX, i == 0 ? "" : name});
   }
 
   StorageService storage(*null_cache_ptr, *null_nand_ptr);
@@ -2933,39 +2977,42 @@ TEST_CASE("BLE: handle_history_list paginates large session lists") {
 
   svc.handle_history_list();
 
-  REQUIRE(history_char.set_value_count == 3);
-  REQUIRE(history_char.all_values.size() == 3);
-
-  // Page 1: 6 sessions
-  {
-    const auto &val = history_char.all_values[0];
-    REQUIRE(val[0] == 0x00);
+  REQUIRE(history_char.all_values.size() == 258);
+  uint32_t next_id = 70000;
+  for (size_t page = 0; page < history_char.all_values.size(); ++page) {
+    const auto &val = history_char.all_values[page];
+    REQUIRE(val[0] == 0);
+    CHECK(val.size() <= 253);
     auto entries = decode_cbor_map(val.data() + 1, val.size() - 1);
-    CHECK(find_entry(entries, "type")->text_val == "sessions");
-    CHECK(find_entry(entries, "pg")->uint_val == 1);
-    CHECK(find_entry(entries, "tpg")->uint_val == 3);
-    CHECK(find_entry(entries, "cnt")->uint_val == 14);
-  }
+    CHECK(find_entry(entries, "pg")->uint_val == page + 1);
+    CHECK(find_entry(entries, "tpg")->uint_val == 258);
+    CHECK(find_entry(entries, "cnt")->uint_val == 772);
 
-  // Page 2: 6 sessions
-  {
-    const auto &val = history_char.all_values[1];
-    REQUIRE(val[0] == 0x00);
-    auto entries = decode_cbor_map(val.data() + 1, val.size() - 1);
-    CHECK(find_entry(entries, "pg")->uint_val == 2);
-    CHECK(find_entry(entries, "tpg")->uint_val == 3);
-    CHECK(find_entry(entries, "cnt")->uint_val == 14);
+    CborParser parser;
+    CborValue root, sessions, item;
+    REQUIRE(cbor_parser_init(val.data() + 1, val.size() - 1, 0, &parser, &root) == CborNoError);
+    REQUIRE(cbor_value_map_find_value(&root, "sessions", &sessions) == CborNoError);
+    REQUIRE(cbor_value_enter_container(&sessions, &item) == CborNoError);
+    const size_t page_count = page + 1 == history_char.all_values.size() ? 1 : 3;
+    for (size_t i = 0; i < page_count; ++i) {
+      CborValue field;
+      uint64_t id = 0;
+      REQUIRE(cbor_value_map_find_value(&item, "id", &field) == CborNoError);
+      REQUIRE(cbor_value_get_uint64(&field, &id) == CborNoError);
+      REQUIRE(id == next_id++);
+      REQUIRE(cbor_value_map_find_value(&item, "name", &field) == CborNoError);
+      if (id == 70000) {
+        CHECK(!cbor_value_is_valid(&field));
+      } else {
+        bool matches = false;
+        REQUIRE(cbor_value_text_string_equals(&field, name.c_str(), &matches) == CborNoError);
+        CHECK(matches);
+      }
+      REQUIRE(cbor_value_advance(&item) == CborNoError);
+    }
+    CHECK(cbor_value_at_end(&item));
   }
-
-  // Page 3: 2 sessions (remainder)
-  {
-    const auto &val = history_char.all_values[2];
-    REQUIRE(val[0] == 0x00);
-    auto entries = decode_cbor_map(val.data() + 1, val.size() - 1);
-    CHECK(find_entry(entries, "pg")->uint_val == 3);
-    CHECK(find_entry(entries, "tpg")->uint_val == 3);
-    CHECK(find_entry(entries, "cnt")->uint_val == 14);
-  }
+  CHECK(history_char.all_values[256].size() == 253);
 }
 
 TEST_CASE("BLE: handle_history_start sends error for non-existent session") {
@@ -3366,6 +3413,137 @@ TEST_CASE("BLE: notify_history_error sends error notification") {
   CHECK(find_entry(entries, "err")->text_val == "session_active");
 }
 
+TEST_CASE("BLE: set_name requires a route ID and an explicit valid UTF-8 name") {
+  std::string name = u8" walk=🌳 ";
+  bool include_name = true;
+  bool text = true;
+  bool measurements = false;
+  uint32_t session = 10042;
+  auto expected = BleHistoryOp::SetName;
+  SECTION("spaces, equals and multibyte text") {}
+  SECTION("empty string clears") { name.clear(); }
+  SECTION("32 UTF-8 bytes") { name = std::string(28, 'x') + u8"🌳"; }
+  SECTION("ASCII controls other than CR LF NUL are allowed") { name = "a\tb"; }
+  SECTION("33 UTF-8 bytes") {
+    name = std::string(29, 'x') + u8"🌳";
+    expected = BleHistoryOp::InvalidName;
+  }
+  SECTION("missing name") {
+    include_name = false;
+    expected = BleHistoryOp::InvalidName;
+  }
+  SECTION("non-text name") {
+    text = false;
+    expected = BleHistoryOp::InvalidName;
+  }
+  SECTION("missing session") {
+    session = 0;
+    expected = BleHistoryOp::InvalidName;
+  }
+  SECTION("measurement log") {
+    measurements = true;
+    expected = BleHistoryOp::InvalidName;
+  }
+  SECTION("invalid bytes") {
+    name = GENERATE(std::string("a\0b", 3), std::string("a\nb"), std::string("a\rb"),
+                    std::string("\xc0\xaf"), std::string("\xed\xa0\x80"), std::string("\xe2\x82"));
+    expected = BleHistoryOp::InvalidName;
+  }
+  uint8_t buf[128];
+  CborEncoder encoder, map;
+  cbor_encoder_init(&encoder, buf, sizeof(buf), 0);
+  cbor_encoder_create_map(&encoder, &map, 1 + include_name + (session != 0) + measurements);
+  if (include_name) {
+    cbor_encode_text_stringz(&map, "name");
+    if (text) {
+      cbor_encode_text_string(&map, name.data(), name.size());
+    } else {
+      cbor_encode_uint(&map, 42);
+    }
+  }
+  if (session) {
+    cbor_encode_text_stringz(&map, "session");
+    cbor_encode_uint(&map, session);
+  }
+  if (measurements) {
+    cbor_encode_text_stringz(&map, "kind");
+    cbor_encode_text_stringz(&map, "measurements");
+  }
+  cbor_encode_text_stringz(&map, "op");
+  cbor_encode_text_stringz(&map, "set_name");
+  REQUIRE(cbor_encoder_close_container(&encoder, &map) == CborNoError);
+  const auto result =
+      BleService::decode_history_write(buf, cbor_encoder_get_buffer_size(&encoder, buf));
+  REQUIRE(result.op == expected);
+  if (expected == BleHistoryOp::SetName) {
+    CHECK(result.session_id == session);
+    CHECK(result.name == name);
+  }
+}
+
+TEST_CASE("BLE: set_name acknowledges only authenticated, persisted route edits") {
+  storage_spy::reset();
+  storage_spy::sessions = {{10001, 0, 0, "previous"}};
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  BleService svc(nullptr, storage, default_ble_server);
+  MockBleCharacteristic history;
+  BleServiceTestAccess::set_history_char(svc, &history);
+  BleServiceTestAccess::set_connected(svc, true);
+  default_ble_server.peer_authenticated = true;
+  uint32_t session = 10001;
+  const char *name = "new";
+  const char *error = nullptr;
+  SECTION("saved") {}
+  SECTION("cleared") { name = ""; }
+  SECTION("missing route") {
+    session = 12345;
+    error = "session_not_found";
+  }
+  SECTION("failed save") {
+    storage_spy::metadata_write_ok = false;
+    error = "flash_error";
+  }
+  SECTION("unauthenticated") {
+    default_ble_server.peer_authenticated = false;
+    svc.handle_history_set_name(session, name);
+    CHECK(history.last_value.empty());
+    CHECK(storage_spy::sessions.front().name == "previous");
+    return;
+  }
+  svc.handle_history_set_name(session, name);
+  REQUIRE(!history.last_value.empty());
+  auto entries = decode_cbor_map(history.last_value.data() + 1, history.last_value.size() - 1);
+  if (error) {
+    CHECK(find_entry(entries, "err")->text_val == error);
+    CHECK(storage_spy::sessions.front().name == "previous");
+  } else {
+    CHECK(find_entry(entries, "type")->text_val == "name_set");
+    CHECK(find_entry(entries, "session")->uint_val == session);
+    CHECK(storage_spy::sessions.front().name == name);
+  }
+}
+
+TEST_CASE("BLE: History compares the full CBOR key and operation") {
+  using namespace std::string_view_literals;
+  std::string_view key = "op";
+  std::string_view op = "list";
+  SECTION("embedded NUL in key") { key = "op\0suffix"sv; }
+  SECTION("embedded NUL in operation") { op = "list\0suffix"sv; }
+  SECTION("key fills the 32-byte buffer") { key = "0123456789abcdef0123456789abcdef"; }
+  SECTION("operation fills the 16-byte buffer") { op = "0123456789abcdef"; }
+
+  uint8_t buf[64];
+  CborEncoder encoder, map;
+  cbor_encoder_init(&encoder, buf, sizeof(buf), 0);
+  cbor_encoder_create_map(&encoder, &map, 1);
+  cbor_encode_text_string(&map, key.data(), key.size());
+  cbor_encode_text_string(&map, op.data(), op.size());
+  REQUIRE(cbor_encoder_close_container(&encoder, &map) == CborNoError);
+  const auto result =
+      BleService::decode_history_write(buf, cbor_encoder_get_buffer_size(&encoder, buf));
+  CHECK(result.op == BleHistoryOp::Invalid);
+}
+
 TEST_CASE("BLE: decode_history_write decodes delete operation") {
   // Encode: {"op": "delete", "session": 10042}
   uint8_t buf[64];
@@ -3718,6 +3896,9 @@ TEST_CASE_METHOD(MeasurementHistoryFixture, "Route History retains four-point bl
                  "[BLE][history]") {
   storage_spy::sessions = {{10001, 7, 0}};
   storage_spy::points.resize(7);
+  for (size_t i = 0; i < storage_spy::points.size(); ++i) {
+    storage_spy::points[i].timestamp = 1800000018 + 10 * i;
+  }
   service.handle_history_start(10001);
   REQUIRE(characteristic.all_values.size() == 4); // started, 4 points, 3 points, done
   const auto &first = characteristic.all_values[1];
@@ -3729,10 +3910,23 @@ TEST_CASE_METHOD(MeasurementHistoryFixture, "Route History retains four-point bl
   CHECK(last[0] == 1);
   CHECK(last[1] == 4);
   CHECK(find_entry(response(), "sent")->uint_val == 7);
-  const uint32_t missing[] = {100, 1};
-  service.handle_history_fill(missing, 2);
-  CHECK(find_entry(response(), "sent")->uint_val ==
-        1); // Existing route fill skips unreadable indices.
+  const auto timestamp_at = [](const std::vector<uint8_t> &packet, size_t slot) {
+    uint32_t timestamp;
+    std::memcpy(&timestamp, packet.data() + 3 + 56 * slot, sizeof(timestamp));
+    return timestamp;
+  };
+  CHECK(timestamp_at(first, 3) == 1800000048);
+  CHECK(timestamp_at(last, 0) == 1800000058);
+  const uint32_t missing[] = {100, 4, 3};
+  service.handle_history_fill(missing, 3);
+  REQUIRE(characteristic.all_values.size() == 7); // two valid indices, then done
+  const auto &fill_four = characteristic.all_values[4];
+  const auto &fill_three = characteristic.all_values[5];
+  REQUIRE(fill_four.size() == 3 + 56);
+  REQUIRE(fill_three.size() == 3 + 56);
+  CHECK(timestamp_at(fill_four, 0) == 1800000058);
+  CHECK(timestamp_at(fill_three, 0) == 1800000048);
+  CHECK(find_entry(response(), "sent")->uint_val == 2);
 }
 
 TEST_CASE_METHOD(MeasurementHistoryFixture, "History retries backpressure inside the handler",
@@ -4024,9 +4218,11 @@ TEST_CASE("BLE: stop reason is present in snapshots and deltas and survives reco
   for (int i = 0; i < 3; ++i) {
     svc.set_tracking_stop_reason(reasons[i]);
     BleServiceTestAccess::set_connected(svc, false);
-    svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle);
+    svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle,
+                               TRACKING_TIME_INVALID_S);
     BleServiceTestAccess::set_connected(svc, true);
-    svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle);
+    svc.notify_tracking_status(make_valid_power(), make_valid_gps(), 0, TrackingState::Idle,
+                               TRACKING_TIME_INVALID_S);
     for (const auto &bytes : {status.last_value, status.last_notified_value}) {
       auto entries = decode_cbor_map(bytes.data(), bytes.size());
       REQUIRE(find_entry(entries, "stop") != nullptr);

@@ -316,7 +316,7 @@ Events are dispatched by type:
 | `BleConnected` | Push current measures/status/config, dismiss passkey overlay |
 | `BleDisconnected` | Dismiss passkey overlay |
 | `BleConfigWrite` | Decode config/command write and apply it |
-| `BleHistoryWrite` | Decode history export request and delegate to BLE service |
+| `BleHistoryWrite` | Decode history export or route naming request and delegate to BLE service |
 | `BlePairingRequest` | Show passkey overlay |
 | `BleAuthComplete` | On success (encrypted): mark onboarding done, dismiss overlay / leave setup session to Home. On failure: leave onboarding untouched; setup session returns to `Screen::GettingStarted` (stays active for retry), else dismiss to Home |
 | `Co2CalibrationDone` | Show result snackbar, notify BLE command result, update display |
@@ -411,7 +411,9 @@ intent and requests a silent system power reset before creating a route. See
 Otherwise it generates a unique five-digit ID and opens the route. Failure leaves
 Idle and reports a storage error. Success sets Recording, reconciles the Tracking
 interval and connectivity, starts GPS if required, and publishes BLE status.
-A route can record sensor points before GPS has a fix.
+Recording continues if session metadata initialization fails or GPS has yet to
+acquire a fix. See [Route Session Metadata](storage_service.md#route-session-metadata)
+for initialization retries and clock corrections.
 
 Recording and Paused both retain BLE availability and stop Wi-Fi, including driver
 release. The saved Wi-Fi preference remains unchanged. Stopping the session
@@ -460,7 +462,8 @@ A failed explicit Resume keeps the session Paused so the user can retry or Stop.
 
 #### Tracking Auto-Stop
 
-The orchestrator owns the session's optional `_tracking_stop_ms` deadline.
+`TrackingSession` owns the optional auto-stop deadline. The orchestrator samples
+the remaining minutes when it refreshes BLE Status or builds the UI context.
 Start defaults to no deadline. A duration from 1 to 1440 minutes sets it relative
 to session creation; a duration update replaces it relative to the time the
 command is applied. Zero cancels auto-stop without ending the session. Updates
