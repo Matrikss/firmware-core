@@ -195,6 +195,8 @@ extern bool ble_notify_measures_called;
 extern uint32_t ble_notify_measures_count;
 extern MeasuresAGo ble_last_measures;
 extern bool ble_update_status_called;
+extern uint32_t ble_update_battery_count;
+extern PowerSnapshot ble_last_battery;
 extern bool ble_notify_tracking_status_called;
 extern uint32_t ble_notify_tracking_status_count;
 extern bool ble_notify_charging_status_called;
@@ -8839,6 +8841,57 @@ TEST_CASE("on_bms_status_timer: no charging transition does not notify",
   A::on_bms_status_timer(orch);
 
   CHECK_FALSE(test_spy::ble_notify_charging_status_called);
+}
+
+TEST_CASE("BAS: full power polls publish percentage changes without a charging transition",
+          "[Orchestrator][bas]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  PowerSnapshot previous{};
+  previous.battery_percentage = 75;
+  previous.charging_status = BmsChargingState::NotCharging;
+  previous.charger_status.power_source = BmsPowerSource::None;
+  A::set_latest_power(orch, previous);
+  test_spy::snapshot_to_return = previous;
+  test_spy::snapshot_to_return.battery_percentage = 74;
+  test_spy::ble_initialized = true;
+  A::on_bms_timer(orch);
+  CHECK(test_spy::ble_update_battery_count == 1);
+  CHECK(test_spy::ble_last_battery.battery_percentage == 74);
+  CHECK_FALSE(test_spy::ble_notify_charging_status_called);
+}
+
+TEST_CASE("BAS: fast polls publish current power state and retain the full-poll percentage",
+          "[Orchestrator][bas]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  PowerSnapshot previous{};
+  previous.battery_percentage = 75;
+  previous.charging_status = BmsChargingState::NotCharging;
+  previous.charger_status.power_source = BmsPowerSource::None;
+  A::set_latest_power(orch, previous);
+  test_spy::ble_initialized = true;
+  f.stub_bms.status.charging_state = BmsChargingState::ChargeTerminationDone;
+  f.stub_bms.status.power_source = BmsPowerSource::UnknownAdapter;
+  A::on_bms_status_timer(orch);
+  CHECK(test_spy::ble_update_battery_count == 1);
+  CHECK(test_spy::ble_last_battery.battery_percentage == 75);
+  CHECK(test_spy::ble_last_battery.charging_status == BmsChargingState::ChargeTerminationDone);
+  CHECK(test_spy::ble_last_battery.charger_status.power_source == BmsPowerSource::UnknownAdapter);
+  // The battery service decides whether the encoded values changed.
+  A::on_bms_status_timer(orch);
+  CHECK(test_spy::ble_update_battery_count == 2);
+}
+
+TEST_CASE("BAS: power polls do not activate BLE when its server is unavailable",
+          "[Orchestrator][bas]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  test_spy::ble_initialized = false;
+  A::on_bms_timer(orch);
+  A::on_bms_status_timer(orch);
+  CHECK(test_spy::ble_update_battery_count == 0);
+  CHECK_FALSE(test_spy::ble_init_called);
 }
 
 // ============================================================================

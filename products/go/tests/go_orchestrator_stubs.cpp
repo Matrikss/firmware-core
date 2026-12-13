@@ -168,6 +168,8 @@ uint32_t ble_notify_measures_count = 0;
 MeasuresAGo ble_last_measures{};
 TrackingState ble_tracking_state = TrackingState::Idle;
 bool ble_update_status_called = false;
+uint32_t ble_update_battery_count = 0;
+PowerSnapshot ble_last_battery{};
 bool ble_notify_tracking_status_called = false;
 uint32_t ble_notify_tracking_status_count = 0;
 bool ble_notify_charging_status_called = false;
@@ -424,6 +426,8 @@ void reset() {
   ble_last_measures = MeasuresAGo{};
   ble_tracking_state = TrackingState::Idle;
   ble_update_status_called = false;
+  ble_update_battery_count = 0;
+  ble_last_battery = PowerSnapshot{};
   ble_notify_tracking_status_called = false;
   ble_notify_tracking_status_count = 0;
   ble_notify_charging_status_called = false;
@@ -1021,6 +1025,11 @@ void BleService::notify_measures(const MeasuresAGo &m, const GpsData & /*gps*/, 
   ++test_spy::ble_notify_measures_count;
   test_spy::ble_last_measures = m;
 }
+void BleService::update_battery(const PowerSnapshot &power) {
+  ++test_spy::ble_update_battery_count;
+  test_spy::ble_last_battery = power;
+}
+
 void BleService::update_status(const PowerSnapshot & /*power*/, const GpsData & /*gps*/,
                                uint32_t session_id, TrackingState tracking_state,
                                uint32_t remaining_minutes) {
