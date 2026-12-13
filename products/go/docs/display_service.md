@@ -104,11 +104,12 @@ RTC slow memory so it survives deep sleep. It is saved by
 `prepare_for_sleep()` just before the device enters deep sleep, and loaded by
 `run_button_wake_path()` at the very start of a button-wake boot.
 
-The [snapshot definition](../main/go_display.h) holds readings, battery and
-connection indicators, tracking state, logging activity, units, thermal
-visibility, and the pinned chart selection. It contains no chart samples or
-borrowed UI pointers. Treat it as presentation state, never as the authoritative
-raw measurement cache.
+The [snapshot definition](../main/go_display.h) holds readings, including separate
+gas indices and raw signals. It also retains battery and connection indicators,
+tracking state, logging activity, units, thermal visibility, and the pinned
+chart selection. It contains no chart samples or borrowed UI pointers.
+Treat it as presentation state, never as the authoritative raw measurement
+cache.
 See [RTC memory ownership](power_management.md#rtc-memory-budget) for its place
 alongside the app and measurement caches.
 
@@ -624,10 +625,15 @@ triggers.
 | CO2 | Integer ppm; >9999: "9999+" |
 | Temperature | One decimal, °C or °F; conversion: `F = C * 9/5 + 32` |
 | Humidity | Integer percent |
-| TVOC/NOx | No unit suffix; index values while continuously measuring, raw values on the energy-saving fast path |
+| TVOC/NOx | Valid index, otherwise valid raw signal; no unit suffix |
 | Pressure | Integer hPa; >9999: "9999+ hPa" |
 | Altitude | Integer meters by default; `preferences.use_feet` converts with `m × 3.28084` and renders the full rounded value with `ft`; meters >9999 render `9999+ m` |
 | Invalid | "-" for any metric |
+
+The gas fallback applies independently to each dashboard cell and the current
+value in chart browsing. `DisplayReadings` and the RTC display snapshot carry
+separate raw and index fields. Chart samples and Min/Max use the valid index
+fields from cached measurements.
 
 ## Edge Cases / Errors
 

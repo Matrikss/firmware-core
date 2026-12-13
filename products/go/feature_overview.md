@@ -38,15 +38,15 @@ from a portable monitor.
 |---|---|---|
 | Particulate Matter | PM1.0, PM2.5, PM10 | Fine particles in the air, including smoke, dust, and pollution |
 | CO2 | Carbon dioxide in ppm | Ventilation and indoor air freshness indicator |
-| Gases | TVOC index, NOx index | General indicators for volatile organic compounds and nitrogen oxides |
+| Gases | TVOC and NOx indices or raw sensor readings | General indicators for volatile organic compounds and nitrogen oxides |
 | Climate | Temperature, humidity | Ambient comfort and sensor context |
 | Pressure | Barometric pressure, altitude estimate | Environmental context and altitude support |
 | Location | GPS latitude, longitude, altitude, fix quality, satellites | Route tracking and map-based context |
 | Power | Battery percentage, voltage, charging state | Device power and charging status |
 
-If a sensor is warming up or temporarily unavailable, the device does not treat
-that value as zero. The device display uses unavailable indicators, such as
-dashes.
+If a reading is unavailable, Go does not treat it as zero. The display uses
+dashes when no reading is available. TVOC and NOx can show raw readings while
+their indices are unavailable; see [Display and Navigation](#display-and-navigation).
 
 ## Connectivity and Measurement Intervals
 
@@ -128,6 +128,11 @@ The display can show:
 - Warning and shutdown messages.
 - Small charts based on recent measurements.
 
+For TVOC and NOx, Go shows the index when available and otherwise shows the raw
+sensor reading. Raw readings use a different scale and cannot be compared
+directly with index values. This also applies to the current value when
+browsing a gas chart; the chart history and Min/Max use indices only.
+
 A hollow ring near the battery icon means measurement logging is on while no
 route is being tracked. It stays visible between measurements. When tracking
 starts, a filled dot appears in its place; pausing tracking shows two pause bars.
@@ -199,6 +204,7 @@ Main BLE features:
 - Secure pairing using a six-digit passkey shown on the e-paper display.
 - Bonding, so future connections do not need the passkey again.
 - Live sensor readings, with on-demand refresh while tracking is stopped.
+- Separate gas indices and raw TVOC/NOx readings when available.
 - GPS data while tracking or when GPS is enabled.
 - Battery, charging, tracking, GPS, and storage status.
 - Reading and changing device settings.

@@ -359,7 +359,7 @@ contains the full snapshot.
 
 | Characteristic | Typical Size | Max/Limit | Transport |
 |---|---:|---:|---|
-| Measures | ~120 B | ~135 B | One notification when MTU is at least 138 |
+| Measures | ~143 B with all sensor and GPS fields | <180 B | One notification when MTU is at least 185 |
 | Status Read | Varies | ≤256 B | Read; notifications carry small deltas |
 | Status Tracking Notify | 42–46 B while active | 46 B | One notification carrying `tracking`, `session`, `trk`, `stop`, and `rem_min` |
 | Config Read | — | <512 B | Read-Long / Read Blob |
@@ -401,9 +401,10 @@ While Idle, a connected client can request an additional live reading with
 [Refresh](#refresh-live-readings). The request leaves the regular measurement
 schedule unchanged.
 
-Measures contain the device's raw sensor values. The correction settings in the
-Config characteristic do not alter Measures reads or notifications; clients may
-apply those settings locally or use their own correction policy.
+Measures contain sensor readings before user corrections. The correction
+settings in the Config characteristic do not alter Measures reads or
+notifications; clients may apply those settings locally or use their own
+correction policy.
 
 Temperature and humidity custom correction is `scale * raw + intercept`. PM
 custom preserves exact raw zero; otherwise it computes
@@ -421,8 +422,10 @@ CBOR map. All keys are optional except `"ts"`.
 | `"pm25"` | float32 | ug/m3 | PM 2.5 |
 | `"pm10"` | float32 | ug/m3 | PM 10 |
 | `"co2"` | uint | ppm | CO2 concentration |
-| `"tvoc"` | uint | index | TVOC index (zero is accepted during startup) |
-| `"nox"` | uint | index | NOx index (zero is accepted during startup) |
+| `"tvoc"` | uint | index | TVOC index (zero is accepted) |
+| `"nox"` | uint | index | NOx index (zero is accepted) |
+| `"tvocr"` | uint | ticks | Raw SGP41 VOC signal |
+| `"noxr"` | uint | ticks | Raw SGP41 NOx signal |
 | `"pres"` | float32 | hPa | Atmospheric pressure |
 | `"lat"` | float64 | degrees | GPS latitude |
 | `"lon"` | float64 | degrees | GPS longitude |
@@ -430,6 +433,10 @@ CBOR map. All keys are optional except `"ts"`.
 | `"fix"` | uint | enum | GPS fix type: 0=none, 2=2D, 3=3D |
 | `"sat"` | uint | count | Satellite count |
 | `"ts"` | uint | unix seconds | Measurement timestamp (**always present**) |
+
+Raw gas readings (`"tvocr"`, `"noxr"`) may be available while their corresponding
+indices are unavailable. Raw readings are sensor ticks and use a different
+scale from indices.
 
 ### GPS Field Rules
 
@@ -453,6 +460,7 @@ When GPS is included:
   "t": 23.5, "h": 45.2,
   "pm1": 5.0, "pm25": 8.3, "pm10": 12.1,
   "co2": 450, "tvoc": 120, "nox": 5,
+  "tvocr": 25000, "noxr": 18000,
   "pres": 1013.2,
   "lat": 47.376887, "lon": 8.541694, "alt": 408.0,
   "fix": 3, "sat": 12,
@@ -467,12 +475,22 @@ When GPS is included:
   "t": 23.5, "h": 45.2,
   "pm1": 5.0, "pm25": 8.3, "pm10": 12.1,
   "tvoc": 120, "nox": 5,
+  "tvocr": 25000, "noxr": 18000,
   "pres": 1013.2,
   "ts": 1711234567
 }
 ```
 
 GPS keys absent (no valid fix in this example). `"co2"` key absent (sensor not ready).
+
+**Gas raw readings available, indices unavailable:**
+
+```json
+{"tvocr": 21000, "noxr": 22000, "ts": 1711234567}
+```
+
+This example omits all other unavailable fields. The client treats both gas
+indices as unavailable.
 
 ---
 
@@ -1226,8 +1244,11 @@ Config notifications always contain a `"type"` key. Use it to dispatch:
 **Direction**: Bidirectional
 
 Download routes and measurement logs using CBOR control messages and packed
-binary records. All operations require authentication. Readings are raw;
-clients may apply Config corrections locally.
+binary records. All operations require authentication. Readings are exported
+before user corrections; clients may apply Config corrections locally.
+
+Both binary layouts contain gas-index fields. Raw gas signals are available
+over BLE only through [Measures](#5-measures-characteristic).
 
 Omit `kind` for routes; use `"kind":"measurements"` on `list`, `start`, and
 `delete` for logs. No other `kind` is supported. Keep the kind with each ID:
@@ -2071,9 +2092,9 @@ finish without a timeout.
   full Config or Status snapshot. Keep the negotiated MTU at **185 bytes or
   higher** for the documented notification budget (up to 180 application
   bytes). Re-Read the characteristic if a notification cannot be decoded.
-- **Measures notifications**: the maximum Measures payload is approximately
-  135 bytes, requiring an MTU of at least 138 bytes. MTU 185 or higher is
-  recommended for normal operation.
+- **Measures notifications**: use MTU **185 bytes or higher** for the
+  under-180-byte payload, including raw gas fields and GPS when available.
+  The application sends one notification and does not fragment it.
 - **History notifications**: initial binary chunks contain up to four records:
   227 application bytes for routes (MTU at least 230), or 159 for measurement logs
   (MTU at least 162). These binary minima do not cover all CBOR control responses.
@@ -2237,6 +2258,15 @@ Use this 39-byte, little-endian layout when `started` reports
 
 Floats use IEEE 754 binary32. Check sentinels per field. Timestamp 0 means
 unknown time, not an invalid record; order records by file sequence and index.
+
+Sleep-cycle samples have `-1` in both gas-index fields because Go does not
+calculate indices for those readings.
+
+### Compatibility With Earlier Logs
+
+Logs created by earlier firmware can contain raw ticks in the gas-index
+fields. Go exports saved field values; firmware updates leave existing records
+intact.
 
 ---
 
