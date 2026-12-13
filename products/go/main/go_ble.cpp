@@ -1535,6 +1535,10 @@ size_t BleService::encode_measures(uint8_t *buf, size_t buf_size, const Measures
     field_count++;
   if (m.tvoc_nox.is_nox_index_valid())
     field_count++;
+  if (m.tvoc_nox.is_tvoc_raw_valid())
+    field_count++;
+  if (m.tvoc_nox.is_nox_raw_valid())
+    field_count++;
 
   if (m.pressure.is_pressure_valid())
     field_count++;
@@ -1594,6 +1598,14 @@ size_t BleService::encode_measures(uint8_t *buf, size_t buf_size, const Measures
   if (m.tvoc_nox.is_nox_index_valid()) {
     cbor_encode_text_stringz(&map, BLE_KEY_NOX);
     cbor_encode_uint(&map, static_cast<uint64_t>(m.tvoc_nox.nox_index));
+  }
+  if (m.tvoc_nox.is_tvoc_raw_valid()) {
+    cbor_encode_text_stringz(&map, BLE_KEY_TVOC_RAW);
+    cbor_encode_uint(&map, static_cast<uint64_t>(m.tvoc_nox.tvoc_raw));
+  }
+  if (m.tvoc_nox.is_nox_raw_valid()) {
+    cbor_encode_text_stringz(&map, BLE_KEY_NOX_RAW);
+    cbor_encode_uint(&map, static_cast<uint64_t>(m.tvoc_nox.nox_raw));
   }
 
   if (m.pressure.is_pressure_valid()) {

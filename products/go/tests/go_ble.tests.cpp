@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <utility>
 #include <vector>
 
 static constexpr uint64_t EXPECTED_ROUTE_POINT_WIRE_SIZE = 56;
@@ -598,6 +599,8 @@ static MeasuresAGo make_valid_measures() {
   m.co2.co2 = 450;
   m.tvoc_nox.tvoc_index = 120;
   m.tvoc_nox.nox_index = 5;
+  m.tvoc_nox.tvoc_raw = 25000;
+  m.tvoc_nox.nox_raw = 18000;
   m.pressure.pressure = 1013.2f;
   return m;
 }
@@ -784,6 +787,7 @@ TEST_CASE("BLE: encode_measures with all sensors valid and GPS fix") {
   uint8_t buf[512];
   size_t len = BleServiceTestAccess::encode_measures(svc, buf, sizeof(buf), m, gps, ts);
   REQUIRE(len > 0);
+  CHECK(len <= TEST_NOTIFY_BUDGET);
 
   auto entries = decode_cbor_map(buf, len);
 
@@ -796,6 +800,10 @@ TEST_CASE("BLE: encode_measures with all sensors valid and GPS fix") {
   CHECK(find_entry(entries, "co2") != nullptr);
   CHECK(find_entry(entries, "tvoc") != nullptr);
   CHECK(find_entry(entries, "nox") != nullptr);
+  REQUIRE(find_entry(entries, "tvocr") != nullptr);
+  REQUIRE(find_entry(entries, "noxr") != nullptr);
+  CHECK(find_entry(entries, "tvocr")->uint_val == 25000);
+  CHECK(find_entry(entries, "noxr")->uint_val == 18000);
   CHECK(find_entry(entries, "pres") != nullptr);
 
   // GPS fields present
@@ -816,6 +824,39 @@ TEST_CASE("BLE: encode_measures with all sensors valid and GPS fix") {
   CHECK_THAT(find_entry(entries, "lat")->float_val, Catch::Matchers::WithinAbs(47.376887, 0.0001));
   CHECK(find_entry(entries, "fix")->uint_val == 3);
   CHECK(find_entry(entries, "sat")->uint_val == 12);
+}
+
+TEST_CASE("BLE: gas indices and raw readings are independently optional") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  BleService svc(nullptr, storage, default_ble_server);
+  MeasuresAGo m{};
+  m.tvoc_nox.tvoc_index = GENERATE(-1, 0, 120);
+  m.tvoc_nox.nox_index = GENERATE(-1, 5);
+  m.tvoc_nox.tvoc_raw = GENERATE(-1, 0, 65535);
+  m.tvoc_nox.nox_raw = GENERATE(-1, 22000);
+
+  uint8_t buf[256];
+  const size_t len = BleServiceTestAccess::encode_measures(svc, buf, sizeof(buf), m, {}, 100);
+  REQUIRE(len > 0);
+  const auto entries = decode_cbor_map(buf, len);
+  const std::pair<const char *, int> fields[] = {{"tvoc", m.tvoc_nox.tvoc_index},
+                                                 {"nox", m.tvoc_nox.nox_index},
+                                                 {"tvocr", m.tvoc_nox.tvoc_raw},
+                                                 {"noxr", m.tvoc_nox.nox_raw}};
+  size_t expected_count = 1; // Timestamp.
+  for (const auto &field : fields) {
+    CAPTURE(field.first, field.second);
+    const auto *entry = find_entry(entries, field.first);
+    if (field.second < 0) {
+      CHECK(entry == nullptr);
+    } else {
+      REQUIRE(entry != nullptr);
+      CHECK(entry->type == CborIntegerType);
+      CHECK(entry->uint_val == static_cast<uint64_t>(field.second));
+      ++expected_count;
+    }
+  }
+  CHECK(entries.size() == expected_count);
 }
 
 TEST_CASE("BLE: encode_measures without GPS fix omits GPS keys") {

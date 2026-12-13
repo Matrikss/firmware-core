@@ -43,6 +43,8 @@ void save_rtc_display_snapshot(const DisplayValues &values) {
   s_rtc_display_snapshot.humidity_pct = values.home.readings.humidity_pct;
   s_rtc_display_snapshot.tvoc_index = values.home.readings.tvoc_index;
   s_rtc_display_snapshot.nox_index = values.home.readings.nox_index;
+  s_rtc_display_snapshot.tvoc_raw = values.home.readings.tvoc_raw;
+  s_rtc_display_snapshot.nox_raw = values.home.readings.nox_raw;
   s_rtc_display_snapshot.pressure_hpa = values.home.readings.pressure_hpa;
   s_rtc_display_snapshot.altitude_m = values.home.readings.altitude_m;
   s_rtc_display_snapshot.battery_pct = values.header.battery.pct;
@@ -812,7 +814,7 @@ void format_humidity_value(char *out, size_t out_size, float humidity) {
   snprintf(out, out_size, "%.0f %%", humidity);
 }
 
-// Integer index display for TVOC/NOx grid cells.
+// Integer index or raw reading for TVOC/NOx grid cells.
 void format_int_index_value(char *out, size_t out_size, int value) {
   if (value < 0) {
     snprintf(out, out_size, "-");
@@ -946,10 +948,10 @@ void format_chart_current(char *out, size_t out_size, const DisplayValues &v) {
     value = v.home.readings.humidity_pct;
     break;
   case Metric::Tvoc:
-    value = static_cast<float>(v.home.readings.tvoc_index);
+    value = static_cast<float>(v.home.readings.tvoc_value());
     break;
   case Metric::Nox:
-    value = static_cast<float>(v.home.readings.nox_index);
+    value = static_cast<float>(v.home.readings.nox_value());
     break;
   case Metric::Pressure:
     value = v.home.readings.pressure_hpa;
@@ -1858,9 +1860,9 @@ void DisplayService::_draw_home(const DisplayValues &v) {
 
   const int gas_cell = v.home.show_temp_hum ? 2 : 0;
   char value[24];
-  format_int_index_value(value, sizeof(value), v.home.readings.tvoc_index);
+  format_int_index_value(value, sizeof(value), v.home.readings.tvoc_value());
   draw_cell(&_u8g2, gas_cell, "TVOC", value, false);
-  format_int_index_value(value, sizeof(value), v.home.readings.nox_index);
+  format_int_index_value(value, sizeof(value), v.home.readings.nox_value());
   draw_cell(&_u8g2, gas_cell + 1, "NOx", value, false);
   if (!v.home.show_temp_hum || !chart_visible) {
     format_pressure_value(value, sizeof(value), v.home.readings.pressure_hpa);

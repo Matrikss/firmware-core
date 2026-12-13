@@ -276,6 +276,8 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
     _corrected_measures.temp_hum_a.humidity = handoff.display_snapshot->humidity_pct;
     _corrected_measures.tvoc_nox.tvoc_index = handoff.display_snapshot->tvoc_index;
     _corrected_measures.tvoc_nox.nox_index = handoff.display_snapshot->nox_index;
+    _corrected_measures.tvoc_nox.tvoc_raw = handoff.display_snapshot->tvoc_raw;
+    _corrected_measures.tvoc_nox.nox_raw = handoff.display_snapshot->nox_raw;
     _corrected_measures.pressure.pressure = handoff.display_snapshot->pressure_hpa;
     _corrected_measures.pressure.altitude = handoff.display_snapshot->altitude_m;
   }

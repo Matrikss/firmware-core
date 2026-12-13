@@ -592,9 +592,6 @@ GoApp::FastPathResult GoApp::execute_fast_path(const RtcAppState &state,
   MeasuresAGo ago{};
   Measures measures = sm.start_measures(1, SensorGroup::PM | SensorGroup::Other);
   measures.tvoc_nox = gas;
-  // Preserve Offline's raw-tick placeholders for display and stored index fields.
-  measures.tvoc_nox.tvoc_index = measures.tvoc_nox.tvoc_raw;
-  measures.tvoc_nox.nox_index = measures.tvoc_nox.nox_raw;
   ago = measures_to_ago(measures);
   AG_LOGI(TAG,
           "fast-path: temp=%.1f hum=%.1f pm25=%.1f co2=%d tvoc=%d nox=%d "
@@ -1276,6 +1273,12 @@ DisplayValues build_fast_path_display(const MeasuresAGo &measures, const PowerSn
   if (corrected.tvoc_nox.is_nox_index_valid()) {
     v.home.readings.nox_index = corrected.tvoc_nox.nox_index;
   }
+  if (corrected.tvoc_nox.is_tvoc_raw_valid()) {
+    v.home.readings.tvoc_raw = corrected.tvoc_nox.tvoc_raw;
+  }
+  if (corrected.tvoc_nox.is_nox_raw_valid()) {
+    v.home.readings.nox_raw = corrected.tvoc_nox.nox_raw;
+  }
   if (corrected.pressure.is_pressure_valid()) {
     v.home.readings.pressure_hpa = corrected.pressure.pressure;
   }
@@ -1325,6 +1328,8 @@ DisplayValues build_wake_values(const RtcDisplaySnapshot &snapshot, bool snapsho
     v.home.readings.humidity_pct = snapshot.humidity_pct;
     v.home.readings.tvoc_index = snapshot.tvoc_index;
     v.home.readings.nox_index = snapshot.nox_index;
+    v.home.readings.tvoc_raw = snapshot.tvoc_raw;
+    v.home.readings.nox_raw = snapshot.nox_raw;
     v.home.readings.pressure_hpa = snapshot.pressure_hpa;
     v.home.readings.altitude_m = snapshot.altitude_m;
     v.header.battery.pct = snapshot.battery_pct;
