@@ -76,7 +76,7 @@ payload is shown as a decoded CBOR value (or a hex dump for binary data):
 DEBUG ago_ble_test:conftest.py WRITE Config   {'op': 'set', 'temp_f': True}
 DEBUG ago_ble_test:conftest.py NOTIFY Config   {'type': 'config', 'temp_f': True, ...}
 DEBUG ago_ble_test:conftest.py READ   Status   {'bat_pct': 87, 'used_kb': 8192, ...}
-DEBUG ago_ble_test:conftest.py NOTIFY History  <binary idx=2 record_bytes=56>
+DEBUG ago_ble_test:conftest.py NOTIFY History  <binary idx=2 record_bytes=60>
 ```
 
 ## Device Side Effects
@@ -120,10 +120,11 @@ pytest products/go/tests/ble-integration/test_service_discovery.py \
   --ago-address AA:BB:CC:DD:EE:FF
 ```
 
-Choose a notification timeout longer than `idle_int` (default 300 seconds), or
-`tracking_int` while Recording or Paused,
-when checking Measures. After a failed mutation test, read back settings and
-tracking state before retrying; a timeout does not undo a device action.
+Measures notification tests request `refresh` while Idle, so the timeout need
+not span `idle_int`. Recording and Paused use scheduled measurements; choose
+a timeout longer than `tracking_int` in those states. After a failed mutation
+test, read back settings and tracking state before retrying; a timeout does not
+undo a device action.
 
 ## Test Overview
 
@@ -136,14 +137,19 @@ and its Scan and Credentials/Status characteristics share this connection.
 ### `test_measures.py` — Measures Characteristic
 
 Subscribes to Measures notifications once (module-scoped fixture), captures a
-single notification, then validates it across all tests:
+single notification, then validates it across all tests. While Idle, the fixture
+subscribes to Config, requests `refresh`, and checks acceptance. Recording and
+Paused use their scheduled notifications. Subscriptions are cleaned up on
+success or failure. A separate fixture reads Measures once.
 
 - A notification arrives within the timeout
 - Payload is valid CBOR decoding to a map
 - `"ts"` (unix timestamp) is always present
 - All keys belong to the known set (`t`, `h`, `pm1`, `pm25`, `pm10`, `co2`,
-  `tvoc`, `nox`, `pres`, `lat`, `lon`, `alt`, `fix`, `sat`, `ts`)
+  `tvoc`, `nox`, `tvocr`, `noxr`, `pres`, `lat`, `lon`, `alt`, `fix`, `sat`, `ts`)
 - Each field has the correct CBOR type (float, uint, float64)
+- Raw gas fields are optional independently of their indices and allow
+  unsigned 16-bit values, including zero in live readings
 - GPS fields follow the grouping rule: `fix`+`sat` always appear together;
   position fields only appear when the fix group is present
 
@@ -166,6 +172,9 @@ The Idle cases reset the scheduled deadline to five minutes and settle for
 scheduled reading, preventing it from being mistaken for a refresh response.
 Keep Go stationary and avoid device controls or other clients during the run.
 These cases require working PM sensing; a missing PM value fails the run.
+The repeated-request and busy cases use a fixed five-second final check for
+extra notifications. `--ago-notify-timeout` controls response waits, not this
+quiet window.
 
 ```sh
 pytest products/go/tests/ble-integration/test_refresh.py -v \
@@ -284,12 +293,12 @@ Covers read, write, delta-notify, and command operations:
 Exercises the full download protocol. Download tests select a session with at
 least one point and at most 65,535 points; they skip when no eligible session exists.
 
-- **List**: writes `{"op": "list"}`, verifies `"sessions"` array with
-  `id`/`pts`/`ts` per entry
+- **List**: writes `{"op": "list"}`, consumes all pages, and verifies top-level
+  `ver:2` with `id`/`pts`/`ts` and an optional `name` per session entry
 - **Start download**: verifies `"started"` response with `session`, `total`,
-  `pt_size=56`
-- **Binary format**: validates tag `0x01`, uint16 LE point index, and 56-byte
-  RoutePointWire struct layout
+  `ver:2`, and `pt_size:60`
+- **Binary format**: validates tag `0x01`, uint16 LE point index, and 60-byte
+  RoutePointWire layout, including separate raw TVOC/NOx fields
 - **Done count**: `"done"` response `"sent"` matches `"started"` `"total"`
 - **End**: `"ended"` response after `{"op": "end"}`
 - **Errors**: invalid session ID returns `"session_not_found"`; `fill` without
@@ -304,24 +313,42 @@ and clearing the name. It checks the History acknowledgment and reads each
 change back from the session list. Rejected writes preserve the saved name.
 A second test creates four named routes to verify the three-entry page limit
 and read all four names back. Use a bonded Go with a negotiated MTU of at least
-256 for the largest session-list notification.
+261 for the largest session-list notification; request the preferred MTU 512.
 
 ### `test_measurement_history.py` — Measurement Logs
 
-Checks `kind:"measurements"` cursor pagination, version-1 39-byte records,
+Checks `kind:"measurements"` cursor pagination, top-level `ver:2` in list and
+`started` responses, 43-byte records with raw TVOC/NOx fields,
 `started.total` snapshot bounds, deliberate gap recovery with `fill`, empty
 fills, end cleanup, and missing-log errors. Download cases skip without stored
 logs. Deletion ends an active export, removes only the chosen log, and preserves
 route IDs; it skips while `log_m` is enabled.
 
+To exercise the stored-log cases, enable **Log Measurement** and allow at least
+one scheduled Idle measurement to be saved. `refresh` does not save a log.
+Disable Log Measurement afterward so the deletion case can run; that case
+deletes one saved log. Run the module with skip reasons visible:
+
+```sh
+uv run --project products/go/tests/ble-integration pytest \
+  products/go/tests/ble-integration/test_measurement_history.py \
+  -v -rs --ago-board-variant=v1
+```
+
 ### `test_protocol_offline.py` — Offline Protocol Checks
 
 Checks command encoding, binary offsets, signed 64-bit UTC (including unknown
-time), invalid sentinels, malformed packets, route compatibility, and download
-helper behavior with simulated notifications. Tracking cleanup checks cover
+time), invalid sentinels, malformed packets, version-2 route and measurement
+layouts, four-record batches, and download helper behavior with simulated
+notifications. History decoders support the current export version only.
+List checks cover top-level version metadata and consumption of every page
+before the next request. Tracking cleanup checks cover
 both delivery orders of the Stop acknowledgement and the Idle notification.
 Refresh helper checks cover both Config/Measures delivery orders and reject
 missing replies, command failure, or missing PM readings.
+Measures fixture checks cover Idle refresh, scheduled tracking notifications,
+and subscription cleanup after failures. Quiet-window checks stay short even
+with a longer configured response timeout and still reject extra readings.
 No device fixtures are used.
 
 ### `test_device_info.py` — Device Information Service

@@ -408,7 +408,7 @@ little-endian representation using `memcpy` for floating-point bit conversion.
 Do not send the native struct: its layout differs from
 [RoutePointWire](../go_ble_client.md#appendix-routepointwire-binary-format).
 `measurement_to_wire()` writes the 64-bit UTC followed by the same sensor/battery
-encoding used for routes. Full batches are 227 bytes for routes or 159 bytes for
+encoding used for routes. Full batches are 243 bytes for routes or 175 bytes for
 measurement logs, including the three-byte header; final batches can be smaller.
 Batching does not adapt to the negotiated MTU. See the
 [client MTU requirements](../go_ble_client.md#required-mtus-by-operation).
@@ -446,8 +446,8 @@ stateDiagram-v2
 - Null, empty, or oversized callback writes are logged and dropped. The pending
   buffer limit is defined in [`go_ble.h`](../main/go_ble.h).
 - Encoding failure skips output. Most encoders use a 256-byte stack buffer;
-  Config Read uses a separate 512-byte buffer. Do not size snapshots from the
-  notification budget.
+  route lists use a 272-byte buffer and Config Read uses a 512-byte buffer.
+  Do not size snapshots from the notification budget.
 - Notifications are best-effort and require subscription. Status Read remains
   authoritative after reconnect; no retry policy makes a transition durable.
 - History helpers retry backpressure with a 1 ms delay and check connection

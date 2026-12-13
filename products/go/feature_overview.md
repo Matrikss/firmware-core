@@ -204,7 +204,8 @@ Main BLE features:
 - Secure pairing using a six-digit passkey shown on the e-paper display.
 - Bonding, so future connections do not need the passkey again.
 - Live sensor readings, with on-demand refresh while tracking is stopped.
-- Separate gas indices and raw TVOC/NOx readings when available.
+- Separate TVOC/NOx indices and raw sensor values in live readings and
+  downloaded routes and measurement logs, when available.
 - GPS data while tracking or when GPS is enabled.
 - Battery, charging, tracking, GPS, and storage status.
 - Reading and changing device settings.
