@@ -21,6 +21,8 @@ SETTLE_MARGIN_SECONDS = 5
 SCHEDULE_MARGIN_SECONDS = 20
 READING_COUNT = 10
 READING_PAUSE_SECONDS = 2
+# Duplicate-notification checks use a fixed window, independent of response timeouts.
+QUIET_WINDOW_SECONDS = 5
 
 
 async def _next_refresh_reading(collector, timeout):
@@ -119,7 +121,7 @@ async def test_repeated_refreshes_are_live_only(
             await _expect_no_reading(measures_notifications, READING_PAUSE_SECONDS)
             assert measures_notifications.count == count, "More than one reading per refresh"
             assert config_notifications.drain_pending() == [], "Unexpected extra Config response"
-        await _expect_no_reading(measures_notifications, ago_notify_timeout)
+        await _expect_no_reading(measures_notifications, QUIET_WINDOW_SECONDS)
         assert config_notifications.drain_pending() == []
         assert await _list_logs(ago_client, history_notifications, ago_notify_timeout) == before_logs
         assert proto.decode_cbor(bytes(await ago_client.read_gatt_char(proto.CHAR_CONFIG_UUID))) == before_config
@@ -135,7 +137,7 @@ async def test_pending_refresh_returns_busy(
         assert measures_notifications.count == 0, "Pending-refresh window was not exercised"
         await tracking_command("refresh", error="busy")
         await _next_refresh_reading(measures_notifications, ago_notify_timeout)
-        await _expect_no_reading(measures_notifications, ago_notify_timeout)
+        await _expect_no_reading(measures_notifications, QUIET_WINDOW_SECONDS)
         assert measures_notifications.count == 1
         assert config_notifications.drain_pending() == []
 

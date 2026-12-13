@@ -31,8 +31,9 @@ async def _list_logs(client, collector, timeout: float) -> list[dict]:
     while True:
         await _write(client, proto.encode_measurement_list(after))
         response = await _control(collector, timeout, "list")
-        assert set(response) == {"type", "kind", "next", "logs"}
+        assert set(response) == {"type", "kind", "next", "logs", "ver"}
         assert response["kind"] == "measurements"
+        assert type(response["ver"]) is int and response["ver"] == proto.MEASUREMENT_LOG_VERSION
         assert type(response["next"]) is int
         assert isinstance(response["logs"], list)
         assert len(response["logs"]) <= 1
@@ -45,7 +46,6 @@ async def _list_logs(client, collector, timeout: float) -> list[dict]:
         assert after < entry["session"] <= 0xFFFFFFFF
         assert response["next"] == entry["session"]
         assert 0 <= entry["count"] <= proto.MEASUREMENT_LOG_RECORD_LIMIT
-        assert entry["version"] == proto.MEASUREMENT_LOG_VERSION
         # Unknown UTC is valid. Synchronization can move time in either direction.
         assert 0 <= entry["first_ts"] < 2**63
         assert 0 <= entry["last_ts"] < 2**63
@@ -76,10 +76,10 @@ async def _collect_pass(collector, timeout: float, total: int, expected_indices:
 async def _download(client, collector, timeout: float, sequence: int) -> tuple[int, dict]:
     await _write(client, proto.encode_measurement_start(sequence))
     started = await _control(collector, timeout, "started")
-    assert set(started) == {"type", "session", "total", "pt_size", "kind", "version"}
+    assert set(started) == {"type", "session", "total", "pt_size", "kind", "ver"}
     assert started["session"] == sequence
     assert started["kind"] == "measurements"
-    assert started["version"] == proto.MEASUREMENT_LOG_VERSION
+    assert type(started["ver"]) is int and started["ver"] == proto.MEASUREMENT_LOG_VERSION
     assert started["pt_size"] == proto.MEASUREMENT_RECORD_WIRE_SIZE
     total = started["total"]
     assert type(total) is int and 0 <= total <= proto.MEASUREMENT_LOG_RECORD_LIMIT
@@ -99,7 +99,8 @@ async def test_list_measurement_logs(ago_client, history_notifications, ago_noti
     await _list_logs(ago_client, history_notifications, ago_notify_timeout)
     await _write(ago_client, proto.encode_measurement_list(0xFFFFFFFF))
     assert await _control(history_notifications, ago_notify_timeout, "list") == {
-        "type": "list", "kind": "measurements", "next": 0, "logs": [],
+        "type": "list", "kind": "measurements", "ver": proto.MEASUREMENT_LOG_VERSION,
+        "next": 0, "logs": [],
     }
 
 

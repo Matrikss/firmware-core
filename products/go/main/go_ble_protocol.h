@@ -115,6 +115,7 @@ inline constexpr const char *BLE_KEY_TIME_ACC = "time_acc";
 // History characteristic keys
 // ---------------------------------------------------------------------------
 
+inline constexpr const char *BLE_KEY_VER = "ver";
 inline constexpr const char *BLE_KEY_NAME = "name";
 inline constexpr const char *BLE_KEY_SESSIONS = "sessions";
 inline constexpr const char *BLE_KEY_ID = "id";

@@ -431,7 +431,7 @@ private:
   /// Retries with backpressure until accepted or the authenticated link is lost.
   bool send_history_binary(uint16_t first_point_index, const uint8_t *data, size_t data_len);
 
-  /// Convert a RoutePoint to the 56-byte RoutePointWire binary format.
+  /// Convert a RoutePoint to the 60-byte RoutePointWire binary format.
   static void route_point_to_wire(const struct RoutePoint &point, uint8_t *out);
   static void measurement_to_wire(const struct MeasurementLogRecord &record, uint8_t *out);
   static void history_sensors_to_wire(const MeasuresAGo &sensors, float battery_percentage,
