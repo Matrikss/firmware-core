@@ -8,6 +8,7 @@
 #define OOA_SETTINGS_H
 
 #include "config_store.h"
+#include "ooa_corrections.h"
 #include "ooa_types.h"
 
 #include <string>
@@ -25,6 +26,7 @@ struct SettingsData {
   int tvoc_learning_offset = 12; // Hours.
   int nox_learning_offset = 12;  // Hours.
   bool extended_pm_measures = false;
+  CorrectionSettings corrections{};
 
   bool offline_mode = false;
   bool cloud_connection = true;
@@ -47,6 +49,7 @@ public:
   Settings &operator=(const Settings &) = delete;
 
   // Restore available fields over defaults during startup.
+  // Incomplete or invalid correction groups stay disabled.
   ConfigStoreResult load();
   // Write all default values, including keys already at their defaults in memory.
   SettingsUpdateResult reset();
@@ -54,7 +57,9 @@ public:
   bool equals(const SettingsData &target) const;
   void print() const;
 
-  // Start with a copy of data() and edit the desired values. Only differences are written.
+  // Start with a copy of data() and edit the desired values.
+  // Writes changed fields and complete changed correction groups.
+  // Derives each correction enum from its name before comparing or persisting the target.
   SettingsUpdateResult update(SettingsSource source, const SettingsData &target);
 
   // Device interaction and provisioning write these independently of configuration ownership.

@@ -110,15 +110,7 @@ bool are_measurement_corrections_valid(const MeasurementCorrections &corrections
 
 bool measurement_corrections_equal(const MeasurementCorrections &lhs,
                                    const MeasurementCorrections &rhs) {
-  return lhs.pm25.algorithm == rhs.pm25.algorithm &&
-         lhs.pm25.scaling_factor == rhs.pm25.scaling_factor &&
-         lhs.pm25.intercept == rhs.pm25.intercept && lhs.pm25.use_epa2021 == rhs.pm25.use_epa2021 &&
-         lhs.temperature.algorithm == rhs.temperature.algorithm &&
-         lhs.temperature.scaling_factor == rhs.temperature.scaling_factor &&
-         lhs.temperature.intercept == rhs.temperature.intercept &&
-         lhs.humidity.algorithm == rhs.humidity.algorithm &&
-         lhs.humidity.scaling_factor == rhs.humidity.scaling_factor &&
-         lhs.humidity.intercept == rhs.humidity.intercept;
+  return lhs.pm25 == rhs.pm25 && lhs.temperature == rhs.temperature && lhs.humidity == rhs.humidity;
 }
 
 float apply_pm25_correction(const PMData &raw, const TempHumData &ambient,

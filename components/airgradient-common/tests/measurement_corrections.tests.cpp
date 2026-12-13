@@ -1,11 +1,16 @@
 #include "measurement_corrections.h"
 
 #include <limits>
+#include <type_traits>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 namespace {
+
+static_assert(std::is_trivially_copyable<Pm25Correction>::value);
+static_assert(std::is_trivially_copyable<LinearCorrection>::value);
+static_assert(std::is_trivially_copyable<MeasurementCorrections>::value);
 
 constexpr Pm25CorrectionAlgorithm PM_ALGORITHMS[] = {
     Pm25CorrectionAlgorithm::None,
@@ -39,6 +44,27 @@ MeasuresAGo valid_measures() {
 }
 
 } // namespace
+
+TEST_CASE("correction equality compares every calculation setting", "[correction]") {
+  const MeasurementCorrections original;
+  auto changed = original;
+  CHECK(changed.pm25 == original.pm25);
+  CHECK(changed.temperature == original.temperature);
+  CHECK(measurement_corrections_equal(changed, original));
+  SECTION("PM algorithm") { changed.pm25.algorithm = Pm25CorrectionAlgorithm::Epa2021; }
+  SECTION("PM scale") { changed.pm25.scaling_factor = 0.03f; }
+  SECTION("PM intercept") { changed.pm25.intercept = -1.0f; }
+  SECTION("PM EPA adjustment") { changed.pm25.use_epa2021 = true; }
+  SECTION("temperature algorithm") {
+    changed.temperature.algorithm = LinearCorrectionAlgorithm::Custom;
+  }
+  SECTION("temperature scale") { changed.temperature.scaling_factor = 0.9f; }
+  SECTION("temperature intercept") { changed.temperature.intercept = -2.0f; }
+  SECTION("humidity algorithm") { changed.humidity.algorithm = LinearCorrectionAlgorithm::Custom; }
+  SECTION("humidity scale") { changed.humidity.scaling_factor = 1.1f; }
+  SECTION("humidity intercept") { changed.humidity.intercept = 3.0f; }
+  CHECK_FALSE(measurement_corrections_equal(changed, original));
+}
 
 TEST_CASE("identity correction preserves valid measurements and unrelated fields", "[correction]") {
   MeasuresAGo raw = valid_measures();

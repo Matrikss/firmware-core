@@ -30,12 +30,22 @@ struct Pm25Correction {
   float scaling_factor = 1.0f;
   float intercept = 0.0f;
   bool use_epa2021 = false;
+
+  bool operator==(const Pm25Correction &other) const {
+    return algorithm == other.algorithm && scaling_factor == other.scaling_factor &&
+           intercept == other.intercept && use_epa2021 == other.use_epa2021;
+  }
 };
 
 struct LinearCorrection {
   LinearCorrectionAlgorithm algorithm = LinearCorrectionAlgorithm::None;
   float scaling_factor = 1.0f;
   float intercept = 0.0f;
+
+  bool operator==(const LinearCorrection &other) const {
+    return algorithm == other.algorithm && scaling_factor == other.scaling_factor &&
+           intercept == other.intercept;
+  }
 };
 
 struct MeasurementCorrections {
