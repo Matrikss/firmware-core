@@ -351,6 +351,14 @@ and subscription cleanup after failures. Quiet-window checks stay short even
 with a longer configured response timeout and still reject extra readings.
 No device fixtures are used.
 
+### `test_export_offline.py` — CSV Exporters
+
+Exercises the [route exporter](../../../../scripts/ago_export_routes.py) and
+[measurement exporter](../../../../scripts/ago_export_measurements.py) with
+simulated notifications. Checks version metadata, record decoding, gap recovery,
+and raw gas CSV columns: zero becomes an empty cell and `65535` remains valid.
+Unsupported export formats are rejected before record decoding.
+
 ### `test_device_info.py` — Device Information Service
 
 Verifies the standard DIS (`0x180A`) exposes valid
@@ -380,6 +388,7 @@ products/go/tests/ble-integration/
   test_history.py             Route History download flow tests
   test_measurement_history.py  Measurement History protocol tests
   test_protocol_offline.py     Offline decoder and helper checks
+  test_export_offline.py       Offline CSV exporter checks
   test_device_info.py         Device Information Service (DIS) read tests
 ```
 
@@ -434,5 +443,6 @@ Run the offline checks separately, without Bluetooth access:
 
 ```sh
 uv run --project products/go/tests/ble-integration pytest \
-  products/go/tests/ble-integration/test_protocol_offline.py -q
+  products/go/tests/ble-integration/test_protocol_offline.py \
+  products/go/tests/ble-integration/test_export_offline.py -q
 ```

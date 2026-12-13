@@ -13,7 +13,9 @@ and enter Go's displayed passkey in the OS pairing prompt. On macOS, the OS
 handles pairing when the protected characteristic is accessed.
 
 Uses History kind="measurements"; does not change settings or delete logs.
+Requires History ver=2, with separate TVOC/NOx indices and raw readings.
 CSV readings remain raw. Invalid readings are blank; timestamp 0 means unknown.
+Raw gas wire value 0 is unavailable and produces an empty CSV cell.
 Existing CSV files are preserved unless --overwrite is supplied.
 """
 
@@ -33,16 +35,17 @@ import tempfile
 from typing import Any
 
 HISTORY_UUID = "d1c0c0a4-6b48-4b2a-9b1d-59f9f2b0a1e1"
-RECORD = struct.Struct("<q5f3hfB")  # Version 1: 39 bytes, no GPS fields.
+WIRE_VERSION = 2
+RECORD = struct.Struct("<q5f3hfB2H")  # Version 2: 43 bytes, no GPS fields.
 MAX_FILL = 50
 MAX_WRITE = 256
 MAX_FILL_ROUNDS = 5
 FIELDS = (
     "timestamp", "temperature_c", "humidity_pct", "pm1_ugm3", "pm25_ugm3",
     "pm10_ugm3", "co2_ppm", "tvoc_index", "nox_index", "pressure_hpa",
-    "battery_pct",
+    "battery_pct", "tvoc_raw", "nox_raw",
 )
-SENTINELS = (-1001.0, -1.0, -1.0, -1.0, -1.0, -1, -1, -1, -1001.0, 255)
+SENTINELS = (-1001.0, -1.0, -1.0, -1.0, -1.0, -1, -1, -1, -1001.0, 255, 0, 0)
 logger = logging.getLogger("ago_export_measurements")
 
 
@@ -103,6 +106,8 @@ class History:
         while True:
             await self.send("list", kind="measurements", after=after)
             message = await self.control("list")
+            if message.get("ver") != WIRE_VERSION:
+                raise RuntimeError(f"Unsupported measurement export version: {message.get('ver')}")
             entries = message.get("logs")
             cursor = message.get("next")
             if message.get("kind") != "measurements" or not isinstance(entries, list):
@@ -162,7 +167,7 @@ class History:
             await self.send("start", kind="measurements", session=sequence)
             started = await self.control("started")
             total = started.get("total")
-            if (started.get("kind") != "measurements" or started.get("version") != 1
+            if (started.get("kind") != "measurements" or started.get("ver") != WIRE_VERSION
                     or started.get("pt_size") != RECORD.size
                     or started.get("session") != sequence
                     or type(total) is not int or not 0 <= total <= 65535):
@@ -261,8 +266,7 @@ async def run(args: argparse.Namespace) -> None:
             if args.list:
                 for log in logs:
                     print(f"session={log['session']} count={log.get('count')} "
-                          f"first_ts={log.get('first_ts')} last_ts={log.get('last_ts')} "
-                          f"version={log.get('version')}")
+                          f"first_ts={log.get('first_ts')} last_ts={log.get('last_ts')}")
                 logger.info("%d measurement logs", len(logs))
                 return
             if args.session is not None:
