@@ -74,7 +74,7 @@ sensor type is as simple as leaving its pointer null.
 |---|---|---|
 | `hal/temp_hum_sensor.h` | `TempHumSensor` | — |
 | `hal/pm_sensor.h` | `PMSensor` | `supports_temp_hum()` / `temp_hum_data()` for PM sensors with integrated temp/hum (e.g. PMS5003T); optional `sleep()` / `wake()` low-power hooks (default no-op) |
-| `hal/co2_sensor.h` | `CO2Sensor` | `supports_temp_hum()` / `temp_hum_data()` for CO2 sensors with integrated temp/hum; optional automatic-background-calibration-period hooks |
+| `hal/co2_sensor.h` | `CO2Sensor` | `supports_temp_hum()` / `temp_hum_data()` for CO2 sensors with integrated temp/hum; optional manual baseline calibration and automatic-background-calibration-period hooks |
 | `hal/tvoc_nox_sensor.h` | `TVOCNOxSensor` | `run_conditioning()` (default no-op) for warmup; `set_compensation()` (default no-op) for ambient temp/hum compensation |
 | `hal/o3_no2_sensor.h` | `O3No2Sensor` | — |
 | `hal/pressure_sensor.h` | `PressureSensor` | — |
@@ -86,7 +86,7 @@ sensor type is as simple as leaving its pointer null.
 | `drivers/sht40` | Sensirion SHT40 | I2C | Temperature + humidity |
 | `drivers/pms5003` | Plantower PMS5003 / PMS5003T | Serial (UART or I2C-to-UART bridge) | PM. PMS5003T variant exposes temp/hum |
 | `drivers/sps30` | Sensirion SPS30 | I2C | PM mass + number concentrations. Standard-particle, `pm_03_pc`, and `pm_5_pc` left as invalid sentinels. `sleep()`/`wake()` use native Sleep (`0x1001`)/Wake-up (`0x1103`); `init()` recovers a sensor left asleep |
-| `drivers/s8` | SenseAir S8 | Modbus RTU over serial | CO2 |
+| `drivers/s8` | SenseAir S8 | Modbus RTU over serial | CO2; manual 400 ppm baseline calibration and configurable ABC period through `CO2Sensor` |
 | `drivers/sunlight` | SenseAir Sunlight | Modbus RTU over serial | CO2 |
 | `drivers/s12` | SenseAir S12 | I2C | CO2; reads a single big-endian 16-bit register (default 0x06/0x07 = filtered, pressure-compensated). Supports background calibration. Automatic-background-calibration requests are temporarily acknowledged without sensor I/O to avoid unsafe ABC and MeterControl writes; no integrated temp/hum |
 | `drivers/stcc4` | Sensirion STCC4 | I2C | CO2 with integrated temp/hum (`supports_temp_hum() = true`) |
@@ -96,6 +96,26 @@ sensor type is as simple as leaving its pointer null.
 | `drivers/dps368` | Infineon DPS368 | I2C | Pressure |
 | `drivers/spl07_003` | Goertek SPL07-003 | I2C | Pressure, derived altitude, and temperature-only fallback |
 | `drivers/co2_common` | (helper) | — | Shared Modbus CRC helper used by S8 and Sunlight |
+
+### S8 Calibration And ABC
+
+S8 exposes its existing calibration operations through `CO2Sensor`.
+Both `supports_calibration()` and `supports_abc_period_configuration()`
+return `true`. [Driver interface](drivers/s8/s8.h) ·
+[Implementation](drivers/s8/s8.cpp)
+
+Manual calibration uses a fixed 400 ppm baseline. Prepare the sensor in
+clean air for five minutes before calling `do_baseline_calibration()`;
+the driver does not perform this preparation wait. A different baseline
+argument is rejected. An accepted command starts calibration, and
+`is_baseline_calibration_done()` checks the sensor's acknowledgement.
+
+`set_abc_period_days()` accepts `-1` to disable ABC or `1`–`200` whole days.
+The driver converts enabled periods to hours and maps `-1` to zero hours.
+Other values, including zero days, are rejected. The existing
+`set_abc_period(hours)` and `get_abc_period()` remain available for callers
+working in hours. Product settings that use zero to mean disabled must
+translate that value to the HAL's `-1` convention.
 
 ### SPL07-003 Pressure And Temperature
 
@@ -164,6 +184,22 @@ Bitmask enum that controls which sensors `start_measures()` polls:
 | `All` | All of the above (default) |
 
 Combine with `operator|`; test with `has_group()`.
+
+### CO2 Calibration And ABC
+
+`calibrate_co2()` is blocking: it sends the baseline calibration command,
+then polls up to twelve times with a five-second delay before each poll.
+The delays total up to 60 seconds; sensor I/O adds to that duration.
+It returns `Success` on completion, `Unsupported` when no capable sensor
+is wired, or `Failed` when the start command fails or polling expires.
+
+`set_co2_abc_period_days()` forwards the period to a capable sensor and
+returns `Success`, `Unsupported`, or `Failed`. Pass `-1` to disable ABC;
+enabled-period limits depend on the driver. Call these operations with
+exclusive access to the CO2 sensor. Product code owns settings persistence,
+startup application, and presentation of calibration progress and results.
+[SensorManager interface](services/sensor_manager.h) ·
+[CO2 interface](hal/co2_sensor.h)
 
 ### Gas-Index Algorithm
 
@@ -255,14 +291,17 @@ behavior without `sdkconfig.h`.
 ## Tests
 
 Host tests live under `components/airgradient-sensors/tests/` and run
-through the [tests runner](../../tests/README.md). Current coverage focuses
-on `SensorManager` averaging, fallback, null-handling, and iteration timing
-behavior.
+through the [tests runner](../../tests/README.md). Current coverage includes
+`SensorManager` averaging, fallback, null-handling, iteration timing,
+calibration outcomes, and ABC configuration through mocked sensor interfaces.
 
 Concrete sensor drivers are validated on hardware; they are not compiled into
 the sensor host-test target. SPL07-003 hardware validation remains pending:
 check initialization, pressure against a reference, cold-start readings,
 power-cycle recovery, and communication-failure handling during board bring-up.
+
+S8 calibration acknowledgement and ABC period readback require hardware
+verification, including disabled ABC and the 1-day and 200-day boundaries.
 
 ## Notes
 
