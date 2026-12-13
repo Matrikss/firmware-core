@@ -67,7 +67,8 @@ void Orchestrator::update_display(ui_model::Redraw redraw) {
 }
 
 bool Orchestrator::start() {
-  _svc.display_service.set_frontlight_brightness(_settings.data().display_brightness);
+  const auto &settings = _settings.data();
+  _svc.display_service.set_frontlight_brightness(settings.display_brightness);
 
   if (!_svc.display_service.start()) {
     AG_LOGW(TAG, "Failed to start display service task");
@@ -80,7 +81,11 @@ bool Orchestrator::start() {
   if (!_svc.touch_service.start(_events)) {
     AG_LOGW(TAG, "Failed to start touch service");
   }
-  const SensorProducer::Config sensor_config{.co2_abc_days = _settings.data().co2_abc_days};
+  const SensorProducer::Config sensor_config{
+      .co2_abc_days = settings.co2_abc_days,
+      .tvoc_learning_offset = settings.tvoc_learning_offset,
+      .nox_learning_offset = settings.nox_learning_offset,
+  };
   return _svc.sensor_producer.start(sensor_config);
 }
 
@@ -128,6 +133,10 @@ bool Orchestrator::process_next_event() {
     case EventType::Co2AbcPeriodDone:
       AG_LOGI(TAG, "CO2 ABC period completed: result=%u",
               static_cast<unsigned>(event.co2_abc_result));
+      break;
+    case EventType::TvocNoxLearningOffsetDone:
+      AG_LOGI(TAG, "TVOC/NOx learning offsets completed: result=%u",
+              static_cast<unsigned>(event.tvoc_nox_learning_offset_result));
       break;
     }
   }

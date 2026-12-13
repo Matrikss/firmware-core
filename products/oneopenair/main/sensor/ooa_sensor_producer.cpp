@@ -27,6 +27,14 @@ constexpr uint32_t COMMAND_QUEUE_DEPTH = 4;
 constexpr uint32_t CALIBRATION_CHECK_INTERVAL_MS = 5000;
 constexpr int CALIBRATION_MAX_ATTEMPTS = 12;
 constexpr int MAX_ABC_DAYS = 200;
+constexpr int MIN_LEARNING_HOURS = 1;
+constexpr int MAX_LEARNING_HOURS = 1000;
+
+bool learning_offsets_valid(int tvoc, int nox) {
+  const bool tvoc_valid = tvoc >= MIN_LEARNING_HOURS && tvoc <= MAX_LEARNING_HOURS;
+  const bool nox_valid = nox >= MIN_LEARNING_HOURS && nox <= MAX_LEARNING_HOURS;
+  return tvoc_valid && nox_valid;
+}
 
 } // namespace
 
@@ -47,6 +55,9 @@ bool SensorProducer::start(const Config &config) {
     return true;
   }
   if (config.co2_abc_days < 0 || config.co2_abc_days > MAX_ABC_DAYS) {
+    return false;
+  }
+  if (!learning_offsets_valid(config.tvoc_learning_offset, config.nox_learning_offset)) {
     return false;
   }
   _config = config;
@@ -76,17 +87,44 @@ bool SensorProducer::request_co2_abc_period(int days) {
   return RTOS::queue_send(_commands, &command);
 }
 
+bool SensorProducer::request_tvoc_nox_learning_offsets(int tvoc_learning_offset,
+                                                       int nox_learning_offset) {
+  if (!learning_offsets_valid(tvoc_learning_offset, nox_learning_offset)) {
+    return false;
+  }
+  const Command command{.type = CommandType::SetTvocNoxLearningOffsets,
+                        .tvoc_learning_offset = tvoc_learning_offset,
+                        .nox_learning_offset = nox_learning_offset};
+  return RTOS::queue_send(_commands, &command);
+}
+
 void SensorProducer::task_entry(void *arg) { static_cast<SensorProducer *>(arg)->run(); }
 
 void SensorProducer::run() {
-  handle_command({.type = CommandType::SetCo2AbcPeriod, .days = _config.co2_abc_days});
-  if (_gas && !_gas->start()) {
-    AG_LOGW(TAG, "Failed to start gas sampler");
-    _gas.reset();
-  }
+  apply_startup_settings();
   begin_sampling();
   for (;;) {
     process_next_sample();
+  }
+}
+
+void SensorProducer::apply_startup_settings() {
+  const auto abc_result = set_co2_abc_period_days(_config.co2_abc_days);
+  if (abc_result == Co2AbcPeriodResult::Failed) {
+    AG_LOGW(TAG, "Failed to apply startup CO2 ABC period: %d days", _config.co2_abc_days);
+  } else {
+    AG_LOGI(TAG, "Startup CO2 ABC period: result=%u", static_cast<unsigned>(abc_result));
+  }
+
+  if (!_gas) {
+    return;
+  }
+  const auto learning_result =
+      set_tvoc_nox_learning_offsets(_config.tvoc_learning_offset, _config.nox_learning_offset);
+  if (learning_result == TvocNoxLearningOffsetResult::Failed) {
+    AG_LOGW(TAG, "Failed to apply startup TVOC/NOx learning offsets");
+  } else {
+    AG_LOGI(TAG, "Startup TVOC/NOx learning offsets applied");
   }
 }
 
@@ -132,9 +170,16 @@ void SensorProducer::handle_command(const Command &command) {
     event.co2_abc_result = static_cast<uint8_t>(result);
     break;
   }
+  case CommandType::SetTvocNoxLearningOffsets: {
+    const auto result =
+        set_tvoc_nox_learning_offsets(command.tvoc_learning_offset, command.nox_learning_offset);
+    event.type = EventType::TvocNoxLearningOffsetDone;
+    event.tvoc_nox_learning_offset_result = static_cast<uint8_t>(result);
+    break;
+  }
   }
   if (!RTOS::queue_send(_events, &event, UINT32_MAX)) {
-    AG_LOGW(TAG, "CO2 command result not delivered");
+    AG_LOGW(TAG, "Sensor command result not delivered");
   }
 }
 
@@ -163,8 +208,26 @@ Co2AbcPeriodResult SensorProducer::set_co2_abc_period_days(int days) {
   }
   AG_LOGI(TAG, "Applying CO2 ABC period: %d days", days);
   const int sensor_days = days == 0 ? -1 : days;
-  return _sensors.co2->set_abc_period_days(sensor_days) ? Co2AbcPeriodResult::Success
-                                                        : Co2AbcPeriodResult::Failed;
+  if (!_sensors.co2->set_abc_period_days(sensor_days)) {
+    return Co2AbcPeriodResult::Failed;
+  }
+  return Co2AbcPeriodResult::Success;
+}
+
+TvocNoxLearningOffsetResult SensorProducer::set_tvoc_nox_learning_offsets(int tvoc_learning_offset,
+                                                                          int nox_learning_offset) {
+  if (!_gas) {
+    return TvocNoxLearningOffsetResult::Unsupported;
+  }
+  _gas->stop();
+  _tvoc_index.clear();
+  _tvoc_raw.clear();
+  _nox_index.clear();
+  _nox_raw.clear();
+  if (!_gas->start(tvoc_learning_offset, nox_learning_offset)) {
+    return TvocNoxLearningOffsetResult::Failed;
+  }
+  return TvocNoxLearningOffsetResult::Success;
 }
 
 uint32_t SensorProducer::sample_due() {

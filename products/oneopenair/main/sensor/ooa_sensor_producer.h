@@ -23,11 +23,14 @@
 struct Sensors;
 enum class Co2CalibrationResult : uint8_t;
 enum class Co2AbcPeriodResult : uint8_t;
+enum class TvocNoxLearningOffsetResult : uint8_t;
 
 class SensorProducer {
 public:
   struct Config {
     int co2_abc_days = 8; // Zero disables ABC.
+    int tvoc_learning_offset = GasIndexProcessor::DEFAULT_LEARNING_OFFSET_HOURS;
+    int nox_learning_offset = GasIndexProcessor::DEFAULT_LEARNING_OFFSET_HOURS;
   };
 
   SensorProducer(RtosQueueHandle events, const Sensors &sensors);
@@ -41,6 +44,7 @@ public:
   // Nonblocking. Return true when queued; completion is reported through the event queue.
   bool request_co2_calibration();
   bool request_co2_abc_period(int days); // Zero disables ABC.
+  bool request_tvoc_nox_learning_offsets(int tvoc_learning_offset, int nox_learning_offset);
 
   // Single-task scheduling operations, also used with a simulated clock in host tests.
   void begin_sampling();
@@ -51,17 +55,26 @@ private:
 #ifdef TEST_HOST
   friend class SensorProducerTestAccess;
 #endif
-  enum class CommandType : uint8_t { CalibrateCo2, SetCo2AbcPeriod };
+  enum class CommandType : uint8_t {
+    CalibrateCo2,
+    SetCo2AbcPeriod,
+    SetTvocNoxLearningOffsets,
+  };
   struct Command {
     CommandType type;
     int days = 0;
+    int tvoc_learning_offset = 0;
+    int nox_learning_offset = 0;
   };
 
   static void task_entry(void *arg);
   void run();
+  void apply_startup_settings();
   void handle_command(const Command &command);
   Co2CalibrationResult calibrate_co2();
   Co2AbcPeriodResult set_co2_abc_period_days(int days);
+  TvocNoxLearningOffsetResult set_tvoc_nox_learning_offsets(int tvoc_learning_offset,
+                                                            int nox_learning_offset);
   void sample_co2();
   void sample_pm();
   void sample_temp_hum();

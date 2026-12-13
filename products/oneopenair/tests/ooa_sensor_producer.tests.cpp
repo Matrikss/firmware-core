@@ -11,6 +11,7 @@
 
 #include <limits>
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -37,6 +38,28 @@ public:
   }
 
   static void run(SensorProducer &producer) { producer.run(); }
+
+  static void apply_startup_settings(SensorProducer &producer) {
+    producer.apply_startup_settings();
+  }
+
+  static const SensorProducer::Config &config(const SensorProducer &producer) {
+    return producer._config;
+  }
+
+  static std::pair<int, int> receive_learning_command(SensorProducer &producer) {
+    SensorProducer::Command command{};
+    REQUIRE(RTOS::queue_receive(producer._commands, &command, 0));
+    REQUIRE(command.type == SensorProducer::CommandType::SetTvocNoxLearningOffsets);
+    return {command.tvoc_learning_offset, command.nox_learning_offset};
+  }
+
+  static void attach_gas_task(GasSampler &sampler) {
+    REQUIRE(sampler._stopped.create());
+    sampler._task = &sampler;
+  }
+
+  static void run_gas_worker(GasSampler &sampler) { GasSampler::task_entry(&sampler); }
 
   static void enqueue_gas(GasSampler &sampler, const GasSample &sample) {
     REQUIRE(RTOS::queue_send(sampler._samples, &sample));
@@ -125,7 +148,17 @@ public:
 class FakeGas final : public TVOCNOxSensor {
 public:
   bool init() override { return true; }
-  bool start_conditioning() override { return conditioning_ok; }
+  bool start_conditioning() override {
+    ++conditioning_calls;
+    return conditioning_ok;
+  }
+  bool stop_measurement() override {
+    ++heater_stops;
+    if (on_stop) {
+      on_stop();
+    }
+    return true;
+  }
   bool read(TVOCNOxData &out) override {
     ++reads;
     out.tvoc_raw = tvoc_raw;
@@ -137,6 +170,9 @@ public:
   int tvoc_raw = 12345;
   int nox_raw = 23456;
   unsigned reads = 0;
+  unsigned conditioning_calls = 0;
+  unsigned heater_stops = 0;
+  std::function<void()> on_stop;
   bool read_ok = true;
   bool conditioning_ok = true;
 };
@@ -354,6 +390,8 @@ TEST_CASE_METHOD(EventQueueFixture, "Sensor startup applies restored ABC before 
   REQUIRE(writer.update(SettingsSource::Local, previous) == SettingsUpdateResult::Applied);
   SettingsData saved;
   saved.co2_abc_days = GENERATE(0, 8, 200);
+  saved.tvoc_learning_offset = 24;
+  saved.nox_learning_offset = 48;
   REQUIRE(writer.update(SettingsSource::Local, saved) == SettingsUpdateResult::Applied);
   Settings settings(store);
   REQUIRE(settings.load() == ConfigStoreResult::OK);
@@ -371,6 +409,9 @@ TEST_CASE_METHOD(EventQueueFixture, "Sensor startup applies restored ABC before 
   Orchestrator orchestrator(events, {producer, touch, leds, display, watchdog}, settings);
   // Host task creation fails; run the configured worker synchronously up to its first read.
   CHECK_FALSE(orchestrator.start());
+  const auto &startup_config = SensorProducerTestAccess::config(producer);
+  CHECK(startup_config.tvoc_learning_offset == 24);
+  CHECK(startup_config.nox_learning_offset == 48);
   CHECK(co2.abc_periods.empty());
   SensorProducerTestAccess::attach_worker(producer);
   struct FirstRead {};
@@ -381,7 +422,8 @@ TEST_CASE_METHOD(EventQueueFixture, "Sensor startup applies restored ABC before 
   CHECK_THROWS_AS(SensorProducerTestAccess::run(producer), FirstRead);
   co2.on_read = {};
   CHECK(co2.reads == 1);
-  REQUIRE(orchestrator.process_next_event());
+  Event event{};
+  CHECK_FALSE(RTOS::queue_receive(events, &event, 0));
 
   auto updated = settings.data();
   updated.co2_abc_days = 1;
@@ -396,6 +438,41 @@ TEST_CASE_METHOD(EventQueueFixture, "Sensor startup applies restored ABC before 
   producer.process_next_sample();
   REQUIRE(orchestrator.process_next_event());
   CHECK(feeds == 2);
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "Startup settings do not publish command completion events",
+                 "[oneopenair][sensor_producer][startup]") {
+  FakeCO2 co2;
+  FakeGas gas;
+  SECTION("ABC accepted") {}
+  SECTION("ABC rejected") { co2.abc_accepted = false; }
+  SECTION("ABC unsupported") { co2.abc_supported = false; }
+  Sensors sensors{.co2 = &co2, .tvoc_nox = &gas};
+  SensorProducer producer(events, sensors);
+  const SensorProducer::Config config{
+      .co2_abc_days = 8,
+      .tvoc_learning_offset = 24,
+      .nox_learning_offset = 48,
+  };
+  CHECK_FALSE(producer.start(config)); // Host tasks are stepped synchronously.
+  SensorProducerTestAccess::attach_worker(producer);
+  SensorProducerTestAccess::apply_startup_settings(producer);
+  if (co2.abc_supported) {
+    CHECK(co2.abc_periods == std::vector<int>{8});
+  } else {
+    CHECK(co2.abc_periods.empty());
+  }
+  Event event{};
+  CHECK_FALSE(RTOS::queue_receive(events, &event, 0));
+
+  REQUIRE(producer.request_tvoc_nox_learning_offsets(48, 72));
+  producer.process_next_sample();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::TvocNoxLearningOffsetDone);
+  const auto result =
+      static_cast<TvocNoxLearningOffsetResult>(event.tvoc_nox_learning_offset_result);
+  CHECK(result == TvocNoxLearningOffsetResult::Failed); // Native RTOS cannot start the gas task.
+  CHECK_FALSE(RTOS::queue_receive(events, &event, 0));
 }
 
 TEST_CASE("Sensor producer releases its command queue when startup fails",
@@ -424,6 +501,10 @@ TEST_CASE("Sensor producer releases its command queue when startup fails",
     CHECK(rtos.attempts == 0);
     CHECK_FALSE(producer.start({.co2_abc_days = -1}));
     CHECK_FALSE(producer.start({.co2_abc_days = 201}));
+    CHECK_FALSE(producer.start({.tvoc_learning_offset = 0}));
+    CHECK_FALSE(producer.start({.tvoc_learning_offset = 1001}));
+    CHECK_FALSE(producer.start({.nox_learning_offset = 0}));
+    CHECK_FALSE(producer.start({.nox_learning_offset = 1001}));
     CHECK(rtos.attempts == 0);
     CHECK_FALSE(producer.start({}));
     CHECK(rtos.attempts == 1);
@@ -468,14 +549,14 @@ TEST_CASE("Gas sampler allocates on start and releases its queue on startup fail
   {
     GasSampler sampler(gas);
     CHECK(rtos.attempts == 0);
-    CHECK_FALSE(sampler.start());
+    CHECK_FALSE(sampler.start(12, 12));
     CHECK(rtos.attempts == 1);
     CHECK(rtos.releases == 0);
 
     // The host RTOS can allocate the queue but has no valid RTOS mutex.
     rtos.fail_queue = false;
-    CHECK_FALSE(sampler.start());
-    CHECK_FALSE(sampler.start());
+    CHECK_FALSE(sampler.start(12, 12));
+    CHECK_FALSE(sampler.start(12, 12));
     CHECK(rtos.attempts == 3);
     CHECK(rtos.releases == 2);
     GasSample sample{};
@@ -483,6 +564,252 @@ TEST_CASE("Gas sampler allocates on start and releases its queue on startup fail
     CHECK(gas.reads == 0);
   }
   CHECK(rtos.releases == 2);
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "Gas learning requests validate and retain both queued offsets",
+                 "[oneopenair][sensor_producer][gas_learning]") {
+  Sensors sensors{};
+  SensorProducer producer(events, sensors);
+  CHECK_FALSE(producer.request_tvoc_nox_learning_offsets(12, 12));
+  SensorProducerTestAccess::attach_worker(producer);
+  for (int invalid : {0, 1001}) {
+    CHECK_FALSE(producer.request_tvoc_nox_learning_offsets(invalid, 12));
+    CHECK_FALSE(producer.request_tvoc_nox_learning_offsets(12, invalid));
+  }
+  const std::vector<std::pair<int, int>> offsets{{1, 1000}, {24, 48}, {1000, 1}, {12, 12}};
+  for (const auto &[voc, nox] : offsets) {
+    REQUIRE(producer.request_tvoc_nox_learning_offsets(voc, nox));
+  }
+  CHECK_FALSE(producer.request_tvoc_nox_learning_offsets(72, 96));
+  for (const auto &expected : offsets) {
+    CHECK(SensorProducerTestAccess::receive_learning_command(producer) == expected);
+  }
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "Gas learning reports unsupported when the sensor is absent",
+                 "[oneopenair][sensor_producer][gas_learning]") {
+  Sensors sensors{};
+  SensorProducer producer(events, sensors);
+  SensorProducerTestAccess::attach_worker(producer);
+  REQUIRE(producer.request_tvoc_nox_learning_offsets(24, 48));
+  producer.process_next_sample();
+  Event event{};
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::TvocNoxLearningOffsetDone);
+  const auto result =
+      static_cast<TvocNoxLearningOffsetResult>(event.tvoc_nox_learning_offset_result);
+  CHECK(result == TvocNoxLearningOffsetResult::Unsupported);
+}
+
+TEST_CASE("Gas stop completes worker access before shutting down the heater",
+          "[oneopenair][sensor_producer][gas_learning]") {
+  class StoppingRtos final : public ClockedRtos {
+  public:
+    StoppingRtos() { RTOS::set_instance(this); }
+    ~StoppingRtos() override { RTOS::set_instance(nullptr); }
+    void task_notify_send_impl(RtosTaskHandle task, uint32_t) override {
+      REQUIRE(task == sampler);
+      ++task_notifications;
+      SensorProducerTestAccess::run_gas_worker(*sampler);
+      worker_finished = true;
+    }
+    bool task_notify_wait_impl(uint32_t *, uint32_t timeout_ms) override {
+      last_timeout_ms = timeout_ms;
+      return true;
+    }
+    GasSampler *sampler = nullptr;
+    bool worker_finished = false;
+  } rtos;
+  FakeGas gas;
+  Sensors sensors{.tvoc_nox = &gas};
+  SensorProducer producer(nullptr, sensors);
+  auto &sampler = SensorProducerTestAccess::attach_gas_worker(producer);
+  REQUIRE(sampler.begin_sampling(24, 48));
+  SensorProducerTestAccess::attach_gas_task(sampler);
+  rtos.sampler = &sampler;
+  gas.on_stop = [&] { CHECK(rtos.worker_finished); };
+  unsigned expected_reads = 0;
+  SECTION("Stop during conditioning wakes the wait immediately") {}
+  SECTION("The last due read finishes before stop returns") {
+    rtos.now_ms = 10000;
+    expected_reads = 1;
+  }
+
+  sampler.stop();
+  CHECK(rtos.worker_finished);
+  CHECK(rtos.task_notifications == 1);
+  const auto expected_wait_ms = expected_reads == 0 ? 10000 : 1000;
+  CHECK(rtos.last_timeout_ms == expected_wait_ms);
+  CHECK(gas.reads == expected_reads);
+  CHECK(gas.heater_stops == 1);
+  GasSample sample{};
+  CHECK_FALSE(sampler.receive(sample, 0));
+  CHECK(sampler.sample_due() == 1000);
+  CHECK(gas.reads == expected_reads);
+  sampler.stop();
+  CHECK(rtos.task_notifications == 1);
+  CHECK(gas.heater_stops == 1);
+}
+
+TEST_CASE_METHOD(EventQueueFixture,
+                 "Gas restart discards queued readings and starts a new blackout",
+                 "[oneopenair][sensor_producer][gas_learning]") {
+  FakeGas gas;
+  Sensors sensors{.tvoc_nox = &gas};
+  SensorProducer producer(events, sensors);
+  auto &sampler = SensorProducerTestAccess::attach_gas_worker(producer);
+  const int voc_hours = GENERATE(1, 1000);
+  const int nox_hours = voc_hours == 1 ? 1000 : 1;
+  REQUIRE(sampler.begin_sampling(voc_hours, nox_hours));
+  GasIndexProcessor expected;
+  GasIndexProcessor defaults;
+  REQUIRE(expected.configure(1000, voc_hours, nox_hours));
+  REQUIRE(defaults.configure(1000));
+  unsigned mismatches = 0;
+  bool voc_differs_from_default = false;
+  bool nox_differs_from_default = false;
+  GasSample sample{};
+  // Continue past NOx's initial 4.75-hour learning phase.
+  constexpr unsigned LEARNING_SAMPLES = 22000;
+  for (unsigned tick = 0; tick < LEARNING_SAMPLES; ++tick) {
+    rtos.now_ms = 10000 + tick * 1000;
+    gas.tvoc_raw = 22000 + (tick / 300 % 2) * 800;
+    gas.nox_raw = 17000 + (tick / 500 % 2) * 3000;
+    sampler.sample_due();
+    REQUIRE(sampler.receive(sample, 0));
+    const TVOCNOxData raw{.tvoc_raw = gas.tvoc_raw, .nox_raw = gas.nox_raw};
+    const auto configured = expected.process(raw);
+    const auto untuned = defaults.process(raw);
+    if (sample.data.tvoc_index != configured.tvoc_index ||
+        sample.data.nox_index != configured.nox_index) {
+      ++mismatches;
+    }
+    voc_differs_from_default |= sample.data.tvoc_index != untuned.tvoc_index;
+    nox_differs_from_default |= sample.data.nox_index != untuned.nox_index;
+  }
+  CHECK(mismatches == 0);
+  CHECK(voc_differs_from_default);
+  CHECK(nox_differs_from_default);
+
+  const GasSample pending{rtos.now_ms, {.tvoc_index = 100, .nox_index = 5}};
+  SensorProducerTestAccess::enqueue_gas(sampler, pending);
+  sampler.stop();
+  CHECK_FALSE(sampler.receive(sample, 0));
+  SensorProducerTestAccess::attach_gas_worker(producer);
+  REQUIRE(sampler.begin_sampling(48, 72));
+  CHECK(gas.conditioning_calls == 2);
+  rtos.now_ms += 9999;
+  CHECK(sampler.sample_due() == 1);
+  CHECK(gas.reads == LEARNING_SAMPLES);
+  ++rtos.now_ms;
+  sampler.sample_due();
+  REQUIRE(sampler.receive(sample, 0));
+  CHECK(sample.data.tvoc_raw == gas.tvoc_raw);
+  CHECK(sample.data.nox_raw == gas.nox_raw);
+  CHECK_FALSE(sample.data.is_tvoc_index_valid());
+  CHECK_FALSE(sample.data.is_nox_index_valid());
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "Failed gas conditioning can be retried while stopped",
+                 "[oneopenair][sensor_producer][gas_learning]") {
+  FakeGas gas;
+  Sensors sensors{.tvoc_nox = &gas};
+  SensorProducer producer(events, sensors);
+  auto &sampler = SensorProducerTestAccess::attach_gas_worker(producer);
+  CHECK_FALSE(sampler.begin_sampling(0, 12));
+  CHECK_FALSE(sampler.begin_sampling(12, 1001));
+  CHECK(gas.conditioning_calls == 0);
+  gas.conditioning_ok = false;
+  CHECK_FALSE(sampler.begin_sampling(24, 48));
+  CHECK(gas.conditioning_calls == 1);
+  sampler.stop();
+  CHECK(sampler.sample_due() == 1000);
+  CHECK(gas.reads == 0);
+
+  gas.conditioning_ok = true;
+  SensorProducerTestAccess::attach_gas_worker(producer);
+  REQUIRE(sampler.begin_sampling(24, 48));
+  CHECK(gas.conditioning_calls == 2);
+  rtos.now_ms = 10000;
+  sampler.sample_due();
+  GasSample sample{};
+  REQUIRE(sampler.receive(sample, 0));
+  CHECK(sample.data.tvoc_raw == gas.tvoc_raw);
+  CHECK_FALSE(sample.data.is_tvoc_index_valid());
+}
+
+TEST_CASE_METHOD(EventQueueFixture,
+                 "Failed gas restart clears averages and remains available for retry",
+                 "[oneopenair][sensor_producer][gas_learning]") {
+  RTOS::queue_delete(events);
+  events = RTOS::queue_create(4, sizeof(Event));
+  REQUIRE(events);
+  FakeGas gas;
+  FakeCO2 co2;
+  Sensors sensors{.co2 = &co2, .tvoc_nox = &gas};
+  SensorProducer producer(events, sensors);
+  SensorProducerTestAccess::attach_worker(producer);
+  auto &sampler = SensorProducerTestAccess::attach_gas_worker(producer);
+  SensorProducerTestAccess::attach_gas_task(sampler);
+  producer.begin_sampling();
+  rtos.now_ms = 1000;
+  const GasSample previous{
+      .sampled_at_ms = 1000,
+      .data = {.tvoc_index = 100, .tvoc_raw = 20000, .nox_index = 5, .nox_raw = 18000},
+  };
+  SensorProducerTestAccess::enqueue_gas(sampler, previous);
+  producer.sample_due();
+  Event event{};
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.sensor_data.type == SensorType::Gas);
+  CHECK(event.sensor_data.gas.tvoc_index == 100);
+  const GasSample pending{1000, {.tvoc_index = 200, .tvoc_raw = 30000}};
+  SensorProducerTestAccess::enqueue_gas(sampler, pending);
+
+  REQUIRE(producer.request_tvoc_nox_learning_offsets(24, 48));
+  producer.process_next_sample();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::TvocNoxLearningOffsetDone);
+  const auto result =
+      static_cast<TvocNoxLearningOffsetResult>(event.tvoc_nox_learning_offset_result);
+  CHECK(result == TvocNoxLearningOffsetResult::Failed); // Native RTOS cannot start the gas task.
+  CHECK(rtos.task_notifications == 1);
+  CHECK(gas.heater_stops == 1);
+  GasSample sample{};
+  CHECK_FALSE(sampler.receive(sample, 0));
+
+  rtos.now_ms = 4000;
+  producer.sample_due();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.sensor_data.type == SensorType::CO2);
+  CHECK(event.sensor_data.co2.co2 == co2.ppm);
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.sensor_data.type == SensorType::Gas);
+  CHECK_FALSE(event.sensor_data.gas.is_tvoc_raw_valid());
+  CHECK_FALSE(event.sensor_data.gas.is_nox_raw_valid());
+  CHECK_FALSE(event.sensor_data.gas.is_tvoc_index_valid());
+  CHECK_FALSE(event.sensor_data.gas.is_nox_index_valid());
+
+  REQUIRE(producer.request_tvoc_nox_learning_offsets(48, 72));
+  producer.process_next_sample();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::TvocNoxLearningOffsetDone);
+  const auto retry_result =
+      static_cast<TvocNoxLearningOffsetResult>(event.tvoc_nox_learning_offset_result);
+  CHECK(retry_result == TvocNoxLearningOffsetResult::Failed);
+  SensorProducerTestAccess::attach_gas_worker(producer);
+  REQUIRE(sampler.begin_sampling(48, 72));
+  rtos.now_ms = 14000;
+  sampler.sample_due();
+  producer.sample_due();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.sensor_data.type == SensorType::CO2);
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.sensor_data.type == SensorType::Gas);
+  CHECK(event.sensor_data.gas.tvoc_raw == gas.tvoc_raw);
+  CHECK(event.sensor_data.gas.nox_raw == gas.nox_raw);
+  CHECK_FALSE(event.sensor_data.gas.is_tvoc_index_valid());
+  CHECK_FALSE(event.sensor_data.gas.is_nox_index_valid());
 }
 
 TEST_CASE_METHOD(EventQueueFixture, "Each sensor publishes its own reading when due",
