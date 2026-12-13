@@ -210,6 +210,24 @@ its own algorithm and remains available during its index’s initial blackout.
 Both `SensorManager` and callers with a dedicated acquisition task can use
 the processor. [Gas-index processor](services/gas_index_processor.h)
 
+`GasIndexProcessor::configure()` accepts separate VOC and NOx learning offsets.
+Successful configuration reinitializes both algorithms, including their
+initial blackout. Invalid intervals or offsets return `false` before changing
+either algorithm.
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `tvoc_learning_offset` | 12 | VOC offset learning time in hours, 1–1000 |
+| `nox_learning_offset` | 12 | NOx offset learning time in hours, 1–1000 |
+
+After configuration, `set_learning_offsets()` validates both values before
+applying changed offsets through the Sensirion tuning API; unchanged values
+are left alone. These operations affect the software algorithms only. The
+caller owns sensor conditioning, acquisition timing, and exclusive access to
+the processor while configuring or processing readings.
+
+For callers using `SensorManager`:
+
 - `configure_tvoc_nox_index(sampling_interval_ms)` — initialises the VOC
   and NOx algorithm instances. Accepts `1000` or `10000` ms only.
 - `set_tvoc_nox_compensation(temperature_c, humidity_pct)` — forwards
