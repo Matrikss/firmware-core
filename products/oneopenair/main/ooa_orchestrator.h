@@ -51,7 +51,7 @@ private:
   void handle_touch(const TouchEvent &touch);
   void update_display(ui_model::Redraw redraw = ui_model::Redraw::None);
 
-  Measures _readings{};
+  Measures _raw_readings{};
   UIManager _ui_manager;
   RtosQueueHandle _events;
   Services _svc;

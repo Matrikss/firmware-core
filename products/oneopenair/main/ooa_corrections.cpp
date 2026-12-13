@@ -60,3 +60,11 @@ bool resolve_measurement_corrections(const CorrectionSettings &settings,
   out = resolved;
   return true;
 }
+
+Measures apply_corrections(const Measures &raw, const CorrectionSettings &settings) {
+  Measures corrected = raw;
+  corrected.pm_a.pm_25 = apply_pm25_correction(raw.pm_a, raw.temp_hum_a, settings.pm25.correction);
+  corrected.temp_hum_a = apply_temp_hum_corrections(raw.temp_hum_a, settings.temperature.correction,
+                                                    settings.humidity.correction);
+  return corrected;
+}

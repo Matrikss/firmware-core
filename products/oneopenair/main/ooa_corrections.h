@@ -42,4 +42,7 @@ bool resolve_linear_correction(const LinearCorrectionSettings &settings, LinearC
 bool resolve_measurement_corrections(const CorrectionSettings &settings,
                                      MeasurementCorrections &out);
 
+// Derive Indoor measurements on demand from raw readings and resolved settings.
+Measures apply_corrections(const Measures &raw, const CorrectionSettings &settings);
+
 #endif // OOA_CORRECTIONS_H
