@@ -8428,8 +8428,10 @@ TEST_CASE("init(Button, display_painted + snapshot): backward-compatible with bu
   snapshot.pm25_ugm3 = 12.5f;
   snapshot.temperature_c = 21.0f;
   snapshot.humidity_pct = 55.0f;
-  snapshot.tvoc_index = 100;
-  snapshot.nox_index = 25;
+  snapshot.tvoc_index = GENERATE(MeasuresInvalid::TVOC, 100);
+  snapshot.nox_index = GENERATE(MeasuresInvalid::NOX, 25);
+  snapshot.tvoc_raw = 21000;
+  snapshot.nox_raw = 22000;
   snapshot.pressure_hpa = 1013.25f;
   snapshot.altitude_m = 110.0f;
 
@@ -8449,11 +8451,17 @@ TEST_CASE("init(Button, display_painted + snapshot): backward-compatible with bu
   CHECK(A::corrected_measures(orch).pm_a.pm_25 == 12.5f);
   CHECK(A::corrected_measures(orch).temp_hum_a.temperature == 21.0f);
   CHECK(A::corrected_measures(orch).temp_hum_a.humidity == 55.0f);
-  CHECK(A::corrected_measures(orch).tvoc_nox.tvoc_index == 100);
-  CHECK(A::corrected_measures(orch).tvoc_nox.nox_index == 25);
+  CHECK(A::corrected_measures(orch).tvoc_nox.tvoc_index == snapshot.tvoc_index);
+  CHECK(A::corrected_measures(orch).tvoc_nox.nox_index == snapshot.nox_index);
+  CHECK(A::corrected_measures(orch).tvoc_nox.tvoc_raw == 21000);
+  CHECK(A::corrected_measures(orch).tvoc_nox.nox_raw == 22000);
   CHECK(A::corrected_measures(orch).pressure.pressure == 1013.25f);
   CHECK(A::corrected_measures(orch).pressure.altitude == 110.0f);
   CHECK_FALSE(A::raw_measures(orch).co2.is_valid());
+
+  // Retained presentation readings never become BLE or stored measurements.
+  CHECK_FALSE(A::raw_measures(orch).tvoc_nox.is_tvoc_raw_valid());
+  CHECK_FALSE(A::raw_measures(orch).tvoc_nox.is_nox_raw_valid());
 
   // Snackbar armed
   CHECK(A::snackbar_refresh_deadline_ms(orch) != 0);

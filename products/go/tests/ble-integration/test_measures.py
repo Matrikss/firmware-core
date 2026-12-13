@@ -30,17 +30,38 @@ async def measures_payload(
     ago_client: BleakClient,
     ago_notify_timeout: float,
 ) -> bytes:
-    """Subscribe to Measures, wait for one notification, unsubscribe."""
-    collector = NotificationCollector()
+    """Request a live reading while Idle, or await the tracking cadence."""
+    collector = NotificationCollector("Measures")
     await ago_client.start_notify(proto.CHAR_MEASURES_UUID, collector.callback)
-    data = await collector.wait_for(timeout=ago_notify_timeout)
-    await ago_client.stop_notify(proto.CHAR_MEASURES_UUID)
-    return data
+    try:
+        status = proto.decode_cbor(bytes(await ago_client.read_gatt_char(proto.CHAR_STATUS_UUID)))
+        if status["trk"] == proto.TRACKING_STATES["idle"]:
+            config = NotificationCollector("Config")
+            await ago_client.start_notify(proto.CHAR_CONFIG_UUID, config.callback)
+            try:
+                await ago_client.write_gatt_char(
+                    proto.CHAR_CONFIG_UUID, proto.encode_command("refresh"), response=True,
+                )
+                result = proto.decode_cbor(await config.wait_for(ago_notify_timeout))
+                assert result == {"type": "cmd_result", "cmd": "refresh", "ok": True}, result
+            finally:
+                await ago_client.stop_notify(proto.CHAR_CONFIG_UUID)
+        # Measures may already be queued before the refresh acknowledgement arrives.
+        return await collector.wait_for(timeout=ago_notify_timeout)
+    finally:
+        await ago_client.stop_notify(proto.CHAR_MEASURES_UUID)
 
 
 # ---------------------------------------------------------------------------
 # Tests — Read access
 # ---------------------------------------------------------------------------
+
+def _assert_raw_gas_fields(payload: dict) -> None:
+    # Raw signals are optional independently of their indices; live zero is valid.
+    for key in ("tvocr", "noxr"):
+        if key in payload:
+            assert type(payload[key]) is int and 0 <= payload[key] <= 65535, payload
+
 
 class TestMeasuresRead:
     """Verify the Measures characteristic is readable and returns valid CBOR."""
@@ -66,6 +87,9 @@ class TestMeasuresRead:
         unknown = set(payload.keys()) - proto.MEASURES_ALL_KEYS
         assert not unknown, f"Unknown keys in read payload: {unknown}"
 
+    def test_read_raw_gas_fields(self, measures_read_payload: bytes):
+        _assert_raw_gas_fields(proto.decode_cbor(measures_read_payload))
+
 
 # ---------------------------------------------------------------------------
 # Tests — Notify access
@@ -77,9 +101,8 @@ class TestMeasures:
     def test_receives_notification(self, measures_payload: bytes):
         """At least one Measures notification must arrive within the timeout.
 
-        The device sends notifications on each SensorDataReady event while
-        connected.  The measurement interval is typically 10-60 s depending
-        on settings, so we wait up to the configured timeout (in fixture).
+        The fixture requests refresh while Idle. Recording and Paused use
+        their scheduled measurements, with the configured response timeout.
         """
         assert len(measures_payload) > 0, "Received empty notification"
 
@@ -115,6 +138,9 @@ class TestMeasures:
                 f"Measures['{key}']: expected {expected_types}, "
                 f"got {type(value).__name__} = {value!r}"
             )
+
+    def test_raw_gas_fields(self, measures_payload: bytes):
+        _assert_raw_gas_fields(proto.decode_cbor(measures_payload))
 
     def test_gps_field_grouping(self, measures_payload: bytes):
         """GPS fields must follow the grouping rules from the protocol spec.

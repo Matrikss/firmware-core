@@ -359,13 +359,13 @@ contains the full snapshot.
 
 | Characteristic | Typical Size | Max/Limit | Transport |
 |---|---:|---:|---|
-| Measures | ~120 B | ~135 B | One notification when MTU is at least 138 |
+| Measures | ~143 B with all sensor and GPS fields | <180 B | One notification when MTU is at least 185 |
 | Status Read | Varies | ≤256 B | Read; notifications carry small deltas |
 | Status Tracking Notify | 42–46 B while active | 46 B | One notification carrying `tracking`, `session`, `trk`, `stop`, and `rem_min` |
 | Config Read | — | <512 B | Read-Long / Read Blob |
 | Config Notify | — | <180 B | One notification when MTU is at least 185 |
-| History control | ~40 B; larger for lists | Up to 253 B for a route list page | One notification per response; request MTU 512 |
-| History data | 159 B (4 measurements), 227 B (4 route points) | 227 B | Up to four records on Start, one on Fill; see §12 for MTU requirements |
+| History control | ~40 B; larger for lists | Up to 258 B for a route list page | One notification per response; request MTU 512 |
+| History data | 175 B (4 measurements), 243 B (4 route points) | 243 B | Up to four records on Start, one on Fill; see §12 for MTU requirements |
 | OTA data | — | `MTU - 3` (509 B at MTU 512) | Sequential Write Without Response |
 
 ---
@@ -401,9 +401,10 @@ While Idle, a connected client can request an additional live reading with
 [Refresh](#refresh-live-readings). The request leaves the regular measurement
 schedule unchanged.
 
-Measures contain the device's raw sensor values. The correction settings in the
-Config characteristic do not alter Measures reads or notifications; clients may
-apply those settings locally or use their own correction policy.
+Measures contain sensor readings before user corrections. The correction
+settings in the Config characteristic do not alter Measures reads or
+notifications; clients may apply those settings locally or use their own
+correction policy.
 
 Temperature and humidity custom correction is `scale * raw + intercept`. PM
 custom preserves exact raw zero; otherwise it computes
@@ -421,8 +422,10 @@ CBOR map. All keys are optional except `"ts"`.
 | `"pm25"` | float32 | ug/m3 | PM 2.5 |
 | `"pm10"` | float32 | ug/m3 | PM 10 |
 | `"co2"` | uint | ppm | CO2 concentration |
-| `"tvoc"` | uint | index | TVOC index (zero is accepted during startup) |
-| `"nox"` | uint | index | NOx index (zero is accepted during startup) |
+| `"tvoc"` | uint | index | TVOC index (zero is accepted) |
+| `"nox"` | uint | index | NOx index (zero is accepted) |
+| `"tvocr"` | uint | ticks | Raw SGP41 VOC signal |
+| `"noxr"` | uint | ticks | Raw SGP41 NOx signal |
 | `"pres"` | float32 | hPa | Atmospheric pressure |
 | `"lat"` | float64 | degrees | GPS latitude |
 | `"lon"` | float64 | degrees | GPS longitude |
@@ -430,6 +433,10 @@ CBOR map. All keys are optional except `"ts"`.
 | `"fix"` | uint | enum | GPS fix type: 0=none, 2=2D, 3=3D |
 | `"sat"` | uint | count | Satellite count |
 | `"ts"` | uint | unix seconds | Measurement timestamp (**always present**) |
+
+Raw gas readings (`"tvocr"`, `"noxr"`) may be available while their corresponding
+indices are unavailable. Raw readings are sensor ticks and use a different
+scale from indices.
 
 ### GPS Field Rules
 
@@ -453,6 +460,7 @@ When GPS is included:
   "t": 23.5, "h": 45.2,
   "pm1": 5.0, "pm25": 8.3, "pm10": 12.1,
   "co2": 450, "tvoc": 120, "nox": 5,
+  "tvocr": 25000, "noxr": 18000,
   "pres": 1013.2,
   "lat": 47.376887, "lon": 8.541694, "alt": 408.0,
   "fix": 3, "sat": 12,
@@ -467,12 +475,22 @@ When GPS is included:
   "t": 23.5, "h": 45.2,
   "pm1": 5.0, "pm25": 8.3, "pm10": 12.1,
   "tvoc": 120, "nox": 5,
+  "tvocr": 25000, "noxr": 18000,
   "pres": 1013.2,
   "ts": 1711234567
 }
 ```
 
 GPS keys absent (no valid fix in this example). `"co2"` key absent (sensor not ready).
+
+**Gas raw readings available, indices unavailable:**
+
+```json
+{"tvocr": 21000, "noxr": 22000, "ts": 1711234567}
+```
+
+This example omits all other unavailable fields. The client treats both gas
+indices as unavailable.
 
 ---
 
@@ -1226,12 +1244,21 @@ Config notifications always contain a `"type"` key. Use it to dispatch:
 **Direction**: Bidirectional
 
 Download routes and measurement logs using CBOR control messages and packed
-binary records. All operations require authentication. Readings are raw;
-clients may apply Config corrections locally.
+binary records. All operations require authentication. Readings are exported
+before user corrections; clients may apply Config corrections locally.
+
+Both binary layouts contain separate TVOC/NOx index and raw fields.
+The raw fields are unsigned 16-bit values; zero means unavailable in History,
+including a literal raw zero. Treat `65535` as a valid raw value.
 
 Omit `kind` for routes; use `"kind":"measurements"` on `list`, `start`, and
 `delete` for logs. No other `kind` is supported. Keep the kind with each ID:
 routes and logs have separate IDs and record layouts.
+
+List and `started` responses include top-level `ver:2` for both datasets,
+including empty lists. This version describes the exported binary layout for
+all records in that dataset, not the stored file format. Individual session
+and log entries do not carry a version.
 
 Only one download can be active. A `start` that passes authentication and busy
 checks replaces the previous download, even if opening the requested file fails.
@@ -1378,6 +1405,7 @@ with pagination metadata. Collect pages until `"pg" == "tpg"`.
 ```json
 {
   "type": "sessions",
+  "ver": 2,
   "sessions": [
     {"id": 10001, "pts": 150, "ts": 1737000000, "name": "Morning walk"},
     {"id": 10002, "pts": 300, "ts": 1737100000},
@@ -1398,6 +1426,7 @@ with pagination metadata. Collect pages until `"pg" == "tpg"`.
 | `"pg"` | uint | Current page number (1-based) |
 | `"tpg"` | uint | Total number of pages |
 | `"cnt"` | uint | Total number of sessions across all pages |
+| `"ver"` | uint | Top-level route export format version; currently 2 |
 
 Sessions are paginated in groups of 3 per notification. There is no hard
 cap on the total number of sessions — all sessions stored on the device
@@ -1414,10 +1443,10 @@ Sent in response to `{"op":"list","kind":"measurements","after":0}`:
 
 ```json
 {
-  "type":"list", "kind":"measurements", "next":42,
+  "type":"list", "kind":"measurements", "ver":2, "next":42,
   "logs":[{
     "session":42, "count":300,
-    "first_ts":0, "last_ts":1790000000, "version":1
+    "first_ts":0, "last_ts":1790000000
   }]
 }
 ```
@@ -1432,7 +1461,7 @@ identifiers of previously deleted logs may then be reused.
 | `session` | uint32 | File sequence for `start` and `delete`; retained across deletion and Clear Data |
 | `count` | uint | Records when listed; use `started.total` for downloads |
 | `first_ts`, `last_ts` | int | First and last record's UTC Unix seconds; 0 means unknown |
-| `version` | uint | Measurement format version; currently 1 |
+| `ver` | uint | Top-level measurement export format version; currently 2 |
 | `next` | uint32 | Cursor for the next request; 0 marks the end |
 
 #### Download Started
@@ -1441,22 +1470,22 @@ Sent at the beginning of a `start` operation, before binary data streaming
 begins.
 
 ```json
-{"type": "started", "session": 10042, "total": 300, "pt_size": 56}
+{"type": "started", "session": 10042, "total": 300, "pt_size": 60, "ver": 2}
 ```
 
 For a measurement log:
 
 ```json
-{"type":"started","session":42,"total":300,"pt_size":39,"kind":"measurements","version":1}
+{"type":"started","session":42,"total":300,"pt_size":43,"kind":"measurements","ver":2}
 ```
 
 | Field | Type | Description |
 |---|---|---|
 | `"session"` | uint | Route session ID or measurement file sequence |
 | `"total"` | uint | Fixed number of records in this export |
-| `"pt_size"` | uint | Bytes per record: 56 for routes, 39 for measurement version 1 |
+| `"pt_size"` | uint | Bytes per record: 60 for routes, 43 for measurement logs |
 | `"kind"` | text | `"measurements"` for measurement logs; absent for routes |
-| `"version"` | uint | 1 for measurement logs; absent for routes |
+| `"ver"` | uint | Export format version; currently 2 for either dataset |
 
 Validate the format before decoding; send `end` if unsupported. Use the
 [route layout](#appendix-routepointwire-binary-format) or
@@ -1482,9 +1511,9 @@ Binary layout:
 | 1 | 2 | uint16_le | Index of the first point in this chunk |
 | 3 | N × pt_size | bytes | Packed records using the layout from `started` |
 
-Initial downloads send up to four records per notification: at most 227 bytes
-for routes or 159 bytes for measurement logs, including the three-byte header.
-Fill responses send one record per notification (59 or 42 bytes respectively).
+Initial downloads send up to four records per notification: at most 243 bytes
+for routes or 175 bytes for measurement logs, including the three-byte header.
+Fill responses send one record per notification (63 or 46 bytes respectively).
 Derive the record count from `(notification_length - 3) / pt_size`; reject
 payloads that are not an exact multiple.
 
@@ -2071,14 +2100,14 @@ finish without a timeout.
   full Config or Status snapshot. Keep the negotiated MTU at **185 bytes or
   higher** for the documented notification budget (up to 180 application
   bytes). Re-Read the characteristic if a notification cannot be decoded.
-- **Measures notifications**: the maximum Measures payload is approximately
-  135 bytes, requiring an MTU of at least 138 bytes. MTU 185 or higher is
-  recommended for normal operation.
+- **Measures notifications**: use MTU **185 bytes or higher** for the
+  under-180-byte payload, including raw gas fields and GPS when available.
+  The application sends one notification and does not fragment it.
 - **History notifications**: initial binary chunks contain up to four records:
-  227 application bytes for routes (MTU at least 230), or 159 for measurement logs
-  (MTU at least 162). These binary minima do not cover all CBOR control responses.
+  243 application bytes for routes (MTU at least 246), or 175 for measurement logs
+  (MTU at least 178). These binary minima do not cover all CBOR control responses.
   A route list page with three named sessions can reach
-  **253 bytes including its tag**, requiring a negotiated **MTU of at least 256**.
+  **258 bytes including its tag**, requiring a negotiated **MTU of at least 261**.
   Request the preferred **MTU 512** to leave room for CBOR list responses.
   Batches do not shrink to fit a smaller MTU. Fill responses contain one record.
 - **OTA Data writes**: use Write Without Response with chunks no larger than
@@ -2175,15 +2204,23 @@ produces no Config delta.
 See [Status Characteristic](#6-status-characteristic) for current payloads and
 notification handling.
 
+### Legacy History Payloads
+
+Earlier firmware exports 56-byte routes without a version field and 39-byte
+measurement records with `version:1` in `started` and each log-list entry.
+Those layouts have no separate raw gas fields. Clients supporting both formats
+must select the decoder from the export metadata; current firmware reports
+top-level `ver:2`. End downloads whose format is unsupported by the client.
+
 ---
 
 ## Appendix: RoutePointWire Binary Format
 
-Each route point is 56 bytes, packed little-endian. Use this layout to parse
-binary data from History notifications. Use the timestamps as received in
-both downloads and `fill` responses. They already include any available time
-correction for early points. For a nonempty route, the session list reports
-the timestamp of the first exported point.
+Each route point is 60 bytes, packed little-endian. Use this layout when
+`started` reports `ver:2` and `pt_size:60` with no `kind`. Use the timestamps as
+received in both downloads and `fill` responses. They already include any
+available time correction for early points. For a nonempty route, the session
+list reports the timestamp of the first exported point.
 
 | Offset | Size | Type | Field | Invalid Sentinel |
 |---|---|---|---|---|
@@ -2202,8 +2239,10 @@ the timestamp of the first exported point.
 | 49 | 2 | int16_le | nox_index | `-1` |
 | 51 | 4 | float32_le | pressure (hPa) | `-1001.0` |
 | 55 | 1 | uint8 | battery_percentage (0–100 %) | `255` |
+| 56 | 2 | uint16_le | tvoc_raw (ticks) | `0` |
+| 58 | 2 | uint16_le | nox_raw (ticks) | `0` |
 
-**Total**: 56 bytes per point.
+**Total**: 60 bytes per point.
 
 ### Parsing Notes
 
@@ -2218,8 +2257,8 @@ the timestamp of the first exported point.
 
 ## Appendix: Measurement Record Binary Format
 
-Use this 39-byte, little-endian layout when `started` reports
-`kind:"measurements"`, `version:1`, and `pt_size:39`. No GPS fields are included.
+Use this 43-byte, little-endian layout when `started` reports
+`kind:"measurements"`, `ver:2`, and `pt_size:43`. No GPS fields are included.
 
 | Offset | Size | Type | Field | Invalid Sentinel |
 |---|---|---|---|---|
@@ -2234,9 +2273,21 @@ Use this 39-byte, little-endian layout when `started` reports
 | 32 | 2 | int16_le | nox_index | `-1` |
 | 34 | 4 | float32_le | pressure (hPa) | `-1001.0` |
 | 38 | 1 | uint8 | battery_percentage (0–100 %) | `255` |
+| 39 | 2 | uint16_le | tvoc_raw (ticks) | `0` |
+| 41 | 2 | uint16_le | nox_raw (ticks) | `0` |
 
 Floats use IEEE 754 binary32. Check sentinels per field. Timestamp 0 means
 unknown time, not an invalid record; order records by file sequence and index.
+
+Sleep-cycle samples have `-1` in both gas-index fields because Go does not
+calculate indices for those readings. Raw gas fields can still contain valid
+readings.
+
+### Compatibility With Earlier Logs
+
+Logs created by earlier firmware can contain raw ticks in the gas-index
+fields. Go exports saved field values; firmware updates leave existing records
+intact.
 
 ---
 
@@ -2264,7 +2315,7 @@ if history_bytes[0] == 0x00:
     control = cbor2.loads(history_bytes[1:])
 elif history_bytes[0] == 0x01:
     first_index = int.from_bytes(history_bytes[1:3], "little")
-    packed_records = history_bytes[3:]  # Use started.kind/version/pt_size.
+    packed_records = history_bytes[3:]  # Use started.kind/ver/pt_size.
 ```
 
 Decode each packed record using the layout for the requested dataset:

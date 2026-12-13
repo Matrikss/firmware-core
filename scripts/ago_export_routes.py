@@ -3,6 +3,8 @@
 
 Connects to an AGo device, lists all stored route sessions, downloads each
 one with gap recovery, and saves each session as a separate CSV file.
+Requires History ver=2. CSV includes separate TVOC/NOx indices and raw
+readings; unavailable raw readings (wire value 0) are empty cells.
 
 Requirements:
     pip install bleak cbor2
@@ -53,15 +55,17 @@ CHAR_HISTORY_UUID = "d1c0c0a4-6b48-4b2a-9b1d-59f9f2b0a1e1"
 HISTORY_TAG_CBOR = 0x00
 HISTORY_TAG_BINARY = 0x01
 
-ROUTE_POINT_WIRE_SIZE = 56
+ROUTE_WIRE_VERSION = 2
+ROUTE_POINT_WIRE_SIZE = 60
 MAX_FILL_INDICES = 50  # Device write buffer limits ~50 indices per fill request
 MAX_POINTS_PER_CHUNK = 4
 
-# struct format for RoutePointWire (little-endian, 56 bytes):
+# struct format for RoutePointWire (little-endian, 60 bytes):
 # uint32 timestamp | float64 lat | float64 lon | float32 alt | uint8 fix |
 # float32 temp | float32 hum | float32 pm1 | float32 pm25 | float32 pm10 |
-# int16 co2 | int16 tvoc | int16 nox | float32 pressure | uint8 battery_pct
-_ROUTE_POINT_FMT = "<I d d f B f f f f f h h h f B"
+# int16 co2 | int16 tvoc | int16 nox | float32 pressure | uint8 battery_pct |
+# uint16 tvoc_raw | uint16 nox_raw
+_ROUTE_POINT_FMT = "<I d d f B f f f f f h h h f B H H"
 _ROUTE_POINT_STRUCT = struct.Struct(_ROUTE_POINT_FMT)
 
 assert _ROUTE_POINT_STRUCT.size == ROUTE_POINT_WIRE_SIZE
@@ -82,6 +86,8 @@ ROUTE_POINT_FIELDS = (
     "nox_index",
     "pressure",
     "battery_percentage",
+    "tvoc_raw",
+    "nox_raw",
 )
 
 # Invalid sentinel values — when a field equals its sentinel the reading is
@@ -100,6 +106,8 @@ SENTINELS: dict[str, Any] = {
     "nox_index": -1,
     "pressure": -1001.0,
     "battery_percentage": 255,
+    "tvoc_raw": 0,
+    "nox_raw": 0,
 }
 
 # CSV column headers (human-readable)
@@ -120,6 +128,8 @@ CSV_HEADERS = [
     "nox_index",
     "pressure_hpa",
     "battery_pct",
+    "tvoc_raw",
+    "nox_raw",
 ]
 
 # ---------------------------------------------------------------------------
@@ -149,7 +159,7 @@ def _encode_end() -> bytes:
 
 
 def _parse_route_point(data: bytes, offset: int = 0) -> dict[str, Any]:
-    """Decode a single 56-byte RoutePointWire from *data* at *offset*."""
+    """Decode a single 60-byte RoutePointWire from *data* at *offset*."""
     values = _ROUTE_POINT_STRUCT.unpack_from(data, offset)
     return dict(zip(ROUTE_POINT_FIELDS, values))
 
@@ -304,6 +314,8 @@ async def _list_sessions(
             raise RuntimeError(f"Device error on list: {payload.get('err')}")
         if payload.get("type") != "sessions":
             raise RuntimeError(f"Unexpected response type: {payload.get('type')}")
+        if payload.get("ver") != ROUTE_WIRE_VERSION:
+            raise RuntimeError(f"Unsupported route export version: {payload.get('ver')}")
 
         all_sessions.extend(payload.get("sessions", []))
 
@@ -338,11 +350,6 @@ async def _download_session(
         raise RuntimeError("No 'started' response received")
 
     total_pts = started.get("total", 0)
-    pt_size = started.get("pt_size", 0)
-    if pt_size != ROUTE_POINT_WIRE_SIZE:
-        raise RuntimeError(
-            f"Incompatible pt_size: expected {ROUTE_POINT_WIRE_SIZE}, got {pt_size}"
-        )
 
     logger.info(
         "  Session %d: started (total=%d points)", session_id, total_pts
@@ -427,6 +434,10 @@ async def _collect_stream(
         if tag == HISTORY_TAG_CBOR:
             msg_type = payload.get("type")
             if msg_type == "started":
+                if (payload.get("ver") != ROUTE_WIRE_VERSION
+                        or payload.get("pt_size") != ROUTE_POINT_WIRE_SIZE
+                        or "kind" in payload):
+                    raise RuntimeError(f"Unsupported route download format: {payload}")
                 started = payload
             elif msg_type == "done":
                 done = payload
@@ -488,6 +499,8 @@ def _point_to_row(point: dict[str, Any]) -> list[Any]:
         _clean_value("nox_index", point["nox_index"]),
         _clean_value("pressure", point["pressure"]),
         _clean_value("battery_percentage", point["battery_percentage"]),
+        _clean_value("tvoc_raw", point["tvoc_raw"]),
+        _clean_value("nox_raw", point["nox_raw"]),
     ]
 
 

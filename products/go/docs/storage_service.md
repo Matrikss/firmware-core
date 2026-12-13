@@ -72,7 +72,8 @@ tracking, settings, and sleep transitions.
 The header carries magic, version, native record size, sequence, and a reserved
 word. Reads validate the header; native records are not a portable client
 format. BLE converts them to the
-[39-byte measurement wire format](../go_ble_client.md#appendix-measurement-record-binary-format).
+[measurement wire format](../go_ble_client.md#appendix-measurement-record-binary-format),
+whose export version is independent of the stored header version.
 Unavailable sensor fields remain invalid. Timestamps before 2020-01-01 are
 stored as zero (unknown); later clock synchronization does not rewrite them.
 
