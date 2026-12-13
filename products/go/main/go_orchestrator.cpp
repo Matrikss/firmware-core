@@ -774,6 +774,10 @@ void Orchestrator::on_bms_timer() {
     return; // system is shutting down — skip further processing
   }
 
+  if (_svc.ble_service.is_initialized()) {
+    _svc.ble_service.update_battery(_latest_power);
+  }
+
   if (was_charging != is_bms_charging(_latest_power.charging_status) ||
       previous_power_source != _latest_power.charger_status.power_source) {
     // Full polling already checks PMID health. Publish the edge before a later
@@ -793,6 +797,9 @@ void Orchestrator::on_bms_status_timer() {
     const BmsPowerSource previous_power_source = _latest_power.charger_status.power_source;
     _latest_power.charging_status = status.charging_state;
     _latest_power.charger_status = status;
+    if (_svc.ble_service.is_initialized()) {
+      _svc.ble_service.update_battery(_latest_power);
+    }
     bool now_charging = is_bms_charging(status.charging_state);
     if (was_charging != now_charging || previous_power_source != status.power_source) {
       AG_LOGI(
@@ -2681,6 +2688,7 @@ void Orchestrator::on_ble_connected() {
   _svc.ui_manager.dismiss_pairing_passkey();
 
   // Seed characteristics for the new client (Read is authoritative on connect).
+  _svc.ble_service.update_battery(_latest_power);
   _svc.ble_service.notify_measures(_raw_measures, _latest_gps, time(nullptr));
   _svc.ble_service.update_status(_latest_power, _latest_gps, _tracking.id(), _tracking.state(),
                                  _tracking.remaining_minutes());
@@ -3062,6 +3070,7 @@ void Orchestrator::init_ble_if_available() {
         [this](uint16_t, int) { _svc.ota.handle_disconnect(); });
   }
 
+  _svc.ble_service.update_battery(_latest_power);
   if (!_svc.ble_service.start_advertising()) {
     AG_LOGE(TAG, "BLE start_advertising failed");
     if (ota_ready) {

@@ -31,6 +31,7 @@
 #include "go_settings.h"
 #include "go_types.h"
 #include "hal/ble_server.h"
+#include "services/ble_battery_service.h"
 #include "measures_types.h"
 #include "rtos.h"
 #include "gps/gps_types.h"
@@ -194,6 +195,10 @@ public:
   /// connection state so the characteristic always holds the latest raw data.
   void notify_measures(const MeasuresAGo &measures, const GpsData &gps, time_t timestamp);
 
+  /// Refresh standard BAS values from the latest power snapshot. Notify changes
+  /// on a usable connection. Call before advertising and from both BMS polls.
+  void update_battery(const PowerSnapshot &power);
+
   /// Set the Status characteristic value (no notify). Use for steady-state
   /// refreshes (BMS poll, GPS fix, history delete) — clients see it on
   /// the next Read.
@@ -354,6 +359,7 @@ private:
   AgBleCharacteristic *_status_char = nullptr;
   AgBleCharacteristic *_config_char = nullptr;
   AgBleCharacteristic *_history_char = nullptr;
+  BleBatteryService _battery;
 
   // Advertised name; set in phase 1, used in phase 3 (start_advertising()).
   char _adv_name[BLE_ADV_NAME_BUF_SIZE] = {};

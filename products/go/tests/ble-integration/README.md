@@ -116,7 +116,8 @@ For an initial read/notification check without those mutations:
 pytest products/go/tests/ble-integration/test_service_discovery.py \
   products/go/tests/ble-integration/test_measures.py \
   products/go/tests/ble-integration/test_status.py \
-  products/go/tests/ble-integration/test_device_info.py -v \
+  products/go/tests/ble-integration/test_device_info.py \
+  products/go/tests/ble-integration/test_battery.py -v \
   --ago-address AA:BB:CC:DD:EE:FF
 ```
 
@@ -371,6 +372,32 @@ read-only identity strings over the encrypted bonded link:
 - Serial Number (`0x2A25`) is a 12-char lowercase hex string
 - Manufacturer Name (`0x2A29`) is `"AirGradient"`
 
+### `test_battery.py` — Battery Service
+
+Checks the [standard Battery Service](../../go_ble_client.md#10-battery-service)
+on the connected, paired Go:
+
+- Battery Level and Battery Level Status exist under `0x180F`, with Read and
+  Notify properties, no write properties, and a `0x2902` subscription descriptor.
+- Battery Level is one byte in the range 0–100. An empty value fails the check;
+  wait for a valid battery reading before rerunning.
+- Battery Level Status is three bytes with no optional fields, an installed
+  battery, no wireless input, and valid supported power-state fields.
+
+Run these read-only checks separately:
+
+```sh
+uv run --project products/go/tests/ble-integration pytest \
+  products/go/tests/ble-integration/test_battery.py -v
+```
+
+The tests inspect notification properties and descriptors; they do not subscribe
+or exercise plug/unplug transitions, reconnect updates, or advertised UUIDs.
+Those behaviors require separate on-device checks. The fixture disconnects at
+the end of the run. For native battery display checks, reconnect with a BLE
+client and leave that connection open. Native Apple display support remains
+unresolved.
+
 ## File Structure
 
 ```text
@@ -390,6 +417,7 @@ products/go/tests/ble-integration/
   test_protocol_offline.py     Offline decoder and helper checks
   test_export_offline.py       Offline CSV exporter checks
   test_device_info.py         Device Information Service (DIS) read tests
+  test_battery.py             Standard Battery Service properties and read values
 ```
 
 ## Design Notes
@@ -425,7 +453,8 @@ firmware and are stricter than the forward-compatible parsing expected of apps.
 The suite does not cover sleep-cycle broadcasts, provisioning requests, Wi-Fi
 enable/setup transitions, successful `release_ble` disconnects, OTA transfer,
 fresh pairing, charging/disconnect notifications, or GPS-restart reconnect
-recovery. Route History tests skip downloads without an eligible route. Measurement
+recovery. Battery Service tests do not establish native operating-system battery
+display support. Route History tests skip downloads without an eligible route. Measurement
 History tests discard one received record to exercise gap filling but do not
 simulate radio loss. They do not establish persistence across reboot, storage
 reclamation under pressure or live-writer deletion rejection. Passing schema and notification checks does not establish physical sensor accuracy or calibration quality.

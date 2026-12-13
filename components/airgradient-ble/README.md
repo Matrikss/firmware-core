@@ -14,7 +14,7 @@ This component owns:
 
 - BLE stack initialisation and teardown
 - GATT service and characteristic registration
-- reusable standard Device Information Service registration
+- reusable standard Device Information and Battery Service registration
 - BLE advertising control (interval, local name, advertised service UUIDs,
   manufacturer-specific data, non-connectable service broadcasts)
 - connect / disconnect event delivery via callbacks
@@ -35,6 +35,7 @@ components/airgradient-ble/
   hal/
   drivers/
   services/
+  tests/
   CMakeLists.txt
   README.md
 ```
@@ -42,7 +43,8 @@ components/airgradient-ble/
 - `hal/` — public BLE types and abstract interfaces
   (`AgBleServer`, `AgBleGattService`, `AgBleCharacteristic`, `AgBleProperty`,
   `AgBleIoCapability`, `AgBleAuth`)
-- `services/` — shared Device Information registration against the BLE HAL
+- `services/` — shared Device Information and Battery Services against the BLE HAL
+- `tests/` — Battery Service host tests with a fake GATT server
 - `drivers/` — NimBLE-backed implementation (`NimbleBleServer`, plus the
   internal `NimbleBleGattService` / `NimbleBleCharacteristic`)
 
@@ -52,6 +54,7 @@ components/airgradient-ble/
 #include "hal/ble_server.h"
 #include "hal/ble_types.h"
 #include "services/ble_device_information.h"
+#include "services/ble_battery_service.h"
 #include "drivers/nimble_ble_server.h"
 ```
 
@@ -131,6 +134,20 @@ characteristics. Registration failure returns `false`; the caller owns cleanup.
 A shared server's owner registers DIS. Attached services must not duplicate it.
 Standalone provisioning uses the same helper when it owns server setup. See the
 [public header](services/ble_device_information.h).
+
+### Battery Service
+
+[`BleBatteryService`](services/ble_battery_service.h) exposes battery percentage
+and power state through standard BAS 1.1 Read/Notify characteristics. The caller
+supplies power samples, security flags, and advertising policy.
+
+Initialize and seed the service before advertising, and serialize calls on the
+application task. The BLE server owns the GATT objects. Tear down the server on
+initialization failure and call `reset()` whenever the server is torn down.
+
+Updates refresh readable values and optionally notify changes. Notifications
+are best effort and are not retried; clients should read current values on
+connection. The header documents value validation and reset behavior.
 
 ### Advertising Interval
 
@@ -222,8 +239,13 @@ Bond persistence requires `CONFIG_BT_NIMBLE_NVS_PERSIST=y` in the product
 
 ## Tests
 
-This component does not currently own host tests. Applications exercise
-BLE-dependent behavior through HAL mocks and hardware integration tests.
+[Battery Service host tests](tests/ble_battery_service.tests.cpp) exercise GATT
+registration, power-state encoding, percentage validity, independent best-effort
+notifications, and teardown through a fake server. Run `ble_battery_tests` using
+the [host-test workflow](../../tests/README.md).
+
+These tests cover the shared service contract. Concrete NimBLE behavior and
+client interoperability require hardware verification.
 
 ## Notes
 

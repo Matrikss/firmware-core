@@ -11,6 +11,7 @@
 #include "go_storage.h"
 #include "rtos.h"
 #include "hal/ble_server.h"
+#include "tests/fake_ble.h"
 
 #include <cbor.h>
 
@@ -638,6 +639,124 @@ TEST_CASE("BLE: state queries default values") {
 
   CHECK(svc.is_initialized() == false);
   CHECK(svc.is_connected() == false);
+}
+
+TEST_CASE("BLE: standard battery service coexists with data and Device Information", "[ble][bas]") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  FakeBleServer server;
+  BleService svc(nullptr, storage, server);
+  REQUIRE(svc.init_stack_and_register("112233445566", "Go", "test"));
+  CHECK_FALSE(server.advertising);
+  REQUIRE(server.services.size() == 3);
+  CHECK(server.services.count("180A") == 1);
+  CHECK(server.services.count("d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1") == 1);
+  CHECK(server.battery_level().properties ==
+        (AgBleProperty::READ | AgBleProperty::NOTIFY | AgBleProperty::READ_AUTHEN));
+  CHECK(server.battery_status().properties == server.battery_level().properties);
+
+  PowerSnapshot power = make_valid_power();
+  svc.update_battery(power);
+  CHECK(server.battery_level().value == std::vector<uint8_t>{72});
+  REQUIRE(svc.start_advertising());
+  CHECK(server.advertised_services ==
+        std::vector<std::string>{"d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1", "180F"});
+  svc.deinit();
+  svc.update_battery(power);
+  CHECK(server.services.empty());
+  CHECK_FALSE(svc.is_initialized());
+  REQUIRE(svc.init_stack_and_register("112233445566"));
+  power.battery_percentage = 61;
+  svc.update_battery(power);
+  CHECK(server.battery_level().value == std::vector<uint8_t>{61});
+  svc.deinit();
+}
+
+TEST_CASE("BLE: battery registration failures roll back the shared server", "[ble][bas]") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  FakeBleServer server;
+  BleService svc(nullptr, storage, server);
+  SECTION("service") { server.fail_service = "180F"; }
+  SECTION("level") { server.fail_characteristic = "2A19"; }
+  SECTION("status") { server.fail_characteristic = "2BED"; }
+  CHECK_FALSE(svc.init_stack_and_register("112233445566"));
+  CHECK(server.deinit_count == 1);
+  CHECK(server.services.empty());
+  CHECK_FALSE(svc.is_initialized());
+  svc.update_battery(make_valid_power());
+}
+
+TEST_CASE("BLE: Go maps charger readings to Bluetooth power states", "[ble][bas]") {
+  struct Example {
+    BmsPowerSource source;
+    BmsChargingState charging;
+    uint8_t expected;
+  };
+  const Example examples[] = {
+      {BmsPowerSource::Unknown, BmsChargingState::Unknown, 0x05},
+      {BmsPowerSource::None, BmsChargingState::Unknown, 0x01},
+      {BmsPowerSource::None, BmsChargingState::NotCharging, 0x41},
+      {BmsPowerSource::OtgMode, BmsChargingState::NotCharging, 0x41},
+      {BmsPowerSource::UnknownAdapter, BmsChargingState::FastCharge, 0x23},
+      {BmsPowerSource::UsbSdp, BmsChargingState::TrickleCharge, 0x23},
+      {BmsPowerSource::UsbSdp, BmsChargingState::PreCharge, 0x23},
+      {BmsPowerSource::UsbSdp, BmsChargingState::TaperCharge, 0x23},
+      {BmsPowerSource::UsbSdp, BmsChargingState::TopOffTimerActiveCharging, 0x23},
+      {BmsPowerSource::UnknownAdapter, BmsChargingState::ChargeTerminationDone, 0x63},
+      {BmsPowerSource::UnknownAdapter, BmsChargingState::NotCharging, 0x63},
+      {BmsPowerSource::UnknownAdapter, BmsChargingState::Unknown, 0x03},
+      {BmsPowerSource::Unknown, BmsChargingState::NotCharging, 0x05},
+  };
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  FakeBleServer server;
+  BleService svc(nullptr, storage, server);
+  REQUIRE(svc.init_stack_and_register("112233445566"));
+  for (const auto &example : examples) {
+    CAPTURE(example.source, example.charging);
+    auto power = make_valid_power();
+    power.charger_status.power_source = example.source;
+    power.charging_status = example.charging;
+    svc.update_battery(power);
+    CHECK(server.battery_status().value == std::vector<uint8_t>{0, example.expected, 0});
+  }
+  svc.deinit();
+}
+
+TEST_CASE("BLE: battery changes wait for authentication and survive reconnect", "[ble][bas]") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  FakeBleServer server;
+  BleService svc(nullptr, storage, server);
+  REQUIRE(svc.init_stack_and_register("112233445566"));
+  auto &level = server.battery_level();
+  auto &status = server.battery_status();
+  level.subscribed = status.subscribed = true;
+  auto power = make_valid_power();
+  svc.update_battery(power);
+  REQUIRE(svc.start_advertising());
+  server.connect(1);
+  svc.update_battery(power);
+  CHECK(level.notifications.empty());
+  server.authenticated = true;
+  svc.update_battery(power);
+  REQUIRE(level.notifications.size() == 1);
+  CHECK(level.notifications.back() == std::vector<uint8_t>{72});
+  svc.update_battery(power);
+  CHECK(level.notifications.size() == 1);
+
+  server.disconnect(1, 0);
+  server.authenticated = false;
+  power.battery_percentage = 69;
+  svc.update_battery(power);
+  CHECK(level.value == std::vector<uint8_t>{69});
+  CHECK(level.notifications.size() == 1);
+  server.connect(2);
+  svc.update_battery(power);
+  CHECK(level.notifications.size() == 1);
+  server.authenticated = true;
+  svc.update_battery(power);
+  CHECK(level.notifications.back() == std::vector<uint8_t>{69});
+  CHECK(level.notifications.size() == 2);
+  CHECK(status.notifications.size() == 1); // No forced resend of unchanged power state.
+  svc.deinit();
 }
 
 TEST_CASE("BLE: characteristics always require authenticated access") {

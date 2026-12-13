@@ -2,8 +2,8 @@
  * AirGradient Go — BLE Service implementation
  *
  * GATT setup, CBOR encoding/decoding, NimBLE callbacks, and binary
- * history streaming. GATT registration is excluded under TEST_HOST; advertising,
- * encoding and event handlers use the abstract BLE server interface.
+ * history streaming. Registration, encoding and event handlers use the
+ * abstract BLE server interface.
  *
  * AirGradient
  * https://airgradient.com
@@ -19,9 +19,6 @@
 #include "go_storage.h"
 #include "go_type_helpers.hpp"
 
-#ifndef TEST_HOST
-#include "sdkconfig.h"
-#endif
 #include "rtos.h"
 #include "services/ble_device_information.h"
 
@@ -47,6 +44,7 @@ static const char *ble_command_to_str(BleCommand cmd);
 static constexpr const char *DIS_MANUFACTURER = "AirGradient";
 
 static constexpr const char *SERVICE_UUID = "d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1";
+static constexpr const char *BATTERY_SERVICE_UUID = "180F";
 static constexpr const char *MEASURES_CHAR_UUID = "d1c0c0a1-6b48-4b2a-9b1d-59f9f2b0a1e1";
 static constexpr const char *STATUS_CHAR_UUID = "d1c0c0a2-6b48-4b2a-9b1d-59f9f2b0a1e1";
 static constexpr const char *CONFIG_CHAR_UUID = "d1c0c0a3-6b48-4b2a-9b1d-59f9f2b0a1e1";
@@ -538,8 +536,6 @@ BleService::BleService(RtosQueueHandle event_queue, StorageService &storage,
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-#ifndef TEST_HOST
-
 bool BleService::init(const char *serial, const char *model, const char *firmware_version) {
   if (!init_stack_and_register(serial, model, firmware_version)) {
     return false;
@@ -641,6 +637,12 @@ bool BleService::init_stack_and_register(const char *serial, const char *model,
     return false;
   }
 
+  if (!_battery.init(*_server, AgBleProperty::READ_AUTHEN)) {
+    AG_LOGE(TAG, "Battery Service registration failed");
+    deinit();
+    return false;
+  }
+
   // --- Callbacks ---
   _server->set_connect_callback([this](uint16_t conn_handle) { on_connect(conn_handle); });
   _server->set_disconnect_callback(
@@ -660,8 +662,6 @@ bool BleService::init_stack_and_register(const char *serial, const char *model,
   return true;
 }
 
-#endif // TEST_HOST
-
 bool BleService::start_advertising() {
   if (_initialized) {
     return true;
@@ -673,7 +673,9 @@ bool BleService::start_advertising() {
     return false;
   }
 
-  if (!_server->add_advertised_service_uuid(SERVICE_UUID)) {
+  // Expose battery capability to clients that discover by advertised service.
+  if (!_server->add_advertised_service_uuid(SERVICE_UUID) ||
+      !_server->add_advertised_service_uuid(BATTERY_SERVICE_UUID)) {
     AG_LOGE(TAG, "add_advertised_service_uuid failed");
     return false;
   }
@@ -717,6 +719,7 @@ void BleService::deinit() {
   _status_char = nullptr;
   _config_char = nullptr;
   _history_char = nullptr;
+  _battery.reset();
 
   AG_LOGI(TAG, "deinitialized");
 }
@@ -914,6 +917,30 @@ void BleService::notify_measures(const MeasuresAGo &measures, const GpsData &gps
 // ---------------------------------------------------------------------------
 // Data output: Status
 // ---------------------------------------------------------------------------
+
+void BleService::update_battery(const PowerSnapshot &power) {
+  BleBatteryState state{};
+  state.percentage = power.battery_percentage;
+  // Go has one installed battery and no wireless power input.
+  state.wireless_power = BleBatteryExternalPower::No;
+  if (power.charger_status.is_power_source_valid()) {
+    state.wired_power = bms_power_source_has_external_input(power.charger_status.power_source)
+                            ? BleBatteryExternalPower::Yes
+                            : BleBatteryExternalPower::No;
+  }
+  if (is_bms_charging(power.charging_status)) {
+    state.charge_state = BleBatteryChargeState::Charging;
+  } else if (power.charging_status == BmsChargingState::NotCharging ||
+             power.charging_status == BmsChargingState::ChargeTerminationDone) {
+    if (state.wired_power == BleBatteryExternalPower::No) {
+      state.charge_state = BleBatteryChargeState::DischargingActive;
+    } else if (state.wired_power == BleBatteryExternalPower::Yes) {
+      state.charge_state = BleBatteryChargeState::DischargingInactive;
+    }
+  }
+
+  _battery.update(state, is_authenticated());
+}
 
 void BleService::update_status(const PowerSnapshot &power, const GpsData &gps, uint32_t session_id,
                                TrackingState tracking_state, uint32_t remaining_minutes) {

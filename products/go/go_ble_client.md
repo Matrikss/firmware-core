@@ -2,13 +2,16 @@
 
 Current protocol reference for mobile app developers integrating with the
 AirGradient Go (AGo) BLE peripheral. Covers discovery, pairing, GATT
-operations, automatic reconnection, payload decoding, sleep-cycle measurement
-broadcasts, history downloads, Wi-Fi provisioning, and firmware updates.
+operations, automatic reconnection, battery reporting, payload decoding,
+sleep-cycle measurement broadcasts, history downloads, Wi-Fi provisioning,
+and firmware updates.
 
 Describe requests, responses, timing, errors, and behavior the app must handle.
 Use Go or the client as the subject when describing behavior. Use direct
 commands for integration steps and avoid second-person pronouns.
 Explain firmware internals only when they affect client behavior.
+Keep this reference self-contained; do not mention or link to other documents.
+Links to sections within this document are allowed.
 
 ---
 
@@ -23,15 +26,16 @@ Explain firmware internals only when they affect client behavior.
 7. [Config Characteristic](#7-config-characteristic)
 8. [History Characteristic](#8-history-characteristic)
 9. [Device Information Service](#9-device-information-service)
-10. [Wi-Fi Provisioning](#10-wi-fi-provisioning)
-11. [Firmware Update (OTA)](#11-firmware-update-ota)
-12. [MTU Considerations](#12-mtu-considerations)
-13. [Error Reference](#13-error-reference)
-14. [Legacy and Removed API](#14-legacy-and-removed-api)
-15. [Appendix: RoutePointWire Binary Format](#appendix-routepointwire-binary-format)
-16. [Appendix: Measurement Record Binary Format](#appendix-measurement-record-binary-format)
-17. [Appendix: CBOR Quick Reference](#appendix-cbor-quick-reference)
-18. [Appendix: Invalid Sentinel Values](#appendix-invalid-sentinel-values)
+10. [Battery Service](#10-battery-service)
+11. [Wi-Fi Provisioning](#11-wi-fi-provisioning)
+12. [Firmware Update (OTA)](#12-firmware-update-ota)
+13. [MTU Considerations](#13-mtu-considerations)
+14. [Error Reference](#14-error-reference)
+15. [Legacy and Removed API](#15-legacy-and-removed-api)
+16. [Appendix: RoutePointWire Binary Format](#appendix-routepointwire-binary-format)
+17. [Appendix: Measurement Record Binary Format](#appendix-measurement-record-binary-format)
+18. [Appendix: CBOR Quick Reference](#appendix-cbor-quick-reference)
+19. [Appendix: Invalid Sentinel Values](#appendix-invalid-sentinel-values)
 
 ---
 
@@ -157,11 +161,14 @@ The 128-bit service UUID is included in the advertising payload:
 d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1
 ```
 
-The complete local name is placed in the scan response data.
+Connectable advertisements also include the standard Battery Service UUID
+`0x180F`. Its presence announces the service; battery values are read or notified
+over the connection. The complete local name is placed in the scan response data.
 
 ### Scanning Recommendations
 
-- **Preferred**: filter by the service UUID above for reliable discovery.
+- **Preferred**: filter by Go's service UUID
+  `d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1` for reliable discovery.
   This is robust to future name format changes. To also receive measurement
   broadcasts while waiting to connect, scan for either of the two UUIDs in
   [App Connection Flow](#app-connection-flow).
@@ -232,7 +239,7 @@ initiate connections.
 
 The Go data service connection, including its provisioning service, uses
 **Passkey Entry** pairing with **Display Only** IO capability. Standalone Wi-Fi
-setup uses the security described in [§10](#10-wi-fi-provisioning).
+setup uses the security described in [§11](#11-wi-fi-provisioning).
 The device generates and displays a 6-digit numeric passkey (000000–999999)
 on its e-paper screen. The user must enter this passkey on the phone to
 complete pairing.
@@ -273,6 +280,7 @@ lists the characteristic access requirements:
 | Wi-Fi Scan (provisioning) | — | Encrypted | Yes |
 | Credentials/Status (provisioning) | Encrypted | Encrypted | Yes |
 | Device Information (DIS) | Encrypted | — | — |
+| Battery Level / Battery Level Status | Authenticated | — | Yes |
 
 Complete passkey pairing on the Go data service connection before reading, writing,
 or subscribing. Subscribe to the relevant notifications before sending requests.
@@ -314,12 +322,13 @@ The bonded connection exposes these alongside the AGo data service:
 
 | Service | UUID | Purpose |
 |---|---|---|
-| AirGradient Provisioning | `acbcfea8-e541-4c40-9bfd-17820f16c95c` | Wi-Fi scan + credentials + live status (§10) |
-| AirGradient OTA | `ab9a0001-1e3c-4f5a-9b6d-0a1b2c3d4e5f` | Firmware update push (§11) |
+| AirGradient Provisioning | `acbcfea8-e541-4c40-9bfd-17820f16c95c` | Wi-Fi scan + credentials + live status (§11) |
+| AirGradient OTA | `ab9a0001-1e3c-4f5a-9b6d-0a1b2c3d4e5f` | Firmware update push (§12) |
 | Device Information (DIS) | `0x180A` | Model / Serial / Firmware / Manufacturer (§9) |
+| Battery Service (BAS) | `0x180F` | Standard battery percentage and power state (§10) |
 
-These service UUIDs are not added to the advertising payload; discover them via
-GATT service discovery after connecting.
+Only the Battery Service UUID is advertised alongside the Go data service.
+Discover all additional services via GATT service discovery after connecting.
 
 ---
 
@@ -365,7 +374,7 @@ contains the full snapshot.
 | Config Read | — | <512 B | Read-Long / Read Blob |
 | Config Notify | — | <180 B | One notification when MTU is at least 185 |
 | History control | ~40 B; larger for lists | Up to 258 B for a route list page | One notification per response; request MTU 512 |
-| History data | 175 B (4 measurements), 243 B (4 route points) | 243 B | Up to four records on Start, one on Fill; see §12 for MTU requirements |
+| History data | 175 B (4 measurements), 243 B (4 route points) | 243 B | Up to four records on Start, one on Fill; see §13 for MTU requirements |
 | OTA data | — | `MTU - 3` (509 B at MTU 512) | Sequential Write Without Response |
 
 ---
@@ -810,7 +819,7 @@ one recognized config key (or the same key twice) is rejected before any value
 is applied. To change several settings, send one `set` per field.
 
 For older config keys, values, and commands, see
-[Legacy and Removed API](#14-legacy-and-removed-api).
+[Legacy and Removed API](#15-legacy-and-removed-api).
 
 #### Config Key Types for Writes
 
@@ -1141,7 +1150,7 @@ If a notification **fails to CBOR-decode**, do not guess — re-Read the
 characteristic. A notification is a single ATT PDU and is never fragmented, so a
 payload that exceeds the negotiated MTU may be lost or incomplete. Re-read
 Config to recover settings; a command result is not retained by that Read.
-Keep MTU at least 185 for the notification budget in §12, and retain timeout
+Keep MTU at least 185 for the notification budget in §13, and retain timeout
 handling for lost notifications.
 
 Decoupling NOTIFY from the Read snapshot keeps every notification within one ATT
@@ -1590,7 +1599,7 @@ Sent when an operation fails.
 | `"unsupported_export"` | Export exceeds 65,535 records |
 | `"invalid_index"` | A measurement `fill` index is outside the fixed export count |
 | `"session_active"` | Cannot delete the active tracking session |
-| `"busy"` | Provisioning/setup blocks `list` / `start` / `fill`, or BLE release is pending (see §10) |
+| `"busy"` | Provisioning/setup blocks `list` / `start` / `fill`, or BLE release is pending (see §11) |
 
 ### 8.4 Download Protocol Flow
 
@@ -1688,7 +1697,7 @@ length and `pt_size`.
 
 Standard BLE Device Information Service (`0x180A`) exposing read-only device
 identity. All characteristics require an encrypted connection: the
-passkey-paired link, or the standalone setup link described in §10.
+passkey-paired link, or the standalone setup link described in §11.
 
 | Characteristic | UUID | Type | Value |
 |---|---|---|---|
@@ -1706,7 +1715,72 @@ the running firmware version; it is not duplicated in the Status characteristic
 
 ---
 
-## 10. Wi-Fi Provisioning
+## 10. Battery Service
+
+Go exposes one primary Battery Service (`0x180F`) alongside the Go data service.
+Standalone Wi-Fi setup does not include this service.
+It uses the standard Bluetooth Battery Service 1.1 characteristics below.
+Expand a 16-bit UUID using the Bluetooth base UUID
+`0000xxxx-0000-1000-8000-00805f9b34fb` when the client library requires it.
+
+| Characteristic | UUID | Properties | Value |
+|---|---|---|---|
+| Battery Level | `0x2A19` | Read, Notify | One unsigned byte: percentage, 0–100 |
+| Battery Level Status | `0x2BED` | Read, Notify | Flags byte followed by a little-endian 16-bit Power State |
+
+Both characteristics have a Client Characteristic Configuration Descriptor
+(`0x2902`) for notification subscriptions. Complete passkey pairing before
+access. Go has one battery, so no Characteristic Presentation Format descriptor
+(`0x2904`) is included.
+
+If the service is missing after a firmware upgrade, follow the
+[GATT cache guidance](#gatt-cache-after-an-upgrade).
+
+### Battery Level Value
+
+The percentage is a whole number; fractional readings are truncated. For example,
+75% is the single byte `4B` in hexadecimal. Before the first valid reading, the
+value is empty and no Battery Level notification is sent. Treat an empty value
+as unavailable. After a valid reading, unavailable readings retain the last
+valid percentage; no special numeric value represents unavailable data.
+
+### Battery Level Status Value
+
+The value is three bytes: Flags (`00`, no optional fields), then Power State
+least-significant byte first. Battery percentage is carried separately by
+Battery Level.
+
+| Power State Bits | Field | Go Values |
+|---|---|---|
+| 0 | Battery Present | `1`: installed battery |
+| 1–2 | Wired External Power Source Connected | `0`: no, `1`: yes, `2`: unknown |
+| 3–4 | Wireless External Power Source Connected | `0`: no wireless power input |
+| 5–6 | Battery Charge State | `0`: unknown, `1`: charging, `2`: discharging active, `3`: discharging inactive |
+| 7–15 | Charge level, charging type, faults, and reserved bit | Zero; unsupported charge fields are unknown and no charging fault is reported |
+
+Typical complete values, in hexadecimal:
+
+| Condition | Battery Charge State | Bytes |
+|---|---|---|
+| External power connected and charging | Charging | `00 23 00` |
+| No external power and not charging | Discharging: active | `00 41 00` |
+| External power connected and not charging, including charge complete | Discharging: inactive | `00 63 00` |
+
+External power and charging state are independent. A client must not interpret
+external power being present as proof that the battery is actively charging.
+Unavailable source or charging readings are reported as unknown in the
+corresponding field.
+
+### Update Timing
+
+Go normally refreshes percentage and power state every 30 seconds, with
+additional power-state updates every 5 seconds. Battery Level notifies when
+the whole-number percentage changes; Battery Level Status notifies when the
+encoded power state changes. Updates pause during provisioning and OTA.
+
+---
+
+## 11. Wi-Fi Provisioning
 
 The provisioning service is registered alongside the AGo data service.
 Use the same authenticated BLE connection to scan or add Wi-Fi credentials;
@@ -1758,7 +1832,7 @@ pairing instead of a passkey. Only provisioning and Device Information are
 available on that connection. After successful standalone setup, reconnect to
 the AGo data service. Switching setup to the Wi-Fi portal disconnects BLE.
 
-### 10.1 Wi-Fi Scan
+### 11.1 Wi-Fi Scan
 
 Write **any** non-empty value to the Wi-Fi Scan characteristic to trigger a
 scan, for example UTF-8 `1` (hex `31`). Results arrive as one or more
@@ -1795,7 +1869,7 @@ Empty result (no networks): a single notification `{"found": 0}`.
 Collect pages until `"page" == "tpage"`. Results are deduplicated and
 RSSI-sorted by the device.
 
-### 10.2 Submit Credentials
+### 11.2 Submit Credentials
 
 Write a JSON object to the Credentials/Status characteristic:
 
@@ -1829,7 +1903,7 @@ ignored without an error notification. Apply a client timeout and correct the
 payload before retrying. Omit `staticIp` to request DHCP and clear prior static
 metadata after a successful save.
 
-### 10.3 Status Notifications
+### 11.3 Status Notifications
 
 After credentials are admitted on the Go data service connection, Go allows
 up to 30 seconds for the connection attempt; failures can be reported earlier.
@@ -1891,7 +1965,7 @@ service discovery as proof of the current firmware's capabilities.
 
 ---
 
-## 11. Firmware Update (OTA)
+## 12. Firmware Update (OTA)
 
 Push a firmware image over the **authenticated BLE connection**.
 The device exposes a dedicated OTA service alongside the data service; the
@@ -1918,9 +1992,9 @@ value); subscribe to its CCCD before starting. Control payloads are **CBOR**;
 Data payloads are **raw image bytes** (not CBOR).
 
 The OTA service UUID is not advertised; discover it after connecting. A bonded
-phone may need to refresh its GATT cache after a firmware upgrade (see §10).
+phone may need to refresh its GATT cache after a firmware upgrade (see §11).
 
-### 11.1 Control (Phone -> Device)
+### 12.1 Control (Phone -> Device)
 
 CBOR map with an `"op"` key.
 
@@ -1966,7 +2040,7 @@ equals `total`, validates the image, sets it as the boot partition, emits
 Cancel an in-flight transfer. The device discards the partial image and emits
 `Failed / Aborted`.
 
-### 11.2 Data (Phone -> Device)
+### 12.2 Data (Phone -> Device)
 
 After the ready NOTIFY, stream the **raw image bytes in order** via
 **Write-Without-Response** to the Data characteristic. No framing, no CBOR —
@@ -1983,7 +2057,7 @@ just the file bytes split into chunks.
   downloading, empty or oversized writes and bytes beyond `total` do likewise.
   Data outside an active transfer is ignored.
 
-### 11.3 Status (Device -> Phone)
+### 12.3 Status (Device -> Phone)
 
 Subscribe for progress and the terminal result. CBOR map, always 3 keys:
 
@@ -2024,7 +2098,7 @@ A mid-transfer **disconnect** ends the transfer as `TransportError` (not
 `Aborted`); only an explicit `abort` yields `Aborted`. If no Data arrives for
 ~10 s the device aborts the stall with `TransportError`.
 
-### 11.4 Flow
+### 12.4 Flow
 
 ```mermaid
 sequenceDiagram
@@ -2045,7 +2119,7 @@ sequenceDiagram
     Device->>Device: Reboot
 ```
 
-### 11.5 Constraints
+### 12.5 Constraints
 
 - Stop Recording or Paused tracking before OTA. Otherwise Go ignores `start`
   without sending an OTA Status notification or preparing or writing the image.
@@ -2056,9 +2130,9 @@ sequenceDiagram
 - **Do not interleave** an OTA `start` with an active History export (§8) — the
   two share the device's single foreground task. Finish or abort the export
   first.
-- Negotiate **MTU 512** before starting for best throughput (see §12).
+- Negotiate **MTU 512** before starting for best throughput (see §13).
 
-### 11.6 Connection Parameters
+### 12.6 Connection Parameters
 
 When the transfer begins the device requests a **fast connection interval**
 (15–30 ms, slave latency 0, ~2 s supervision timeout) to maximize Data
@@ -2073,7 +2147,7 @@ finish without a timeout.
 
 ---
 
-## 12. MTU Considerations
+## 13. MTU Considerations
 
 ### Negotiation
 
@@ -2116,7 +2190,7 @@ finish without a timeout.
 
 ---
 
-## 13. Error Reference
+## 14. Error Reference
 
 ### Config Command Errors
 
@@ -2148,7 +2222,7 @@ errors and [Config Response](#response) for validation and persistence behavior.
 
 ---
 
-## 14. Legacy and Removed API
+## 15. Legacy and Removed API
 
 Use this section when updating an older client or supporting older firmware.
 The tables distinguish rejected requests, ignored inputs, and legacy Status

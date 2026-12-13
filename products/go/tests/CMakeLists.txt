@@ -370,6 +370,8 @@ catch_discover_tests(serial_command_tests)
 add_library(go_ble_test_support
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_ble.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_ble_advertisement.cpp"
+    "${AIRGRADIENT_REPO_ROOT}/components/airgradient-ble/services/ble_device_information.cpp"
+    "${AIRGRADIENT_REPO_ROOT}/components/airgradient-ble/services/ble_battery_service.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-common/common.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-common/rtos.cpp"
 )

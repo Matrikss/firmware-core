@@ -36,6 +36,11 @@ DIS_SERIAL_NUMBER_UUID = "00002a25-0000-1000-8000-00805f9b34fb"
 DIS_FIRMWARE_REVISION_UUID = "00002a26-0000-1000-8000-00805f9b34fb"
 DIS_MANUFACTURER_NAME_UUID = "00002a29-0000-1000-8000-00805f9b34fb"
 
+BATTERY_SERVICE_UUID = "0000180f-0000-1000-8000-00805f9b34fb"
+BATTERY_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+BATTERY_LEVEL_STATUS_UUID = "00002bed-0000-1000-8000-00805f9b34fb"
+CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+
 # ---------------------------------------------------------------------------
 # Expected characteristic properties
 # ---------------------------------------------------------------------------
