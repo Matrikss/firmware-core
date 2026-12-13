@@ -10,17 +10,33 @@
  */
 
 #include <limits>
+#include <functional>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "ooa_event_queue_fixture.h"
+#include "ooa_orchestrator.h"
+#include "ooa_settings.h"
+#include "fake_config_store.h"
+#include "display/ooa_display_service.h"
+#include "led/ooa_led_service.h"
 #include "sensor/ooa_gas_sampler.h"
 #include "sensor/ooa_sensor_producer.h"
 #include "services/sensor_manager.h"
+#include "touch/ooa_touch_service.h"
 
 class SensorProducerTestAccess {
 public:
   static std::optional<GasSampler> &gas_sampler(SensorProducer &producer) { return producer._gas; }
+
+  static void attach_worker(SensorProducer &producer) {
+    producer._commands = RTOS::queue_create(4, sizeof(SensorProducer::Command));
+    REQUIRE(producer._commands);
+  }
+
+  static void run(SensorProducer &producer) { producer.run(); }
 
   static void enqueue_gas(GasSampler &sampler, const GasSample &sample) {
     REQUIRE(RTOS::queue_send(sampler._samples, &sample));
@@ -43,11 +59,45 @@ public:
   bool init() override { return true; }
   TempHumData temp_hum_data() override { return {}; }
   bool read(CO2Data &out) override {
+    ++reads;
+    if (on_read) {
+      on_read();
+    }
     out.co2 = ppm;
     return valid;
   }
+  bool supports_calibration() const override { return calibration_supported; }
+  bool do_baseline_calibration(int baseline_ppm) override {
+    ++calibration_requests;
+    baseline = baseline_ppm;
+    return calibration_accepted;
+  }
+  bool is_baseline_calibration_done() override {
+    ++calibration_checks;
+    if (on_calibration_check) {
+      on_calibration_check();
+    }
+    return calibration_checks >= checks_until_done;
+  }
+  bool supports_abc_period_configuration() const override { return abc_supported; }
+  bool set_abc_period_days(int days) override {
+    abc_periods.push_back(days);
+    return abc_accepted;
+  }
   int ppm = 723;
   bool valid = true;
+  unsigned reads = 0;
+  std::function<void()> on_read;
+  bool calibration_supported = true;
+  bool calibration_accepted = true;
+  unsigned calibration_requests = 0;
+  unsigned calibration_checks = 0;
+  unsigned checks_until_done = 1;
+  int baseline = 0;
+  std::function<void()> on_calibration_check;
+  bool abc_supported = true;
+  bool abc_accepted = true;
+  std::vector<int> abc_periods;
 };
 
 class FakePM final : public PMSensor {
@@ -90,6 +140,306 @@ public:
   bool read_ok = true;
   bool conditioning_ok = true;
 };
+
+TEST_CASE_METHOD(EventQueueFixture, "CO2 requests reject unavailable and full command queues",
+                 "[oneopenair][sensor_producer][co2]") {
+  FakeCO2 co2;
+  Sensors sensors{.co2 = &co2};
+  SensorProducer producer(events, sensors);
+  CHECK_FALSE(producer.request_co2_calibration());
+  CHECK_FALSE(producer.request_co2_abc_period(8));
+  SensorProducerTestAccess::attach_worker(producer);
+  CHECK_FALSE(producer.request_co2_abc_period(-1));
+  CHECK_FALSE(producer.request_co2_abc_period(201));
+  for (int days : {0, 1, 8, 200}) {
+    REQUIRE(producer.request_co2_abc_period(days));
+  }
+  CHECK_FALSE(producer.request_co2_calibration());
+  CHECK_FALSE(producer.request_co2_abc_period(9));
+  CHECK(co2.abc_periods.empty());
+
+  for (int sensor_days : {-1, 1, 8, 200}) {
+    producer.process_next_sample();
+    Event event{};
+    REQUIRE(RTOS::queue_receive(events, &event, 0));
+    REQUIRE(event.type == EventType::Co2AbcPeriodDone);
+    CHECK(static_cast<Co2AbcPeriodResult>(event.co2_abc_result) == Co2AbcPeriodResult::Success);
+    CHECK(co2.abc_periods.back() == sensor_days);
+  }
+  CHECK(co2.abc_periods.size() == 4);
+  CHECK(co2.calibration_requests == 0);
+  CHECK(producer.request_co2_calibration());
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "CO2 calibration reports success rejection and timeout",
+                 "[oneopenair][sensor_producer][co2]") {
+  FakeCO2 co2;
+  Sensors sensors{.co2 = &co2};
+  SensorProducer producer(events, sensors);
+  SensorProducerTestAccess::attach_worker(producer);
+  Co2CalibrationResult expected = Co2CalibrationResult::Success;
+  unsigned expected_checks = 1;
+  SECTION("First acknowledgement") {}
+  SECTION("Last allowed acknowledgement") {
+    co2.checks_until_done = 12;
+    expected_checks = 12;
+  }
+  SECTION("Start command fails") {
+    co2.calibration_accepted = false;
+    expected = Co2CalibrationResult::Failed;
+    expected_checks = 0;
+  }
+  SECTION("Sensor never acknowledges") {
+    co2.checks_until_done = 13;
+    expected = Co2CalibrationResult::Failed;
+    expected_checks = 12;
+  }
+  producer.begin_sampling();
+  REQUIRE(producer.request_co2_calibration());
+  CHECK(co2.calibration_requests == 0);
+  producer.process_next_sample();
+  CHECK(co2.calibration_requests == 1);
+  CHECK(co2.baseline == 400);
+  CHECK(co2.calibration_checks == expected_checks);
+  CHECK(rtos.now_ms == expected_checks * 5000);
+  CHECK(co2.reads == 0);
+  Event event{};
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::Co2CalibrationDone);
+  CHECK(static_cast<Co2CalibrationResult>(event.co2_cal_result) == expected);
+  CHECK_FALSE(RTOS::queue_receive(events, &event, 0));
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "CO2 commands report absent and unsupported sensors",
+                 "[oneopenair][sensor_producer][co2]") {
+  FakeCO2 co2;
+  co2.calibration_supported = false;
+  co2.abc_supported = false;
+  Sensors sensors{};
+  SECTION("Absent") {}
+  SECTION("Unsupported") { sensors.co2 = &co2; }
+  SensorProducer producer(events, sensors);
+  SensorProducerTestAccess::attach_worker(producer);
+  REQUIRE(producer.request_co2_calibration());
+  REQUIRE(producer.request_co2_abc_period(8));
+  producer.process_next_sample();
+  Event event{};
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::Co2CalibrationDone);
+  CHECK(static_cast<Co2CalibrationResult>(event.co2_cal_result) ==
+        Co2CalibrationResult::Unsupported);
+  producer.process_next_sample();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::Co2AbcPeriodDone);
+  CHECK(static_cast<Co2AbcPeriodResult>(event.co2_abc_result) == Co2AbcPeriodResult::Unsupported);
+  CHECK(co2.calibration_requests == 0);
+  CHECK(co2.calibration_checks == 0);
+  CHECK(co2.abc_periods.empty());
+  CHECK(rtos.now_ms == 0);
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "CO2 ABC sensor rejection is reported as failure",
+                 "[oneopenair][sensor_producer][co2]") {
+  FakeCO2 co2;
+  co2.abc_accepted = false;
+  Sensors sensors{.co2 = &co2};
+  SensorProducer producer(events, sensors);
+  SensorProducerTestAccess::attach_worker(producer);
+  REQUIRE(producer.request_co2_abc_period(8));
+  producer.process_next_sample();
+  Event event{};
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::Co2AbcPeriodDone);
+  CHECK(static_cast<Co2AbcPeriodResult>(event.co2_abc_result) == Co2AbcPeriodResult::Failed);
+  CHECK(co2.abc_periods == std::vector<int>{8});
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "CO2 commands arriving during calibration keep their order",
+                 "[oneopenair][sensor_producer][co2]") {
+  FakeCO2 co2;
+  Sensors sensors{.co2 = &co2};
+  SensorProducer producer(events, sensors);
+  SensorProducerTestAccess::attach_worker(producer);
+  co2.on_calibration_check = [&] {
+    REQUIRE(producer.request_co2_abc_period(0));
+    CHECK(co2.abc_periods.empty());
+  };
+  REQUIRE(producer.request_co2_calibration());
+  REQUIRE(producer.request_co2_abc_period(8));
+  producer.process_next_sample();
+  Event event{};
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::Co2CalibrationDone);
+  CHECK(static_cast<Co2CalibrationResult>(event.co2_cal_result) == Co2CalibrationResult::Success);
+  CHECK(co2.abc_periods.empty());
+  for (int days : {8, -1}) {
+    producer.process_next_sample();
+    REQUIRE(RTOS::queue_receive(events, &event, 0));
+    REQUIRE(event.type == EventType::Co2AbcPeriodDone);
+    CHECK(static_cast<Co2AbcPeriodResult>(event.co2_abc_result) == Co2AbcPeriodResult::Success);
+    CHECK(co2.abc_periods.back() == days);
+  }
+  CHECK(co2.abc_periods.size() == 2);
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "CO2 calibration discards old readings only after acceptance",
+                 "[oneopenair][sensor_producer][co2]") {
+  FakeCO2 co2;
+  const bool accepted = GENERATE(false, true);
+  co2.calibration_accepted = accepted;
+  Sensors sensors{.co2 = &co2};
+  SensorProducer producer(events, sensors);
+  SensorProducerTestAccess::attach_worker(producer);
+  producer.begin_sampling();
+  rtos.now_ms = 4000;
+  producer.sample_due();
+  Event event{};
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.sensor_data.co2.co2 == 723);
+
+  REQUIRE(producer.request_co2_calibration());
+  producer.process_next_sample();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::Co2CalibrationDone);
+  co2.valid = false;
+  rtos.now_ms = 12000;
+  producer.sample_due();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::SensorDataReady);
+  CHECK(event.sensor_data.co2.co2 == (accepted ? MeasuresInvalid::CO2 : 723));
+
+  co2.valid = true;
+  co2.ppm = 400;
+  rtos.now_ms = 16000;
+  producer.sample_due();
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  CHECK(event.sensor_data.co2.co2 == (accepted ? 400 : 562));
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "Sensor producer waits on commands until the next sample",
+                 "[oneopenair][sensor_producer][co2]") {
+  RTOS::queue_delete(events);
+  events = RTOS::queue_create(2, sizeof(Event));
+  REQUIRE(events);
+  FakeCO2 co2;
+  Sensors sensors{.co2 = &co2};
+  SensorProducer producer(events, sensors);
+  SensorProducerTestAccess::attach_worker(producer);
+  producer.begin_sampling();
+  producer.process_next_sample();
+  CHECK(rtos.last_timeout_ms == 4000);
+  CHECK(rtos.now_ms == 4000);
+  CHECK(co2.reads == 0);
+
+  REQUIRE(producer.request_co2_abc_period(1));
+  producer.process_next_sample();
+  CHECK(rtos.now_ms == 4000);
+  CHECK(co2.reads == 1);
+  Event event{};
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::SensorDataReady);
+  CHECK(event.sensor_data.co2.co2 == 723);
+  REQUIRE(RTOS::queue_receive(events, &event, 0));
+  REQUIRE(event.type == EventType::Co2AbcPeriodDone);
+  CHECK(static_cast<Co2AbcPeriodResult>(event.co2_abc_result) == Co2AbcPeriodResult::Success);
+  CHECK(rtos.task_notifications == 0);
+}
+
+TEST_CASE_METHOD(EventQueueFixture, "Sensor startup applies restored ABC before reading sensors",
+                 "[oneopenair][orchestrator][co2]") {
+  FakeConfigStore store;
+  Settings writer(store);
+  SettingsData previous;
+  previous.co2_abc_days = 3;
+  REQUIRE(writer.update(SettingsSource::Local, previous) == SettingsUpdateResult::Applied);
+  SettingsData saved;
+  saved.co2_abc_days = GENERATE(0, 8, 200);
+  REQUIRE(writer.update(SettingsSource::Local, saved) == SettingsUpdateResult::Applied);
+  Settings settings(store);
+  REQUIRE(settings.load() == ConfigStoreResult::OK);
+
+  FakeCO2 co2;
+  Sensors sensors{.co2 = &co2};
+  SensorProducer producer(events, sensors);
+  LedService leds;
+  const gpio::Operations gpio_ops{};
+  TouchService touch{gpio::Hal{gpio_ops}};
+  DisplayService display;
+  unsigned feeds = 0;
+  PeriodicTimer watchdog([&] { ++feeds; });
+  REQUIRE(watchdog.start(1000, rtos.now_ms));
+  Orchestrator orchestrator(events, {producer, touch, leds, display, watchdog}, settings);
+  // Host task creation fails; run the configured worker synchronously up to its first read.
+  CHECK_FALSE(orchestrator.start());
+  CHECK(co2.abc_periods.empty());
+  SensorProducerTestAccess::attach_worker(producer);
+  struct FirstRead {};
+  co2.on_read = [&] {
+    CHECK(co2.abc_periods == std::vector<int>{saved.co2_abc_days == 0 ? -1 : saved.co2_abc_days});
+    throw FirstRead{};
+  };
+  CHECK_THROWS_AS(SensorProducerTestAccess::run(producer), FirstRead);
+  co2.on_read = {};
+  CHECK(co2.reads == 1);
+  REQUIRE(orchestrator.process_next_event());
+
+  auto updated = settings.data();
+  updated.co2_abc_days = 1;
+  REQUIRE(settings.update(SettingsSource::Cloud, updated) == SettingsUpdateResult::Applied);
+  REQUIRE(producer.request_co2_abc_period(settings.data().co2_abc_days));
+  producer.process_next_sample();
+  CHECK(co2.abc_periods.size() == 2);
+  CHECK(co2.abc_periods.back() == 1);
+  REQUIRE(orchestrator.process_next_event());
+
+  REQUIRE(producer.request_co2_calibration());
+  producer.process_next_sample();
+  REQUIRE(orchestrator.process_next_event());
+  CHECK(feeds == 2);
+}
+
+TEST_CASE("Sensor producer releases its command queue when startup fails",
+          "[oneopenair][sensor_producer][co2]") {
+  class TrackingRtos final : public ClockedRtos {
+  public:
+    TrackingRtos() { RTOS::set_instance(this); }
+    ~TrackingRtos() override { RTOS::set_instance(nullptr); }
+    RtosQueueHandle queue_create_impl(uint32_t length, uint32_t item_size) override {
+      ++attempts;
+      return fail_queue ? nullptr : FreeRTOS::queue_create_impl(length, item_size);
+    }
+    void queue_delete_impl(RtosQueueHandle queue) override {
+      if (queue) {
+        ++releases;
+      }
+      FreeRTOS::queue_delete_impl(queue);
+    }
+    bool fail_queue = true;
+    unsigned attempts = 0;
+    unsigned releases = 0;
+  } rtos;
+  Sensors sensors{};
+  {
+    SensorProducer producer(nullptr, sensors);
+    CHECK(rtos.attempts == 0);
+    CHECK_FALSE(producer.start({.co2_abc_days = -1}));
+    CHECK_FALSE(producer.start({.co2_abc_days = 201}));
+    CHECK(rtos.attempts == 0);
+    CHECK_FALSE(producer.start({}));
+    CHECK(rtos.attempts == 1);
+    CHECK(rtos.releases == 0);
+
+    // Host task creation fails after allocating the queue.
+    rtos.fail_queue = false;
+    CHECK_FALSE(producer.start({}));
+    CHECK_FALSE(producer.start({}));
+    CHECK(rtos.attempts == 3);
+    CHECK(rtos.releases == 2);
+    CHECK_FALSE(producer.request_co2_calibration());
+    CHECK_FALSE(producer.request_co2_abc_period(8));
+  }
+  CHECK(rtos.releases == 2);
+}
 
 TEST_CASE("Gas sampler allocates on start and releases its queue on startup failure",
           "[oneopenair][sensor_producer]") {

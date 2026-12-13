@@ -15,6 +15,11 @@ public:
   SampleWindow(size_t capacity, float unavailable)
       : _capacity(std::clamp<size_t>(capacity, 1, MAX_CAPACITY)), _unavailable(unavailable) {}
 
+  void clear() {
+    _next = 0;
+    _count = 0;
+  }
+
   void add(uint64_t sampled_at_ms, float value, bool valid) {
     if (!valid || !std::isfinite(value)) {
       return;

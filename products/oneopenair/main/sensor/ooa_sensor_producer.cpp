@@ -23,6 +23,10 @@ constexpr char TAG[] = "SensorProducer";
 constexpr uint32_t TASK_STACK_BYTES = 4096;
 constexpr uint32_t TASK_PRIORITY = 5;
 constexpr uint32_t MIN_TASK_WAIT_MS = 10; // One tick with the product's 100 Hz scheduler.
+constexpr uint32_t COMMAND_QUEUE_DEPTH = 4;
+constexpr uint32_t CALIBRATION_CHECK_INTERVAL_MS = 5000;
+constexpr int CALIBRATION_MAX_ATTEMPTS = 12;
+constexpr int MAX_ABC_DAYS = 200;
 
 } // namespace
 
@@ -36,14 +40,46 @@ SensorProducer::SensorProducer(RtosQueueHandle events, const Sensors &sensors)
   }
 }
 
-bool SensorProducer::start() {
-  return RTOS::task_create(task_entry, "sensor_producer", TASK_STACK_BYTES, this, TASK_PRIORITY,
-                           nullptr);
+SensorProducer::~SensorProducer() { RTOS::queue_delete(_commands); }
+
+bool SensorProducer::start(const Config &config) {
+  if (_commands) {
+    return true;
+  }
+  if (config.co2_abc_days < 0 || config.co2_abc_days > MAX_ABC_DAYS) {
+    return false;
+  }
+  _config = config;
+  _commands = RTOS::queue_create(COMMAND_QUEUE_DEPTH, sizeof(Command));
+  if (!_commands) {
+    return false;
+  }
+  if (!RTOS::task_create(task_entry, "sensor_producer", TASK_STACK_BYTES, this, TASK_PRIORITY,
+                         nullptr)) {
+    RTOS::queue_delete(_commands);
+    _commands = nullptr;
+    return false;
+  }
+  return true;
+}
+
+bool SensorProducer::request_co2_calibration() {
+  const Command command{.type = CommandType::CalibrateCo2};
+  return RTOS::queue_send(_commands, &command);
+}
+
+bool SensorProducer::request_co2_abc_period(int days) {
+  if (days < 0 || days > MAX_ABC_DAYS) {
+    return false;
+  }
+  const Command command{.type = CommandType::SetCo2AbcPeriod, .days = days};
+  return RTOS::queue_send(_commands, &command);
 }
 
 void SensorProducer::task_entry(void *arg) { static_cast<SensorProducer *>(arg)->run(); }
 
 void SensorProducer::run() {
+  handle_command({.type = CommandType::SetCo2AbcPeriod, .days = _config.co2_abc_days});
   if (_gas && !_gas->start()) {
     AG_LOGW(TAG, "Failed to start gas sampler");
     _gas.reset();
@@ -74,7 +110,61 @@ void SensorProducer::begin_sampling() {
 }
 
 void SensorProducer::process_next_sample() {
-  RTOS::task_notify_take(std::max(MIN_TASK_WAIT_MS, sample_due()));
+  const auto timeout_ms = std::max(MIN_TASK_WAIT_MS, sample_due());
+  Command command{};
+  if (_commands && RTOS::queue_receive(_commands, &command, timeout_ms)) {
+    handle_command(command);
+  }
+}
+
+void SensorProducer::handle_command(const Command &command) {
+  Event event{};
+  switch (command.type) {
+  case CommandType::CalibrateCo2: {
+    const auto result = calibrate_co2();
+    event.type = EventType::Co2CalibrationDone;
+    event.co2_cal_result = static_cast<uint8_t>(result);
+    break;
+  }
+  case CommandType::SetCo2AbcPeriod: {
+    const auto result = set_co2_abc_period_days(command.days);
+    event.type = EventType::Co2AbcPeriodDone;
+    event.co2_abc_result = static_cast<uint8_t>(result);
+    break;
+  }
+  }
+  if (!RTOS::queue_send(_events, &event, UINT32_MAX)) {
+    AG_LOGW(TAG, "CO2 command result not delivered");
+  }
+}
+
+Co2CalibrationResult SensorProducer::calibrate_co2() {
+  if (!_sensors.co2 || !_sensors.co2->supports_calibration()) {
+    return Co2CalibrationResult::Unsupported;
+  }
+  if (!_sensors.co2->do_baseline_calibration()) {
+    return Co2CalibrationResult::Failed;
+  }
+
+  AG_LOGI(TAG, "CO2 baseline calibration started");
+  _co2.clear();
+  for (int attempt = 0; attempt < CALIBRATION_MAX_ATTEMPTS; ++attempt) {
+    RTOS::delay_ms(CALIBRATION_CHECK_INTERVAL_MS);
+    if (_sensors.co2->is_baseline_calibration_done()) {
+      return Co2CalibrationResult::Success;
+    }
+  }
+  return Co2CalibrationResult::Failed;
+}
+
+Co2AbcPeriodResult SensorProducer::set_co2_abc_period_days(int days) {
+  if (!_sensors.co2 || !_sensors.co2->supports_abc_period_configuration()) {
+    return Co2AbcPeriodResult::Unsupported;
+  }
+  AG_LOGI(TAG, "Applying CO2 ABC period: %d days", days);
+  const int sensor_days = days == 0 ? -1 : days;
+  return _sensors.co2->set_abc_period_days(sensor_days) ? Co2AbcPeriodResult::Success
+                                                        : Co2AbcPeriodResult::Failed;
 }
 
 uint32_t SensorProducer::sample_due() {

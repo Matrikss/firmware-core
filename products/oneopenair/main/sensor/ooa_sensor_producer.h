@@ -21,12 +21,26 @@
 #include "rtos.h"
 
 struct Sensors;
+enum class Co2CalibrationResult : uint8_t;
+enum class Co2AbcPeriodResult : uint8_t;
 
 class SensorProducer {
 public:
+  struct Config {
+    int co2_abc_days = 8; // Zero disables ABC.
+  };
+
   SensorProducer(RtosQueueHandle events, const Sensors &sensors);
+  ~SensorProducer();
+  SensorProducer(const SensorProducer &) = delete;
+  SensorProducer &operator=(const SensorProducer &) = delete;
+
   // Called once at startup. The producer and its drivers live for the application lifetime.
-  bool start();
+  bool start(const Config &config);
+
+  // Nonblocking. Return true when queued; completion is reported through the event queue.
+  bool request_co2_calibration();
+  bool request_co2_abc_period(int days); // Zero disables ABC.
 
   // Single-task scheduling operations, also used with a simulated clock in host tests.
   void begin_sampling();
@@ -37,8 +51,17 @@ private:
 #ifdef TEST_HOST
   friend class SensorProducerTestAccess;
 #endif
+  enum class CommandType : uint8_t { CalibrateCo2, SetCo2AbcPeriod };
+  struct Command {
+    CommandType type;
+    int days = 0;
+  };
+
   static void task_entry(void *arg);
   void run();
+  void handle_command(const Command &command);
+  Co2CalibrationResult calibrate_co2();
+  Co2AbcPeriodResult set_co2_abc_period_days(int days);
   void sample_co2();
   void sample_pm();
   void sample_temp_hum();
@@ -58,7 +81,9 @@ private:
   static constexpr size_t GAS_SAMPLES = 12;
 
   RtosQueueHandle _events;
+  RtosQueueHandle _commands = nullptr;
   const Sensors &_sensors;
+  Config _config;
   std::optional<GasSampler> _gas;
 
   SampleWindow _co2{CO2_SAMPLES, MeasuresInvalid::CO2};

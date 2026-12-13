@@ -80,7 +80,8 @@ bool Orchestrator::start() {
   if (!_svc.touch_service.start(_events)) {
     AG_LOGW(TAG, "Failed to start touch service");
   }
-  return _svc.sensor_producer.start();
+  const SensorProducer::Config sensor_config{.co2_abc_days = _settings.data().co2_abc_days};
+  return _svc.sensor_producer.start(sensor_config);
 }
 
 void Orchestrator::run() {
@@ -119,6 +120,14 @@ bool Orchestrator::process_next_event() {
       break;
     case EventType::TouchChanged:
       handle_touch(event.touch);
+      break;
+    case EventType::Co2CalibrationDone:
+      AG_LOGI(TAG, "CO2 calibration completed: result=%u",
+              static_cast<unsigned>(event.co2_cal_result));
+      break;
+    case EventType::Co2AbcPeriodDone:
+      AG_LOGI(TAG, "CO2 ABC period completed: result=%u",
+              static_cast<unsigned>(event.co2_abc_result));
       break;
     }
   }
