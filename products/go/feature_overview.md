@@ -4,8 +4,8 @@ This overview is for Go users, product and support teams, and other
 non-engineering readers. Describe available features, what users observe, and
 how they use the device in plain language. Avoid second-person pronouns.
 Use direct instructions for actions, such as “Press Power to unlock Go.”
-Keep firmware internals, protocol details, and developer terminology in the
-linked technical documentation.
+Exclude firmware internals, protocol details, developer terminology, links to
+other documents, and third-party integration behavior.
 
 AirGradient Go is a portable air quality monitor for measuring personal air
 quality while moving or while placed in one location. It combines environmental
@@ -207,7 +207,8 @@ Main BLE features:
 - Separate TVOC/NOx indices and raw sensor values in live readings and
   downloaded routes and measurement logs, when available.
 - GPS data while tracking or when GPS is enabled.
-- Battery, charging, tracking, GPS, and storage status.
+- Standard Bluetooth battery reporting for remaining percentage and charging status.
+- Tracking, GPS, and storage status.
 - Reading and changing device settings.
 - Starting, pausing, resuming, and stopping tracking.
 - Clearing data.

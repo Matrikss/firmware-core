@@ -264,6 +264,18 @@ Safety shutdown takes precedence over charging feedback, and normal background
 screen suppression applies. Full polling retains its own PMID recovery check;
 the fast path requests a health check on a transition. Tracking transitions have
 their own Status notifications.
+
+Both BMS polling paths also call `BleService::update_battery()` while the data
+BLE server is initialized. The full poll supplies the current percentage and
+power state; the fast poll supplies charging/source updates with the last
+full-poll percentage. This runs even when the coarse charging state is unchanged,
+so the Battery Service can compare its encoded values independently of the
+custom Status delta. The orchestrator seeds battery values before advertising
+and on connection without adding another timer or extending BLE availability.
+See [Battery Service](../go_ble_client.md#10-battery-service) for the client contract
+and the [shared service](../../../components/airgradient-ble/README.md#battery-service)
+for caller and lifetime requirements.
+
 GPS fix events update the internal GPS cache. Gaining or losing a valid fix
 requests a background display update; coordinate, satellite-count, and 2D/3D
 changes alone do not repaint Home. Rejected submissions use the Home retry path,

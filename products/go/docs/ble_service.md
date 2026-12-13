@@ -456,7 +456,7 @@ stateDiagram-v2
   [History errors](../go_ble_client.md#8-history-characteristic).
 - History batching assumes the documented payload budget; the declared
   `MIN_USEFUL_MTU` constant does not enforce an MTU gate. Follow the
-  [MTU requirements](../go_ble_client.md#12-mtu-considerations);
+  [MTU requirements](../go_ble_client.md#13-mtu-considerations);
   do not assume large notifications are fragmented like reads.
 
 ## Build Integration

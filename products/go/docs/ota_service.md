@@ -95,7 +95,7 @@ sequenceDiagram
 
 For BLE, the orchestrator ignores pending START requests while tracking is
 Recording or Paused, without sending an OTA response. Clients must stop tracking
-before requesting an update. See the [client constraints](../go_ble_client.md#115-constraints).
+before requesting an update. See the [client constraints](../go_ble_client.md#125-constraints).
 For an admitted transfer, the orchestrator quiesces before `run_ble()`. The shared BLE service
 drives begin/finish on the caller task, while Data characteristic writes arrive
 on the NimBLE host task. See the component's
