@@ -29,6 +29,24 @@ TEST_CASE("OneOpenAir compares each settings field", "[oneopenair][settings]") {
   SECTION("TVOC learning offset") { changed.tvoc_learning_offset = 1; }
   SECTION("NOx learning offset") { changed.nox_learning_offset = 1000; }
   SECTION("extended PM measures") { changed.extended_pm_measures = true; }
+  SECTION("PM correction name") { changed.corrections.pm25.algorithm = "factory_calibration"; }
+  SECTION("PM correction scale") { changed.corrections.pm25.correction.scaling_factor = 0.03f; }
+  SECTION("PM correction intercept") { changed.corrections.pm25.correction.intercept = -1.0f; }
+  SECTION("PM EPA adjustment") { changed.corrections.pm25.correction.use_epa2021 = true; }
+  SECTION("temperature correction name") { changed.corrections.temperature.algorithm = "custom"; }
+  SECTION("temperature correction scale") {
+    changed.corrections.temperature.correction.scaling_factor = 0.9f;
+  }
+  SECTION("temperature correction intercept") {
+    changed.corrections.temperature.correction.intercept = -2.0f;
+  }
+  SECTION("humidity correction name") { changed.corrections.humidity.algorithm = "custom"; }
+  SECTION("humidity correction scale") {
+    changed.corrections.humidity.correction.scaling_factor = 1.1f;
+  }
+  SECTION("humidity correction intercept") {
+    changed.corrections.humidity.correction.intercept = 3.0f;
+  }
   SECTION("offline mode") { changed.offline_mode = true; }
   SECTION("cloud connection") { changed.cloud_connection = false; }
   SECTION("upload preference") { changed.post_data_to_cloud = false; }
@@ -60,6 +78,7 @@ TEST_CASE("OneOpenAir restores Indoor defaults when settings are absent",
   CHECK(settings.tvoc_learning_offset == 12);
   CHECK(settings.nox_learning_offset == 12);
   CHECK_FALSE(settings.extended_pm_measures);
+  CHECK(settings.corrections == CorrectionSettings{});
   CHECK_FALSE(settings.offline_mode);
   CHECK(settings.cloud_connection);
   CHECK(settings.post_data_to_cloud);
@@ -466,8 +485,9 @@ TEST_CASE("OneOpenAir reset persists every default regardless of current setting
   CHECK(settings.equals(defaults));
   CHECK(store.commit_count == 1);
   CHECK(store._ints.size() == 9);
-  CHECK(store._bools.size() == 5);
-  CHECK(store._strings.size() == 3);
+  CHECK(store._bools.size() == 6);
+  CHECK(store._strings.size() == 6);
+  CHECK(store._floats.size() == 6);
   CHECK(store._ints.at("db") == defaults.display_brightness);
   CHECK(store._strings.at("ctry") == defaults.country);
   CHECK(store._bools.at("ce"));

@@ -29,7 +29,8 @@ unavailable. [Sensor producer](sensor_producer.md) ·
 ## From Readings to Pixels
 
 1. At startup, after each sensor event, and after a touch input that changes
-   the view, the orchestrator passes its latest readings to
+   the view, the orchestrator passes its latest raw readings, the active
+   correction settings, and `display_compensated_values` to
    `UIManager::build_update()`. The UI manager selects the screen of the
    current view, adds the readings, the view position and the data only that
    screen shows, and returns a `DisplayUpdate` by value: the `DisplayValues`
@@ -51,14 +52,45 @@ unavailable. [Sensor producer](sensor_producer.md) ·
    [Home layouts](../main/display/screens/ooa_home_screen.cpp) ·
    [Panel interface and driver](../../../components/airgradient-display/README.md)
 
+## Raw and Corrected Readings
+
+The orchestrator retains and logs uncorrected producer readings. The UI manager
+uses those readings directly when `display_compensated_values` is false
+(the default). When true, it derives a separate display snapshot with corrected
+PM2.5, temperature, and humidity. Other fields are unchanged. PM2.5 glance
+levels use the displayed value; System sensor status uses the raw readings.
+The UI manager receives correction values from the orchestrator and does not
+access the settings service.
+
+Corrections preserve invalid readings. Count-based PM algorithms require
+PM0.3 counts as well as valid PM2.5; SPS30 does not provide that count, so
+these corrections leave corrected PM2.5 unavailable on that sensor. EPA uses
+raw humidity, independently of the displayed humidity correction. The shared
+component owns the calculation and fallback rules.
+[Supported names](settings.md#named-corrections) ·
+[Shared correction behavior](../../../components/airgradient-common/README.md#corrections-and-air-quality)
+
+Each display update uses the current settings, so a correction change takes
+effect on the next redraw without changing raw readings or discarding history.
+The current Home views do not provide controls to edit corrections or request
+calibration.
+
 ## Trend History
 
-The UI manager keeps a trend of CO₂, PM2.5, temperature and humidity in RAM.
+The UI manager keeps raw trends of CO₂, PM2.5, PM0.3 particle counts,
+temperature, and humidity in RAM. PM0.3 history supplies correction inputs
+and has no separate Home view.
 Each trend holds 180 points over one hour, one per 20-second bucket. Every
 published average is added to the open bucket. When a bucket's time has
 passed, it is closed as the mean of its samples, or as a gap when none
 arrived; a gap breaks the line. The history starts empty at each boot.
 [Trend](../main/ui/ooa_trend.h)
+
+When building a corrected plot, the UI manager corrects each stored point
+individually. PM2.5 uses the raw PM0.3 count and humidity from the matching
+20-second bucket. All histories share the bucket clock, including gaps and
+ring-buffer rollover. A point that cannot be corrected becomes a gap; changing
+the correction or returning to raw display reuses the retained raw history.
 
 A snapshot carries the points as whole numbers in the shown unit
 (temperature with one decimal), oldest first. The axis limits are the range
@@ -122,3 +154,7 @@ and that trend and System snapshots carry their points and device details.
 oldest point dropping out.
 [UI model tests](../tests/ooa_ui_model.tests.cpp) cover view navigation and
 the CO₂ and PM2.5 levels.
+[Correction integration tests](../tests/ooa_orchestrator.tests.cpp) cover raw
+and corrected snapshots, runtime correction changes, invalid inputs, and
+history preservation. UI manager tests also cover per-point PM correction,
+matching historical humidity, and aligned PM count history after rollover.

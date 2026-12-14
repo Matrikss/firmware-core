@@ -22,6 +22,7 @@ public:
   unsigned task_notifications = 0;
 
   uint64_t get_time_ms_impl() override { return now_ms; }
+  void delay_ms_impl(uint32_t ms) override { now_ms += ms; }
   void task_notify_send_impl(RtosTaskHandle, uint32_t) override { ++task_notifications; }
   bool queue_receive_impl(RtosQueueHandle queue, void *item, uint32_t timeout_ms) override {
     last_timeout_ms = timeout_ms;

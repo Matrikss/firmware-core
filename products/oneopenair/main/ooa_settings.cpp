@@ -30,6 +30,17 @@ constexpr char KEY_CONFIG_CONTROL[] = "cc";
 constexpr char KEY_HTTP_DOMAIN[] = "hd";
 constexpr char KEY_MQTT_BROKER[] = "mbu";
 
+constexpr char KEY_PM25_ALGORITHM[] = "mc_pa";
+constexpr char KEY_PM25_SCALING_FACTOR[] = "mc_ps";
+constexpr char KEY_PM25_INTERCEPT[] = "mc_pi";
+constexpr char KEY_PM25_EPA[] = "mc_pe";
+constexpr char KEY_TEMPERATURE_ALGORITHM[] = "mc_ta";
+constexpr char KEY_TEMPERATURE_SCALING_FACTOR[] = "mc_ts";
+constexpr char KEY_TEMPERATURE_INTERCEPT[] = "mc_ti";
+constexpr char KEY_HUMIDITY_ALGORITHM[] = "mc_ha";
+constexpr char KEY_HUMIDITY_SCALING_FACTOR[] = "mc_hs";
+constexpr char KEY_HUMIDITY_INTERCEPT[] = "mc_hi";
+
 constexpr int MAX_BRIGHTNESS = 100;
 constexpr int MAX_ABC_DAYS = 200; // S8 register limit is 4800 hours.
 constexpr int MAX_LEARNING_HOURS = 1000;
@@ -113,6 +124,88 @@ bool record_read(ConfigStoreResult &status, ConfigStoreResult read) {
     status = ConfigStoreResult::OK;
   }
   return read == ConfigStoreResult::OK;
+}
+
+bool read_correction_parameters(ConfigStore &store, const char *algorithm_key,
+                                const char *scaling_factor_key, const char *intercept_key,
+                                std::string &algorithm, float &scaling_factor, float &intercept,
+                                ConfigStoreResult &status) {
+  // Read every key so a missing field cannot hide a later backend error.
+  const bool has_algorithm = record_read(status, store.get_string(algorithm_key, algorithm));
+  const bool has_scale = record_read(status, store.get_float(scaling_factor_key, scaling_factor));
+  const bool has_intercept = record_read(status, store.get_float(intercept_key, intercept));
+  return has_algorithm && has_scale && has_intercept;
+}
+
+void load_pm25_correction(ConfigStore &store, Pm25CorrectionSettings &settings,
+                          ConfigStoreResult &status) {
+  Pm25CorrectionSettings candidate;
+  const bool complete = read_correction_parameters(
+      store, KEY_PM25_ALGORITHM, KEY_PM25_SCALING_FACTOR, KEY_PM25_INTERCEPT, candidate.algorithm,
+      candidate.correction.scaling_factor, candidate.correction.intercept, status);
+  const bool has_epa =
+      record_read(status, store.get_bool(KEY_PM25_EPA, candidate.correction.use_epa2021));
+  Pm25Correction resolved;
+  if (complete && has_epa && resolve_pm25_correction(candidate, resolved)) {
+    candidate.correction = resolved;
+    settings = candidate;
+  }
+}
+
+void load_linear_correction(ConfigStore &store, const char *algorithm_key,
+                            const char *scaling_factor_key, const char *intercept_key,
+                            LinearCorrectionSettings &settings, ConfigStoreResult &status) {
+  LinearCorrectionSettings candidate;
+  const bool complete = read_correction_parameters(
+      store, algorithm_key, scaling_factor_key, intercept_key, candidate.algorithm,
+      candidate.correction.scaling_factor, candidate.correction.intercept, status);
+  LinearCorrection resolved;
+  if (complete && resolve_linear_correction(candidate, resolved)) {
+    candidate.correction = resolved;
+    settings = candidate;
+  }
+}
+
+bool save_correction_parameters(ConfigStore &store, const char *algorithm_key,
+                                const char *scaling_factor_key, const char *intercept_key,
+                                const std::string &algorithm, float scaling_factor,
+                                float intercept) {
+  return store.set_string(algorithm_key, algorithm) == ConfigStoreResult::OK &&
+         store.set_float(scaling_factor_key, scaling_factor) == ConfigStoreResult::OK &&
+         store.set_float(intercept_key, intercept) == ConfigStoreResult::OK;
+}
+
+bool save_linear_correction(ConfigStore &store, const char *algorithm_key,
+                            const char *scaling_factor_key, const char *intercept_key,
+                            const LinearCorrectionSettings &settings,
+                            const LinearCorrectionSettings &previous, bool write_all) {
+  if (!write_all && settings == previous) {
+    return true;
+  }
+  return save_correction_parameters(store, algorithm_key, scaling_factor_key, intercept_key,
+                                    settings.algorithm, settings.correction.scaling_factor,
+                                    settings.correction.intercept);
+}
+
+bool save_corrections(ConfigStore &store, const CorrectionSettings &settings,
+                      const CorrectionSettings &previous, bool write_all) {
+  // Persist complete changed groups, including coefficients still at their defaults.
+  if (write_all || settings.pm25 != previous.pm25) {
+    if (!save_correction_parameters(store, KEY_PM25_ALGORITHM, KEY_PM25_SCALING_FACTOR,
+                                    KEY_PM25_INTERCEPT, settings.pm25.algorithm,
+                                    settings.pm25.correction.scaling_factor,
+                                    settings.pm25.correction.intercept) ||
+        store.set_bool(KEY_PM25_EPA, settings.pm25.correction.use_epa2021) !=
+            ConfigStoreResult::OK) {
+      return false;
+    }
+  }
+  return save_linear_correction(store, KEY_TEMPERATURE_ALGORITHM, KEY_TEMPERATURE_SCALING_FACTOR,
+                                KEY_TEMPERATURE_INTERCEPT, settings.temperature,
+                                previous.temperature, write_all) &&
+         save_linear_correction(store, KEY_HUMIDITY_ALGORITHM, KEY_HUMIDITY_SCALING_FACTOR,
+                                KEY_HUMIDITY_INTERCEPT, settings.humidity, previous.humidity,
+                                write_all);
 }
 
 bool write_string_setting(ConfigStore &store, const char *key, const std::string &previous,
@@ -230,6 +323,9 @@ bool write_settings(ConfigStore &store, const SettingsData &settings, const Sett
   if (!save_sensor_settings(store, settings, previous, write_all)) {
     return false;
   }
+  if (!save_corrections(store, settings.corrections, previous.corrections, write_all)) {
+    return false;
+  }
   if (!save_connectivity(store, settings, previous, write_all)) {
     return false;
   }
@@ -289,6 +385,20 @@ void Settings::print() const {
           "extended_pm_measures=%d",
           _data.co2_abc_days, _data.tvoc_learning_offset, _data.nox_learning_offset,
           _data.extended_pm_measures);
+  const auto &corrections = _data.corrections;
+  AG_LOGI(TAG, "pm25_correction=%s scaling_factor=%g intercept=%g use_epa2021=%d",
+          corrections.pm25.algorithm.c_str(),
+          static_cast<double>(corrections.pm25.correction.scaling_factor),
+          static_cast<double>(corrections.pm25.correction.intercept),
+          corrections.pm25.correction.use_epa2021);
+  AG_LOGI(TAG, "temperature_correction=%s scaling_factor=%g intercept=%g",
+          corrections.temperature.algorithm.c_str(),
+          static_cast<double>(corrections.temperature.correction.scaling_factor),
+          static_cast<double>(corrections.temperature.correction.intercept));
+  AG_LOGI(TAG, "humidity_correction=%s scaling_factor=%g intercept=%g",
+          corrections.humidity.algorithm.c_str(),
+          static_cast<double>(corrections.humidity.correction.scaling_factor),
+          static_cast<double>(corrections.humidity.correction.intercept));
   AG_LOGI(TAG,
           "offline_mode=%d cloud_connection=%d post_data_to_cloud=%d "
           "configuration_control=%d http_domain=%s mqtt_broker_url=%s",
@@ -346,6 +456,12 @@ ConfigStoreResult Settings::load() {
     _data.extended_pm_measures = flag;
   }
 
+  load_pm25_correction(_store, _data.corrections.pm25, status);
+  load_linear_correction(_store, KEY_TEMPERATURE_ALGORITHM, KEY_TEMPERATURE_SCALING_FACTOR,
+                         KEY_TEMPERATURE_INTERCEPT, _data.corrections.temperature, status);
+  load_linear_correction(_store, KEY_HUMIDITY_ALGORITHM, KEY_HUMIDITY_SCALING_FACTOR,
+                         KEY_HUMIDITY_INTERCEPT, _data.corrections.humidity, status);
+
   if (record_read(status, _store.get_bool(KEY_OFFLINE, flag))) {
     _data.offline_mode = flag;
   }
@@ -374,16 +490,24 @@ ConfigStoreResult Settings::load() {
 SettingsUpdateResult Settings::reset() { return persist(SettingsData{}, /*write_all=*/true); }
 
 SettingsUpdateResult Settings::update(SettingsSource source, const SettingsData &target) {
-  if (equals(target)) {
+  SettingsData next = target;
+  MeasurementCorrections resolved;
+  const bool corrections_valid = resolve_measurement_corrections(next.corrections, resolved);
+  if (corrections_valid) {
+    next.corrections.pm25.correction = resolved.pm25;
+    next.corrections.temperature.correction = resolved.temperature;
+    next.corrections.humidity.correction = resolved.humidity;
+  }
+  if (equals(next)) {
     return SettingsUpdateResult::Unchanged;
   }
-  if (!update_allowed(source, _data, target)) {
+  if (!update_allowed(source, _data, next)) {
     return SettingsUpdateResult::Forbidden;
   }
-  if (!valid_settings(target)) {
+  if (!corrections_valid || !valid_settings(next)) {
     return SettingsUpdateResult::Invalid;
   }
-  return persist(target);
+  return persist(next);
 }
 
 SettingsUpdateResult Settings::set_offline_mode(bool enabled) {

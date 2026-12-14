@@ -15,20 +15,22 @@ struct GasSample {
   TVOCNOxData data;
 };
 
-// Application-lifetime worker. Only the gas task accesses the SGP41 and its algorithms.
+// Start/stop belong to the producer task. Only the worker reads while sampling is active.
 class GasSampler {
 public:
   static constexpr uint32_t SAMPLE_INTERVAL_MS = 1000;
   explicit GasSampler(TVOCNOxSensor &sensor);
   ~GasSampler();
-  bool start();
+  bool start(int tvoc_learning_offset, int nox_learning_offset);
+  void stop();
 
   // Sensor producer side.
   void set_compensation(const TempHumData &ambient);
   bool receive(GasSample &sample, uint32_t timeout_ms);
 
-  // Gas task side. Call sample_due only after successful conditioning startup.
-  bool begin_sampling();
+  // Configure while stopped. Call sample_due only after successful conditioning startup.
+  bool begin_sampling(int tvoc_learning_offset = GasIndexProcessor::DEFAULT_LEARNING_OFFSET_HOURS,
+                      int nox_learning_offset = GasIndexProcessor::DEFAULT_LEARNING_OFFSET_HOURS);
   uint32_t sample_due();
 
 private:
@@ -41,6 +43,8 @@ private:
   TVOCNOxSensor &_sensor;
   GasIndexProcessor _gas_index;
   RtosQueueHandle _samples = nullptr;
+  RtosTaskHandle _task = nullptr;
+  RtosBinarySemaphore _stopped;
   std::optional<RtosMutex> _ambient_mutex;
   TempHumData _ambient{};
   uint64_t _next_read_ms = 0;

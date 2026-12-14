@@ -13,7 +13,10 @@ target_include_directories(oneopenair_test_u8g2 PUBLIC "${U8G2_DIR}/src")
 
 add_executable(oneopenair_orchestrator_tests
     ooa_settings.tests.cpp
+    ooa_corrections.tests.cpp
+    ooa_correction_settings.tests.cpp
     ../main/ooa_settings.cpp
+    ../main/ooa_corrections.cpp
     ooa_board_identity.tests.cpp
     ooa_display_service.tests.cpp
     ooa_refresh_policy.tests.cpp
@@ -49,6 +52,7 @@ target_include_directories(oneopenair_orchestrator_tests PRIVATE ../main
 )
 target_link_libraries(oneopenair_orchestrator_tests PRIVATE
     airgradient_common_rtos_test_support
+    airgradient_common_correction_test_support
     sensors_test_support
     oneopenair_test_u8g2
     Catch2::Catch2WithMain

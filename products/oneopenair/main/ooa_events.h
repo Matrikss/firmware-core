@@ -17,7 +17,13 @@
 
 #include "ooa_types.h"
 
-enum class EventType : uint8_t { SensorDataReady, TouchChanged };
+enum class EventType : uint8_t {
+  SensorDataReady,
+  TouchChanged,
+  Co2CalibrationDone,
+  Co2AbcPeriodDone,
+  TvocNoxLearningOffsetDone,
+};
 
 struct TouchEvent {
   TouchPad pad;
@@ -29,6 +35,9 @@ struct Event {
   union {
     SensorData sensor_data;
     TouchEvent touch;
+    uint8_t co2_cal_result;                  // Co2CalibrationResult
+    uint8_t co2_abc_result;                  // Co2AbcPeriodResult
+    uint8_t tvoc_nox_learning_offset_result; // TvocNoxLearningOffsetResult
   };
 };
 

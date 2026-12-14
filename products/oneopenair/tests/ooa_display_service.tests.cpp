@@ -15,22 +15,13 @@
 #include "display/ooa_display_service.h"
 #include "led/ooa_led_service.h"
 #include "ooa_event_queue_fixture.h"
+#include "ooa_display_service_test_access.h"
 #include "ooa_orchestrator.h"
 #include "ooa_settings.h"
 #include "fake_config_store.h"
 #include "sensor/ooa_sensor_producer.h"
 #include "services/sensor_manager.h"
 #include "touch/ooa_touch_service.h"
-
-class DisplayServiceTestAccess {
-public:
-  // Host RTOS tasks are stepped synchronously.
-  static void attach_worker(DisplayService &service) {
-    REQUIRE(service._finished.create());
-    service._task = &service;
-  }
-  static uint32_t step(DisplayService &service) { return service.refresh_if_due(); }
-};
 
 namespace {
 class RecordingFrontlight final : public Frontlight {
@@ -122,7 +113,7 @@ TEST_CASE_METHOD(EventQueueFixture,
   DisplayServiceTestAccess::attach_worker(service);
   REQUIRE(DisplayServiceTestAccess::step(service) == UINT32_MAX);
   REQUIRE(panel.frame.empty());
-  service.update(UIManager{}.build_update({}, 0));
+  service.update(UIManager{}.build_update({}, {}, false, 0));
   REQUIRE(DisplayServiceTestAccess::step(service) == UINT32_MAX);
   constexpr unsigned stride = 16;
   constexpr unsigned rows = 250;
@@ -248,7 +239,7 @@ TEST_CASE_METHOD(EventQueueFixture,
   DisplayService service;
   SECTION("no panel") {
     CHECK(service.start());
-    service.update(UIManager{}.build_update({}, 0));
+    service.update(UIManager{}.build_update({}, {}, false, 0));
     CHECK(panel.refreshes == 0);
   }
   SECTION("panel initialization fails") {
@@ -260,13 +251,13 @@ TEST_CASE_METHOD(EventQueueFixture,
   SECTION("worker unavailable") {
     REQUIRE(service.init(panel));
     CHECK_FALSE(service.start());
-    service.update(UIManager{}.build_update({}, 0));
+    service.update(UIManager{}.build_update({}, {}, false, 0));
     CHECK(panel.frame.empty());
   }
   SECTION("panel rejects the frame") {
     REQUIRE(service.init(panel));
     DisplayServiceTestAccess::attach_worker(service);
-    service.update(UIManager{}.build_update({}, 0));
+    service.update(UIManager{}.build_update({}, {}, false, 0));
     panel.refresh_ok = false;
     CHECK(DisplayServiceTestAccess::step(service) == RefreshPolicy::INTERVAL_MS);
     panel.refresh_ok = true;

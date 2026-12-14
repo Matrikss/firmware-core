@@ -32,38 +32,43 @@ Orchestrator::Orchestrator(RtosQueueHandle events, Services services, const Sett
 void Orchestrator::record_sensor_reading(const SensorData &reading) {
   switch (reading.type) {
   case SensorType::CO2:
-    _readings.co2 = reading.co2;
+    _raw_readings.co2 = reading.co2;
     AG_LOGI(SENSOR_LOG_TAG, "CO2: %d ppm", reading.co2.co2);
     break;
   case SensorType::PM:
-    _readings.pm_a = reading.pm;
+    _raw_readings.pm_a = reading.pm;
     AG_LOGI(SENSOR_LOG_TAG, "PM1 / PM2.5 / PM10: %.1f / %.1f / %.1f ug/m3", reading.pm.pm_01,
             reading.pm.pm_25, reading.pm.pm_10);
     break;
   case SensorType::Gas:
-    _readings.tvoc_nox = reading.gas;
+    _raw_readings.tvoc_nox = reading.gas;
     AG_LOGI(SENSOR_LOG_TAG, "Gas raw VOC / NOx: %d / %d, VOC / NOx indices: %d / %d",
             reading.gas.tvoc_raw, reading.gas.nox_raw, reading.gas.tvoc_index,
             reading.gas.nox_index);
     break;
   case SensorType::TempHum:
-    _readings.temp_hum_a = reading.temp_hum;
+    _raw_readings.temp_hum_a = reading.temp_hum;
     AG_LOGI(SENSOR_LOG_TAG, "Temperature: %.2f C, humidity: %.2f %%", reading.temp_hum.temperature,
             reading.temp_hum.humidity);
     break;
   case SensorType::Pressure:
-    _readings.pressure = reading.pressure;
+    _raw_readings.pressure = reading.pressure;
     AG_LOGI(SENSOR_LOG_TAG, "Pressure: %.2f hPa", reading.pressure.pressure);
     break;
   }
 }
 
 void Orchestrator::update_display(ui_model::Redraw redraw) {
-  _svc.display_service.update(_ui_manager.build_update(_readings, RTOS::get_time_ms(), redraw));
+  const auto &settings = _settings.data();
+  const auto update =
+      _ui_manager.build_update(_raw_readings, settings.corrections,
+                               settings.display_compensated_values, RTOS::get_time_ms(), redraw);
+  _svc.display_service.update(update);
 }
 
 bool Orchestrator::start() {
-  _svc.display_service.set_frontlight_brightness(_settings.data().display_brightness);
+  const auto &settings = _settings.data();
+  _svc.display_service.set_frontlight_brightness(settings.display_brightness);
 
   if (!_svc.display_service.start()) {
     AG_LOGW(TAG, "Failed to start display service task");
@@ -76,7 +81,12 @@ bool Orchestrator::start() {
   if (!_svc.touch_service.start(_events)) {
     AG_LOGW(TAG, "Failed to start touch service");
   }
-  return _svc.sensor_producer.start();
+  const SensorProducer::Config sensor_config{
+      .co2_abc_days = settings.co2_abc_days,
+      .tvoc_learning_offset = settings.tvoc_learning_offset,
+      .nox_learning_offset = settings.nox_learning_offset,
+  };
+  return _svc.sensor_producer.start(sensor_config);
 }
 
 void Orchestrator::run() {
@@ -115,6 +125,18 @@ bool Orchestrator::process_next_event() {
       break;
     case EventType::TouchChanged:
       handle_touch(event.touch);
+      break;
+    case EventType::Co2CalibrationDone:
+      AG_LOGI(TAG, "CO2 calibration completed: result=%u",
+              static_cast<unsigned>(event.co2_cal_result));
+      break;
+    case EventType::Co2AbcPeriodDone:
+      AG_LOGI(TAG, "CO2 ABC period completed: result=%u",
+              static_cast<unsigned>(event.co2_abc_result));
+      break;
+    case EventType::TvocNoxLearningOffsetDone:
+      AG_LOGI(TAG, "TVOC/NOx learning offsets completed: result=%u",
+              static_cast<unsigned>(event.tvoc_nox_learning_offset_result));
       break;
     }
   }

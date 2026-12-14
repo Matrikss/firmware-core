@@ -19,10 +19,10 @@ constexpr uint32_t MIN_WAIT_MS = 10;  // One scheduler tick.
 
 GasSampler::GasSampler(TVOCNOxSensor &sensor) : _sensor(sensor) {}
 
-GasSampler::~GasSampler() { release_resources(); }
+GasSampler::~GasSampler() { stop(); }
 
-bool GasSampler::start() {
-  if (_samples) {
+bool GasSampler::start(int tvoc_learning_offset, int nox_learning_offset) {
+  if (_task) {
     return true;
   }
 
@@ -31,39 +31,68 @@ bool GasSampler::start() {
     return false;
   }
 
-  if (!_ambient_mutex.emplace().is_valid()) {
+  _ambient_mutex.emplace();
+  if (!_ambient_mutex->is_valid() || !_stopped.create()) {
     release_resources();
     return false;
   }
 
-  if (!RTOS::task_create(task_entry, "gas_sampler", TASK_STACK_BYTES, this, TASK_PRIORITY,
-                         nullptr)) {
-    release_resources();
+  if (!begin_sampling(tvoc_learning_offset, nox_learning_offset)) {
+    stop();
+    return false;
+  }
+  const bool started =
+      RTOS::task_create(task_entry, "gas_sampler", TASK_STACK_BYTES, this, TASK_PRIORITY, &_task);
+  if (!started) {
+    stop();
     return false;
   }
   return true;
+}
+
+void GasSampler::stop() {
+  if (_task) {
+    RTOS::task_notify_send(_task, 0);
+    _stopped.take();
+    _task = nullptr;
+  }
+  if (_samples && !_sensor.stop_measurement()) {
+    AG_LOGW(TAG, "Failed to stop gas measurement");
+  }
+  release_resources();
 }
 
 void GasSampler::release_resources() {
   RTOS::queue_delete(_samples);
   _samples = nullptr;
   _ambient_mutex.reset();
+  _stopped.destroy();
 }
 
 void GasSampler::task_entry(void *arg) {
   auto &sampler = *static_cast<GasSampler *>(arg);
-  if (!sampler.begin_sampling()) {
-    AG_LOGW(TAG, "Gas sampler initialization failed");
-    RTOS::task_delete(nullptr);
-    return;
-  }
   for (;;) {
-    RTOS::delay_ms(std::max(MIN_WAIT_MS, sampler.sample_due()));
+    const auto remaining_ms = sampler.sample_due();
+    const auto wait_ms = std::max(MIN_WAIT_MS, remaining_ms);
+    uint32_t signal = 0;
+    if (RTOS::task_notify_wait(&signal, wait_ms)) {
+      break;
+    }
   }
+  sampler._stopped.give();
+  RTOS::task_delete(nullptr);
 }
 
-bool GasSampler::begin_sampling() {
-  if (!_samples || !_gas_index.configure(SAMPLE_INTERVAL_MS) || !_sensor.start_conditioning()) {
+bool GasSampler::begin_sampling(int tvoc_learning_offset, int nox_learning_offset) {
+  if (!_samples) {
+    return false;
+  }
+  const bool configured =
+      _gas_index.configure(SAMPLE_INTERVAL_MS, tvoc_learning_offset, nox_learning_offset);
+  if (!configured) {
+    return false;
+  }
+  if (!_sensor.start_conditioning()) {
     return false;
   }
   _next_read_ms = RTOS::get_time_ms() + CONDITIONING_MS;
@@ -71,6 +100,9 @@ bool GasSampler::begin_sampling() {
 }
 
 uint32_t GasSampler::sample_due() {
+  if (!_samples) {
+    return SAMPLE_INTERVAL_MS;
+  }
   const auto now = RTOS::get_time_ms();
   if (now < _next_read_ms) {
     return static_cast<uint32_t>(_next_read_ms - now);
@@ -85,7 +117,10 @@ uint32_t GasSampler::sample_due() {
 
   const auto sampled_at_ms = RTOS::get_time_ms();
   TVOCNOxData raw{};
-  const auto data = _sensor.read(raw) ? _gas_index.process(raw) : TVOCNOxData{};
+  TVOCNOxData data{};
+  if (_sensor.read(raw)) {
+    data = _gas_index.process(raw);
+  }
   const GasSample sample{sampled_at_ms, data};
   if (!RTOS::queue_send(_samples, &sample)) {
     AG_LOGW(TAG, "Gas sample queue full, dropped reading");
