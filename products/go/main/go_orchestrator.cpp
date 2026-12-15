@@ -216,16 +216,6 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
   _behavior = Behavior::Idle;
   _gps_enabled = _settings.gps_mode != GpsMode::AlwaysOff;
 
-  if (cause == WakeCause::PowerOn) {
-    _svc.storage_service.finish_measurements();
-  } else if (_settings.log_measurements) {
-    const auto retained = load_rtc_app_state();
-    const uint32_t sequence = retained.measurement_log_sequence;
-    if (sequence != 0 && !_svc.storage_service.resume_measurements(sequence)) {
-      AG_LOGE(TAG, "measurement log resume failed");
-    }
-  }
-
   // Interactive startup allows a fresh Wi-Fi window regardless of wake cause.
   _wifi_fallback = false;
   _wifi_setup_pending = cause == WakeCause::PowerOn && !handoff.tracking_restart &&
@@ -287,10 +277,22 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
     _first_measurement_done = true;
   }
 
+  TrackingStartSnapshot snapshot{};
+  const bool restart_snapshot =
+      handoff.tracking_restart && pending_tracking_snapshot(_config_store, snapshot);
+  if (cause == WakeCause::PowerOn && !restart_snapshot) {
+    _svc.storage_service.finish_measurements();
+  } else if (_settings.log_measurements) {
+    const uint32_t sequence = restart_snapshot ? snapshot.measurement_log_sequence
+                                               : load_rtc_app_state().measurement_log_sequence;
+    if (sequence != 0 && !_svc.storage_service.resume_measurements(sequence)) {
+      AG_LOGE(TAG, "measurement log resume failed");
+    }
+  }
+
   if (handoff.tracking_restart) {
     // Consume intent before starting: ordinary reboots must never resume a session.
-    TrackingStartSnapshot snapshot{};
-    if (pending_tracking_snapshot(_config_store, snapshot)) {
+    if (restart_snapshot) {
       // Saved presentation values are not fresh sensor data.
       _corrected_measures.co2.co2 = snapshot.co2_ppm;
       _corrected_measures.pm_a.pm_25 = snapshot.pm25_ugm3;
@@ -332,7 +334,9 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
 
   if (!handoff.measurement_completed) {
     // Boot warmup runs before the producer consumes this notification.
-    _sensors.request_scheduled();
+    _sensors.start_schedule(sensor_policy(), snapshot.log_remaining_ms);
+  } else {
+    _sensors.rebase(handoff.measurement_started_ms);
   }
 
   _latest_power =
@@ -344,7 +348,6 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
   }
 
   uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
-  _sensors.rebase(handoff.measurement_completed ? handoff.measurement_started_ms : now);
   _last_bms_poll_ms = now;
   _last_bms_status_poll_ms = now;
   _last_ext_wdt_ms = now;
@@ -780,11 +783,26 @@ void Orchestrator::on_inactivity_timeout() {
 }
 
 void Orchestrator::reschedule_sensor_timer(const GoSettings &previous_settings) {
-  if (previous_settings.active_measure_interval_seconds(_tracking.state()) ==
-      _settings.active_measure_interval_seconds(_tracking.state())) {
+  bool reschedule_regular =
+      previous_settings.idle_interval_seconds != _settings.idle_interval_seconds;
+  bool reschedule_tracking = false;
+
+  if (_tracking.active()) {
+    reschedule_tracking =
+        previous_settings.tracking_interval_seconds != _settings.tracking_interval_seconds;
+
+    // During Tracking, only measurement logging needs the regular timer.
+    if (previous_settings.log_measurements != _settings.log_measurements) {
+      reschedule_regular = true;
+    } else if (!_settings.log_measurements) {
+      reschedule_regular = false;
+    }
+  }
+
+  if (!reschedule_regular && !reschedule_tracking) {
     return;
   }
-  _sensors.interval_changed(sensor_policy());
+  _sensors.interval_changed(sensor_policy(), reschedule_regular, reschedule_tracking);
   show_refresh_progress();
 }
 
@@ -1143,12 +1161,12 @@ void Orchestrator::update_back_led_indicator() {
 }
 
 void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin origin) {
-  const bool refreshed = _sensors.measurement_done();
-  if (refreshed) {
+  const auto completed = _sensors.measurement_done();
+  if (completed.shake) {
     clear_refresh_message();
   }
 
-  // Always overwrite all fields — single interval, no group-based gating.
+  // All acquisitions update the live readings.
   _raw_measures.pm_a = data.pm_a;
   _raw_measures.co2 = data.co2;
   _raw_measures.temp_hum_a = data.temp_hum_a;
@@ -1198,17 +1216,24 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
   _svc.cloud.update_measures_snapshot(_raw_measures);
 
   if (origin == MeasurementOrigin::Scheduled) {
+    // Capture both clocks before a log sync or rotation can delay the route point.
+    const bool write_log = completed.log && _settings.log_measurements;
+    const time_t log_time_s = write_log ? time(nullptr) : 0;
+    const uint64_t route_time_ms = completed.route ? RTOS::get_retained_time_ms() : 0;
+
     _svc.storage_service.cache_measurement(_raw_measures);
-    if (_settings.log_measurements && _tracking.state() == TrackingState::Idle) {
+    if (write_log) {
       MeasurementLogRecord record{};
-      record.timestamp = time(nullptr);
+      record.timestamp = log_time_s;
       record.sensors = _raw_measures;
       record.battery_percentage = _latest_power.battery_percentage;
       if (!_svc.storage_service.append_measurement(record)) {
         AG_LOGE(TAG, "measurement log append failed");
       }
     }
-    _tracking.record(_raw_measures, _latest_gps, _latest_power.battery_percentage);
+    if (completed.route) {
+      _tracking.record(_raw_measures, _latest_gps, _latest_power.battery_percentage, route_time_ms);
+    }
   }
 
   // Update BLE measures characteristic (always for READ; notifies when connected)
@@ -1219,7 +1244,7 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
   try_start_peripheral_sensor_test();
   _sensors.sleep_pm_if_idle(sensor_policy());
 
-  if (refreshed) {
+  if (completed.shake) {
     AG_LOGI(TAG, "refresh complete");
     update_refresh_display();
   } else {
@@ -1327,9 +1352,14 @@ void Orchestrator::on_shake_detected(uint32_t detected_ms) {
 }
 
 SensorLifecycle::Policy Orchestrator::sensor_policy() const {
-  return {.interval_ms = static_cast<uint32_t>(runtime_policy().interval_seconds()) * 1000,
+  return {.idle_interval_ms = static_cast<uint32_t>(_settings.idle_interval_seconds) * 1000,
           .peripheral_test = _periph.active,
-          .paused = _provisioning_sensitive_services_paused};
+          .paused = _provisioning_sensitive_services_paused,
+          .tracking_interval_ms =
+              _tracking.active() ? static_cast<uint32_t>(_settings.tracking_interval_seconds) * 1000
+                                 : 0,
+          .log_measurements = _settings.log_measurements,
+          .recording = _tracking.state() == TrackingState::Recording};
 }
 
 void Orchestrator::try_refresh() {
@@ -1708,6 +1738,9 @@ bool Orchestrator::restart_for_tracking_if_needed(uint16_t duration_minutes) {
       .pressure_hpa = _corrected_measures.pressure.pressure,
       .altitude_m = _corrected_measures.pressure.altitude,
       .duration_minutes = duration_minutes,
+      .measurement_log_sequence = _svc.storage_service.current_measurement_log(),
+      .log_remaining_ms =
+          _sensors.log_remaining_ms(static_cast<uint32_t>(RTOS::get_time_ms()), sensor_policy()),
   };
   if (!_svc.storage_service.close_measurements()) {
     AG_LOGE(TAG, "measurement log tracking-start sync failed");
@@ -1731,9 +1764,6 @@ bool Orchestrator::restart_for_tracking_if_needed(uint16_t duration_minutes) {
 }
 
 bool Orchestrator::begin_tracking_session(uint16_t duration_minutes) {
-  if (!_svc.storage_service.close_measurements()) {
-    AG_LOGE(TAG, "measurement log tracking-start sync failed");
-  }
   if (!_tracking.start(duration_minutes)) {
     _svc.ui_manager.show_snackbar("Storage error — can't track");
     update_display();
@@ -1810,6 +1840,7 @@ bool Orchestrator::pause_tracking() {
   if (previous == _tracking.state()) {
     return saved;
   }
+  _sensors.cancel_pending_route();
   _svc.ui_manager.show_snackbar(saved ? "Tracking paused" : "Paused - storage sync failed");
   update_display(/*wait=*/true);
   // Keep the legacy active-session fields while notifying the new state.
@@ -1848,7 +1879,6 @@ void Orchestrator::stop_tracking(TrackingStopReason reason) {
   _svc.ble_service.set_tracking_stop_reason(reason);
   const bool was_gps_active = is_gps_active();
   const uint32_t ended_session_id = _tracking.id();
-  _svc.storage_service.finish_measurements();
   _tracking.stop();
   _behavior = Behavior::Idle;
   reconcile_runtime(true);
@@ -2472,7 +2502,7 @@ void Orchestrator::shutdown(ShipModeRequest reason) {
   }
   _svc.storage_service.backup_cache();
 
-  if (!_svc.storage_service.close_measurements()) {
+  if (!_svc.storage_service.finish_measurements()) {
     AG_LOGE(TAG, "measurement log shutdown sync failed");
   }
 
@@ -3415,7 +3445,7 @@ void Orchestrator::resume_provisioning_sensitive_services() {
   _provisioning_sensitive_services_paused = false;
   // One immediate measurement so the display refreshes promptly after
   // the resume rather than waiting for the next scheduled tick.
-  _sensors.request_scheduled();
+  _sensors.start_schedule(sensor_policy());
   log_heap(TAG, "prov.resume-sensitive:exit");
 }
 
@@ -3868,13 +3898,13 @@ void Orchestrator::stop_ble() {
   _svc.ble_service.deinit();
 }
 
-void Orchestrator::reconcile_runtime(bool reset_cadence) {
+void Orchestrator::reconcile_runtime(bool tracking_transition) {
   _svc.ui_manager.sync_tracking_state(_tracking.state());
-  if (reset_cadence) {
+  if (tracking_transition) {
     _corrected_measures = apply_measurement_corrections(
         _raw_measures,
         effective_measurement_corrections(_settings, _tracking.state(), _wifi_fallback));
-    _sensors.restart_schedule();
+    _sensors.tracking_changed(sensor_policy());
   }
 
   if (_manufacturing_mode && !wifi_active()) {

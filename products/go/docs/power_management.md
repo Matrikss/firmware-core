@@ -372,12 +372,13 @@ reading; normal field validation still applies.
 ### Eligibility
 
 After a result, `SensorLifecycle::sleep_pm_if_idle()` passes the time remaining
-until the regular deadline to `PowerService::should_sleep_pm_sensor()`.
+until the earlier regular or Tracking deadline to
+`PowerService::should_sleep_pm_sensor()`.
 Overdue readings have zero time remaining. A manual refresh leaves the deadline
 unchanged, so PM stays ready when the next scheduled reading is close.
-Interval-policy checks use the configured interval when deciding whether PM
-should sleep. PM must be ready, with no measurement or refresh pending, no
-Peripheral Test active, and no [BLE refresh hold](#ble-refresh-hold).
+Interval edits also reevaluate the time to the earliest reading. PM must be
+ready, with no measurement or refresh pending, no Peripheral Test active, and
+no [BLE refresh hold](#ble-refresh-hold).
 PM operation state prevents duplicate sleep or preparation
 requests. A completed sleep stays in force until preparation is needed; MCU
 sleep eligibility alone does not wake PM.

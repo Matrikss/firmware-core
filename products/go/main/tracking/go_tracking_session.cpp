@@ -179,20 +179,19 @@ void TrackingSession::persist_pending_metadata() {
 }
 
 void TrackingSession::record(const MeasuresAGo &sensors, const GpsData &gps,
-                             float battery_percentage) {
+                             float battery_percentage, uint64_t sample_ms) {
   if (_state != TrackingState::Recording || !_storage.is_route_active()) {
     return;
   }
   RoutePoint point{};
-  const uint64_t now_ms = RTOS::get_retained_time_ms();
-  if (!timestamp_at(now_ms, point.timestamp)) {
+  if (!timestamp_at(sample_ms, point.timestamp)) {
     AG_LOGW(TAG, "Invalid route timestamp for session %" PRIu32, _id);
     return;
   }
   point.gps = gps;
   point.sensors = sensors;
   point.battery_percentage = battery_percentage;
-  const uint32_t record_s = tracking_seconds_from_ms(now_ms);
+  const uint32_t record_s = tracking_seconds_from_ms(sample_ms);
   const uint32_t count_before = _storage.current_route_point_count();
   (void)_storage.append_route_point(point);
   // A complete write advances the count even when the subsequent sync fails.

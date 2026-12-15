@@ -1378,10 +1378,9 @@ TEST_CASE("Measurement logs continue across sleep and retain ordering without UT
   CHECK(first != 0);
   CHECK(seam.fsync_count == 2); // header, first append
   REQUIRE(storage.append_measurement(record));
-  CHECK(seam.fsync_count == 2);
-  s_fake_rtos.advance(CONFIG_TRACKING_FSYNC_INTERVAL_MS);
-  REQUIRE(storage.append_measurement(record));
   CHECK(seam.fsync_count == 3);
+  REQUIRE(storage.append_measurement(record));
+  CHECK(seam.fsync_count == 4);
   REQUIRE(storage.close_measurements());
   REQUIRE(storage.resume_measurements(first));
   REQUIRE(storage.append_measurement(record));
@@ -1417,12 +1416,17 @@ TEST_CASE("Measurement logs rotate by count and repair torn tails", "[Storage][l
   REQUIRE(storage.init());
   MeasurementLogRecord record{};
   record.timestamp = 1737000000;
+  REQUIRE(storage.create_route(12345));
+  REQUIRE(storage.append_route_point(make_route_point(1)));
   for (uint32_t i = 0; i < StorageService::LOG_RECORD_LIMIT; ++i)
     REQUIRE(storage.append_measurement(record));
   const auto first = storage.current_measurement_log();
   REQUIRE(storage.append_measurement(record));
   const auto second = storage.current_measurement_log();
   REQUIRE(second > first);
+  REQUIRE(storage.append_route_point(make_route_point(2)));
+  REQUIRE(storage.end_route());
+  CHECK(storage.get_session_point_count(12345) == 2);
   REQUIRE(storage.close_measurements());
   MeasurementLogInfo info{};
   REQUIRE(storage.measurement_log_info(second, info));
@@ -1696,10 +1700,9 @@ TEST_CASE_METHOD(LogFixture, "Rolling deletes oldest eligible log and preserves 
   storage.release_measurement_log();
 }
 
-TEST_CASE_METHOD(LogFixture, "Export snapshot requires sync and retry preserves append budget",
+TEST_CASE_METHOD(LogFixture, "Export snapshot requires sync and the next append retries sync",
                  "[Storage][logs]") {
   REQUIRE(storage.append_measurement({}));
-  s_fake_rtos.advance(CONFIG_TRACKING_FSYNC_INTERVAL_MS);
   seam.fsync_return = -1;
   CHECK_FALSE(storage.append_measurement({}));
   MeasurementLogInfo snapshot{};
@@ -1782,7 +1785,7 @@ TEST_CASE("Capacity reporting returns zero for unmounted or unavailable filesyst
   }
 }
 
-TEST_CASE_METHOD(LogFixture, "Route writer rejects measurement writes and survives log cleanup",
+TEST_CASE_METHOD(LogFixture, "Route survives concurrent log export and cleanup",
                  "[Storage][writer]") {
   REQUIRE(storage.append_measurement({}));
   const auto sequence = storage.current_measurement_log();
@@ -1790,20 +1793,19 @@ TEST_CASE_METHOD(LogFixture, "Route writer rejects measurement writes and surviv
   REQUIRE(storage.create_route(12345));
   REQUIRE(storage.append_route_point(make_route_point(1)));
   const int syncs = seam.fsync_count;
-  CHECK_FALSE(storage.append_measurement({}));
-  CHECK_FALSE(storage.resume_measurements(sequence));
-  REQUIRE(storage.sync_measurements());
-  REQUIRE(storage.close_measurements());
-  CHECK(seam.fsync_count == syncs);
-  CHECK(storage.current_route_session_id() == 12345);
-  CHECK(storage.current_route_point_count() == 1);
-
-  // A closed measurement log can be exported while a route owns the writer.
-  seam.fsync_return = -1;
+  REQUIRE(storage.resume_measurements(sequence));
+  REQUIRE(storage.append_measurement({}));
   MeasurementLogInfo snapshot{};
   REQUIRE(storage.protect_measurement_log(sequence, snapshot));
-  CHECK(snapshot.count == 1);
-  CHECK(seam.fsync_count == syncs);
+  CHECK(snapshot.count == 2);
+  storage.release_measurement_log();
+  REQUIRE(storage.close_measurements());
+  CHECK(seam.fsync_count == syncs + 3);
+  CHECK(storage.current_route_session_id() == 12345);
+  CHECK(storage.current_route_point_count() == 1);
+  // Exporting a closed log must not sync the active route.
+  seam.fsync_return = -1;
+  REQUIRE(storage.protect_measurement_log(sequence, snapshot));
   storage.release_measurement_log();
   seam.fsync_return = 0;
   REQUIRE(storage.finish_measurements());
@@ -1814,65 +1816,45 @@ TEST_CASE_METHOD(LogFixture, "Route writer rejects measurement writes and surviv
   CHECK(storage.get_session_point_count(12345) == 2);
 }
 
-TEST_CASE_METHOD(LogFixture, "Log writer rejects route writes and survives route cleanup",
+TEST_CASE_METHOD(LogFixture, "Route rotation and cleanup leave the measurement log open",
                  "[Storage][writer]") {
-  REQUIRE(storage.create_route(12345));
-  REQUIRE(storage.end_route());
   REQUIRE(storage.append_measurement({}));
   const auto sequence = storage.current_measurement_log();
-  const int syncs = seam.fsync_count;
-  CHECK_FALSE(storage.is_route_active());
+  REQUIRE(storage.create_route(12345));
   CHECK_FALSE(storage.create_route(23456));
-  CHECK_FALSE(storage.resume_route(12345));
-  CHECK_FALSE(storage.append_route_point(make_route_point(1)));
+  REQUIRE(storage.end_route());
+  REQUIRE(storage.resume_route(12345));
+  REQUIRE(storage.append_route_point(make_route_point(1)));
   REQUIRE(storage.end_route());
   REQUIRE(storage.clear_routes());
-  CHECK(seam.fsync_count == syncs);
   CHECK(storage.current_route_session_id() == 0);
+  CHECK(storage.current_measurement_log() == sequence);
   REQUIRE(storage.append_measurement({}));
   REQUIRE(storage.close_measurements());
   MeasurementLogInfo info{};
   REQUIRE(storage.measurement_log_info(sequence, info));
   CHECK(info.count == 2);
   CHECK_FALSE(storage.route_file_exists(12345));
-  CHECK_FALSE(storage.route_file_exists(23456));
 }
 
-TEST_CASE_METHOD(LogFixture, "Switching writers resets the first-append sync deadline",
+TEST_CASE_METHOD(LogFixture, "Every log append syncs without moving the route sync deadline",
                  "[Storage][writer]") {
   s_fake_rtos.set(1000);
-  REQUIRE(storage.append_measurement({}));
-  const auto sequence = storage.current_measurement_log();
-  int syncs = seam.fsync_count;
-  REQUIRE(storage.append_measurement({}));
-  CHECK(seam.fsync_count == syncs);
-  REQUIRE(storage.close_measurements());
-
   REQUIRE(storage.create_route(12345));
-  syncs = seam.fsync_count;
   REQUIRE(storage.append_route_point(make_route_point(1)));
-  CHECK(seam.fsync_count == syncs + 1);
+  const int syncs = seam.fsync_count;
+  s_fake_rtos.advance(CONFIG_TRACKING_FSYNC_INTERVAL_MS - 1);
+  REQUIRE(storage.append_measurement({}));
+  REQUIRE(storage.append_measurement({}));
+  CHECK(seam.fsync_count == syncs + 3); // Header and both records.
   REQUIRE(storage.append_route_point(make_route_point(2)));
-  CHECK(seam.fsync_count == syncs + 1);
-  REQUIRE(storage.end_route());
-
-  REQUIRE(storage.resume_measurements(sequence));
-  syncs = seam.fsync_count;
-  REQUIRE(storage.append_measurement({}));
-  CHECK(seam.fsync_count == syncs + 1);
-  REQUIRE(storage.append_measurement({}));
-  CHECK(seam.fsync_count == syncs + 1);
-  REQUIRE(storage.close_measurements());
-
-  REQUIRE(storage.resume_route(12345));
-  syncs = seam.fsync_count;
+  CHECK(seam.fsync_count == syncs + 3);
+  s_fake_rtos.advance(1);
   REQUIRE(storage.append_route_point(make_route_point(3)));
-  CHECK(seam.fsync_count == syncs + 1);
+  CHECK(seam.fsync_count == syncs + 4);
+  REQUIRE(storage.close_measurements());
   REQUIRE(storage.end_route());
   CHECK(storage.get_session_point_count(12345) == 3);
-  MeasurementLogInfo info{};
-  REQUIRE(storage.measurement_log_info(sequence, info));
-  CHECK(info.count == 4);
 }
 
 TEST_CASE_METHOD(LogFixture, "Failed close releases the writer for the other record type",

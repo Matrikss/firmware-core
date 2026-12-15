@@ -321,8 +321,8 @@ bool StorageService::create_route(uint32_t session_id) {
     return false;
   }
 
-  if (session_id == 0 || _write_file != nullptr) {
-    AG_LOGW(TAG, "create_route: invalid session or a writer is already active");
+  if (session_id == 0 || _route_file != nullptr) {
+    AG_LOGW(TAG, "create_route: invalid session or a route is already active");
     return false;
   }
 
@@ -358,18 +358,18 @@ bool StorageService::create_route(uint32_t session_id) {
     return false;
   }
 
-  _write_file = fopen(path, "wb");
-  if (_write_file == nullptr) {
+  _route_file = fopen(path, "wb");
+  if (_route_file == nullptr) {
     AG_LOGE(TAG, "create_route: fopen failed for %s (errno=%d)", path, errno);
     return false;
   }
 
   // fsync the empty file so the directory entry is durable before
   // start_tracking() tells the user / phone the session exists.
-  if (!flush_and_sync_writer()) {
+  if (!flush_and_sync_writer(_route_file)) {
     AG_LOGE(TAG, "create_route: initial fsync failed (errno=%d)", errno);
-    fclose(_write_file);
-    _write_file = nullptr;
+    fclose(_route_file);
+    _route_file = nullptr;
     return false;
   }
 
@@ -382,8 +382,8 @@ bool StorageService::create_route(uint32_t session_id) {
 }
 
 bool StorageService::resume_route(uint32_t session_id) {
-  if (session_id == 0 || _write_file != nullptr) {
-    AG_LOGW(TAG, "resume_route: invalid session or a writer is already active");
+  if (session_id == 0 || _route_file != nullptr) {
+    AG_LOGW(TAG, "resume_route: invalid session or a route is already active");
     return false;
   }
 
@@ -427,8 +427,8 @@ bool StorageService::resume_route(uint32_t session_id) {
     st.st_size -= rem;
   }
 
-  _write_file = fopen(path, "ab");
-  if (_write_file == nullptr) {
+  _route_file = fopen(path, "ab");
+  if (_route_file == nullptr) {
     AG_LOGE(TAG, "resume_route: fopen failed for %s (errno=%d)", path, errno);
     return false;
   }
@@ -643,7 +643,7 @@ bool StorageService::append_route_point(const RoutePoint &point) {
     stored_point.gps.altitude_m = GPS_ALTITUDE_INVALID;
   }
 
-  const size_t written = fwrite(&stored_point, sizeof(RoutePoint), 1, _write_file);
+  const size_t written = fwrite(&stored_point, sizeof(RoutePoint), 1, _route_file);
   if (written != 1) {
     AG_LOGE(TAG, "append_route_point: fwrite failed (errno=%d)", errno);
     return false;
@@ -659,7 +659,7 @@ bool StorageService::append_route_point(const RoutePoint &point) {
   const bool sync_due = _last_fsync_ms == FSYNC_ANCHOR_NONE ||
                         (now_ms - _last_fsync_ms) >= CONFIG_TRACKING_FSYNC_INTERVAL_MS;
   if (sync_due) {
-    if (!flush_and_sync_writer()) {
+    if (!flush_and_sync_writer(_route_file)) {
       AG_LOGE(TAG, "append_route_point: flush/sync failed (errno=%d)", errno);
       return false; // anchor preserved so the next attempt still crosses
     }
@@ -673,7 +673,8 @@ bool StorageService::end_route() {
     return true;
   }
 
-  const bool ok = close_writer();
+  const bool ok = close_writer(_route_file);
+  _last_fsync_ms = FSYNC_ANCHOR_NONE;
 
   AG_LOGI(TAG, "end_route: session %" PRIu32 " closed (%" PRIu32 " points total)",
           _current_session_id, _current_point_count);
@@ -683,22 +684,21 @@ bool StorageService::end_route() {
   return ok;
 }
 
-bool StorageService::close_writer() {
-  if (_write_file == nullptr) {
+bool StorageService::close_writer(FILE *&file) {
+  if (file == nullptr) {
     return true;
   }
-  const bool synced = flush_and_sync_writer();
-  const bool closed = fclose(_write_file) == 0;
+  const bool synced = flush_and_sync_writer(file);
+  const bool closed = fclose(file) == 0;
   if (!closed) {
     AG_LOGE(TAG, "close_writer: fclose failed (errno=%d)", errno);
   }
-  _write_file = nullptr;
-  _last_fsync_ms = FSYNC_ANCHOR_NONE;
+  file = nullptr;
   return synced && closed;
 }
 
-bool StorageService::flush_and_sync_writer() {
-  if (_write_file == nullptr) {
+bool StorageService::flush_and_sync_writer(FILE *file) {
+  if (file == nullptr) {
     return false;
   }
 #ifdef TEST_HOST
@@ -713,11 +713,11 @@ bool StorageService::flush_and_sync_writer() {
     }
   }
 #endif
-  return sync_file(_write_file);
+  return sync_file(file);
 }
 
 bool StorageService::is_route_active() const {
-  return _write_file != nullptr && _current_session_id != 0;
+  return _route_file != nullptr && _current_session_id != 0;
 }
 
 uint32_t StorageService::current_route_point_count() const { return _current_point_count; }
@@ -1059,18 +1059,10 @@ bool StorageService::finish_measurements() {
 }
 
 bool StorageService::sync_measurements() {
-  if (_write_file == nullptr || is_route_active()) {
-    return true;
-  }
-  return flush_and_sync_writer();
+  return _log_file == nullptr || flush_and_sync_writer(_log_file);
 }
 
-bool StorageService::close_measurements() {
-  if (is_route_active()) {
-    return true;
-  }
-  return close_writer();
-}
+bool StorageService::close_measurements() { return close_writer(_log_file); }
 
 bool StorageService::measurement_log_info(uint32_t sequence, MeasurementLogInfo &out) const {
   if (!is_mounted() || sequence == 0) {
@@ -1276,27 +1268,23 @@ bool StorageService::create_measurement_log() {
   if (stat(path, &st) == 0 || errno != ENOENT) {
     return false;
   }
-  _write_file = fopen(path, "wb");
-  if (_write_file == nullptr) {
+  _log_file = fopen(path, "wb");
+  if (_log_file == nullptr) {
     return false;
   }
   LogHeader header{};
   header.sequence = next;
-  if (fwrite(&header, sizeof(header), 1, _write_file) != 1 || !sync_measurements()) {
+  if (fwrite(&header, sizeof(header), 1, _log_file) != 1 || !sync_measurements()) {
     close_measurements();
     return false;
   }
   _log_sequence = next;
   _log_count = 0;
-  _last_fsync_ms = FSYNC_ANCHOR_NONE;
   return true;
 }
 
 bool StorageService::resume_measurements(uint32_t sequence) {
-  if (is_route_active()) {
-    return false;
-  }
-  if (_write_file != nullptr) {
+  if (_log_file != nullptr) {
     return sequence == _log_sequence;
   }
   _log_sequence = sequence;
@@ -1333,30 +1321,26 @@ bool StorageService::resume_measurements(uint32_t sequence) {
     fclose(file);
     return false;
   }
-  _write_file = file;
+  _log_file = file;
   _log_sequence = sequence;
   _log_count = count;
-  _last_fsync_ms = FSYNC_ANCHOR_NONE;
   return true;
 }
 
 bool StorageService::append_measurement(const MeasurementLogRecord &record) {
-  if (is_route_active()) {
+  if (_log_file == nullptr && _log_sequence != 0 && !resume_measurements(_log_sequence)) {
     return false;
   }
-  if (_write_file == nullptr && _log_sequence != 0 && !resume_measurements(_log_sequence)) {
+  if (_log_file != nullptr && _log_count >= LOG_RECORD_LIMIT && !finish_measurements()) {
     return false;
   }
-  if (_write_file != nullptr && _log_count >= LOG_RECORD_LIMIT && !finish_measurements()) {
-    return false;
-  }
-  if (!has_measurement_space() && _write_file != nullptr) {
+  if (!has_measurement_space() && _log_file != nullptr) {
     // Close the writer so older records in this file can also become reclaimable.
     if (!finish_measurements()) {
       return false;
     }
   }
-  if (_write_file == nullptr && !create_measurement_log()) {
+  if (_log_file == nullptr && !create_measurement_log()) {
     return false;
   }
   MeasurementLogRecord stored = record;
@@ -1369,29 +1353,21 @@ bool StorageService::append_measurement(const MeasurementLogRecord &record) {
     bytes = std::min(bytes, static_cast<size_t>(_test_seam->write_bytes));
   }
 #endif
-  const size_t written = fwrite(&stored, 1, bytes, _write_file);
+  const size_t written = fwrite(&stored, 1, bytes, _log_file);
   if (written != sizeof(stored)) {
     // Never append another record after a partial write without repairing the tail.
     close_measurements();
     return false;
   }
   ++_log_count;
-  const uint32_t now = RTOS::get_time_ms();
-  if (_last_fsync_ms == FSYNC_ANCHOR_NONE ||
-      now - _last_fsync_ms >= CONFIG_TRACKING_FSYNC_INTERVAL_MS) {
-    if (!sync_measurements()) {
-      return false;
-    }
-    _last_fsync_ms = now;
-  }
-  return true;
+  return sync_measurements();
 }
 
 bool StorageService::protect_measurement_log(uint32_t sequence, MeasurementLogInfo &snapshot) {
   if (!is_mounted() || _protected_log != 0 || sequence == 0) {
     return false;
   }
-  if (sequence == _log_sequence && _write_file != nullptr && !is_route_active()) {
+  if (sequence == _log_sequence && _log_file != nullptr) {
     if (!sync_measurements()) {
       return false;
     }

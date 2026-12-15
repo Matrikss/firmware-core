@@ -41,7 +41,9 @@ public:
   uint32_t remaining_minutes() const;
 
   void apply_clock_sync(const ClockSyncSample &sample);
-  void record(const MeasuresAGo &sensors, const GpsData &gps, float battery_percentage);
+  /// Use the retained clock sampled before storing the reading.
+  void record(const MeasuresAGo &sensors, const GpsData &gps, float battery_percentage,
+              uint64_t sample_ms);
 
 private:
 #ifdef TEST_HOST

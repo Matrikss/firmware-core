@@ -77,9 +77,11 @@ struct TrackingStartSnapshot {
   float pressure_hpa;
   float altitude_m;
   uint16_t duration_minutes = 0;
+  uint32_t measurement_log_sequence = 0;
+  uint32_t log_remaining_ms = 0;
 };
 
-static_assert(sizeof(TrackingStartSnapshot) == 36);
+static_assert(sizeof(TrackingStartSnapshot) == 44);
 
 bool pending_tracking_start(ConfigStore &store);
 bool pending_tracking_snapshot(ConfigStore &store, TrackingStartSnapshot &out);

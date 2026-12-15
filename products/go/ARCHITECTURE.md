@@ -4,7 +4,7 @@ Go composes shared ESP-IDF components into a battery-powered air-quality monitor
 with GPS, an e-paper display, touch/buttons, and BLE or Wi-Fi connectivity.
 It measures PM, CO2, TVOC, NOx, temperature, humidity, and pressure;
 tracking combines measurements with GPS in persistent route files. Optional
-measurement logging stores raw Idle samples without GPS on the same NAND.
+measurement logging stores raw samples at the Idle Interval without GPS on the same NAND.
 This document explains ownership, boot paths, task boundaries, and data flow.
 Use the [product README](README.md) for setup and the
 [detailed documentation](#detailed-documentation) for subsystem contracts.
@@ -45,7 +45,7 @@ flowchart TD
 | [`GoHardwareBoard`](main/go_hardware_board.h) | Initialize ESP-IDF, buses, drivers, and interrupts | Hardware-specific implementation |
 | [`Orchestrator`](main/go_orchestrator.h) and [`UIManager`](main/go_ui.h) | Coordinate runtime policy and navigation | Services and platform operations can be substituted |
 
-During interactive operation the orchestrator supplies the active interval
+During interactive operation the orchestrator supplies both measurement intervals
 and forwards sensor events to its [`SensorLifecycle`](main/sensor/go_sensor_lifecycle.h).
 The lifecycle sends commands to the producer and uses `PowerService` for
 PM decisions and bus control.
@@ -76,7 +76,7 @@ The orchestrator separately owns connectivity handoffs and interaction gates.
 | Behavior | Orchestrator | Idle, Tracking, or Shutdown |
 | Sensor operation | SensorLifecycle | Coordinates scheduled readings, refreshes, PM state, and peripheral sweeps |
 | Tracking state | TrackingSession | Recording and Paused use Tracking Interval and BLE; only Recording appends route points |
-| Measurement logging preference | GoSettings | Enables persistent scheduled Idle samples in both interactive and timer-wake paths |
+| Measurement logging preference | GoSettings | Enables raw logging at the Idle Interval, including during Tracking |
 | Lock state | Orchestrator | Gates menu interaction and measurement sleep |
 | Connectivity state | Orchestrator | Chooses BLE or Wi-Fi service ownership, including handoff cleanup |
 | Wi-Fi fallback | Orchestrator | Gives up network attempts for this runtime and permits Idle sleep |
@@ -92,7 +92,8 @@ stateDiagram-v2
     Paused --> Idle: Stop
 ```
 
-Idle uses Idle Interval. Recording and Paused use Tracking Interval, keep BLE
+Regular logging follows the Idle Interval in every state.
+Recording and Paused use the Tracking Interval, keep BLE
 available, and stop/release Wi-Fi regardless of its saved preference. Start
 failure leaves Idle; Resume failure leaves Paused. Lock/unlock does not end a
 session. GPS On When Tracking acquires during Recording and Paused; Always Off
@@ -456,7 +457,10 @@ sequenceDiagram
     Orch->>Orch: Attach power data and derive corrected view
     Orch->>LEDs: Update selected indicator unless diagnostics own LEDs
     Orch->>Storage: Cache raw sample for charts
-    opt Recording with an open route
+    opt Regular reading due and logging enabled
+        Orch->>Storage: Append raw measurement without GPS
+    end
+    opt Tracking reading due while Recording with an open route
         Orch->>Storage: Append raw route point with GPS via TrackingSession
     end
     Orch->>BLE: Raw Measures snapshot and notification when connected
@@ -465,15 +469,15 @@ sequenceDiagram
     Note over Orch: Continue event loop, Tracking prevents deep sleep
 ```
 
-Idle follows the acquisition and chart-cache path and, when logging is enabled,
-appends a raw measurement record without GPS. It publishes raw data to the cloud
-snapshot and corrected data to the local API.
+When both intervals expire together, the files share one sample and the
+chart receives one entry. All readings update the raw cloud snapshot and
+the corrected local API snapshot.
 The cloud worker posts independently on its transport schedule. A snapshot
 update is not itself a network POST.
 
 The timer-wake path logs its sample directly because the orchestrator is not
 running. Both paths close the log before deep sleep and retain its sequence in
-RTC for resume. StorageService owns the shared route/log writer, rotation, and
+RTC for resume. StorageService owns the two writers, rotation, and
 reclamation. See [Measurement Logging](docs/orchestrator.md#measurement-logging)
 for lifecycle and [Storage Service](docs/storage_service.md#measurement-log-lifecycle)
 for file contracts.
