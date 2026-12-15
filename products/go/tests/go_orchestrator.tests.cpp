@@ -622,7 +622,7 @@ class OrchestratorTestAccess {
 public:
   static bool wifi_fallback(const Orchestrator &o) { return o._wifi_fallback; }
   static void start_measurement(Orchestrator &o, MeasurementOrigin origin) {
-    o.start_measurement(origin);
+    o._sensors.start_measurement(origin);
   }
   static void ready(Orchestrator &o) {
     o._connectivity = o._settings.wifi_enabled ? Orchestrator::ConnectivityState::Wifi
@@ -704,12 +704,16 @@ public:
   static uint32_t tracking_status_refresh_deadline_ms(const Orchestrator &o) {
     return o._tracking_status_refresh_deadline_ms;
   }
-  static uint32_t last_measurement_ms(const Orchestrator &o) { return o._last_measurement_ms; }
+  static uint32_t last_measurement_ms(const Orchestrator &o) {
+    return o._sensors._last_measurement_ms;
+  }
   static uint32_t snackbar_refresh_deadline_ms(const Orchestrator &o) {
     return o._snackbar_refresh_deadline_ms;
   }
   static GoSettings &settings(Orchestrator &o) { return o._settings; }
-  static void set_last_measurement_ms(Orchestrator &o, uint32_t v) { o._last_measurement_ms = v; }
+  static void set_last_measurement_ms(Orchestrator &o, uint32_t v) {
+    o._sensors._last_measurement_ms = v;
+  }
 
   // Direct method access
   static bool is_gps_active(const Orchestrator &o) { return o.is_gps_active(); }
@@ -791,26 +795,28 @@ public:
   static void set_first_measurement_done(Orchestrator &o, bool v) { o._first_measurement_done = v; }
   static void set_latest_power(Orchestrator &o, const PowerSnapshot &v) { o._latest_power = v; }
   static bool pm_preparing(const Orchestrator &o) {
-    return o._pm_state == Orchestrator::PmState::Preparing;
+    return o._sensors._pm_state == SensorLifecycle::PmState::Preparing;
   }
   static void sensor_ready(Orchestrator &o) {
-    o._pm_state = Orchestrator::PmState::Ready;
-    o._measurement_pending = false;
+    o._sensors._pm_state = SensorLifecycle::PmState::Ready;
+    o._sensors._operation = SensorLifecycle::Operation::Idle;
   }
   static void sensor_asleep(Orchestrator &o) {
     sensor_ready(o);
-    o._pm_state = Orchestrator::PmState::Asleep;
+    o._sensors._pm_state = SensorLifecycle::PmState::Asleep;
   }
   static void sensor_sleeping(Orchestrator &o) {
     sensor_ready(o);
-    o._pm_state = Orchestrator::PmState::Sleeping;
+    o._sensors._pm_state = SensorLifecycle::PmState::Sleeping;
   }
   static void clear_refresh(Orchestrator &o) { o.clear_refresh(); }
-  static bool refresh_pending(const Orchestrator &o) { return o._refresh_pending; }
-  static bool ble_refresh_pending(const Orchestrator &o) { return o._ble_refresh_pending; }
-  static bool ble_pm_hold_active(const Orchestrator &o) { return o._ble_pm_hold_active; }
+  static bool refresh_pending(const Orchestrator &o) { return o._sensors.shake_pending(); }
+  static bool ble_refresh_pending(const Orchestrator &o) { return o._sensors._ble_refresh_pending; }
+  static bool ble_pm_hold_active(const Orchestrator &o) {
+    return o._sensors._ble_hold_deadline_ms.has_value();
+  }
   static uint32_t ble_pm_hold_deadline_ms(const Orchestrator &o) {
-    return o._ble_pm_hold_deadline_ms;
+    return o._sensors._ble_hold_deadline_ms.value_or(0);
   }
   static void stop_ble(Orchestrator &o) { o.stop_ble(); }
   static void configure_wifi(Orchestrator &o, bool enabled) {
@@ -9174,6 +9180,106 @@ struct PmSleepFixture {
 private:
   alignas(8) static inline char _stub_buf[64];
 };
+
+TEST_CASE("SensorLifecycle shares the scheduled read when BLE warmup reaches the deadline",
+          "[SensorLifecycle]") {
+  PmSleepFixture f;
+  SensorLifecycle sensors{f.sensor_producer, f.power_service};
+  constexpr SensorLifecycle::Policy policy{300000, false};
+  uint32_t now = UINT32_MAX - 10000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  sensors.rebase(now - policy.interval_ms + 5000);
+  sensors.request_ble_refresh();
+  sensors.try_refresh(policy);
+  CHECK_FALSE(test_spy::measurement_requested);
+  CHECK(sensors.next_timeout_ms(now, policy) == 30000);
+
+  now += 5000;
+  sensors.on_pm_event(EventType::PmPrepared, policy);
+  sensors.check_timers(now, policy);
+  CHECK(test_spy::measurement_request_count == 1);
+  CHECK(test_spy::last_measurement_origin == MeasurementOrigin::Scheduled);
+  CHECK(sensors.elapsed_ms(now) == 0);
+  sensors.measurement_done();
+  sensors.sleep_pm_if_idle(policy);
+  CHECK_FALSE(test_spy::pm_sleep_requested);
+  CHECK(sensors.next_timeout_ms(now, policy) == 25000);
+
+  now += 25000;
+  sensors.check_timers(now, policy);
+  CHECK(test_spy::pm_sleep_requested);
+  CHECK(sensors.blocks_sleep());
+  sensors.on_pm_event(EventType::PmSensorAsleep, policy);
+  CHECK_FALSE(sensors.blocks_sleep());
+  CHECK(sensors.next_timeout_ms(now, policy) ==
+        policy.interval_ms - 25000 - CONFIG_SENSOR_WARMUP_DURATION_MS);
+}
+
+TEST_CASE("SensorLifecycle keeps a running sweep exclusive after the test screen closes",
+          "[SensorLifecycle]") {
+  PmSleepFixture f;
+  SensorLifecycle sensors{f.sensor_producer, f.power_service};
+  SensorLifecycle::Policy policy{60000, true};
+  uint32_t now = policy.interval_ms;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  sensors.on_pm_event(EventType::PmPrepared, policy);
+  REQUIRE(sensors.try_start_test());
+  policy.peripheral_test = false;
+  CHECK(sensors.ble_refresh_busy());
+  sensors.request_shake();
+  sensors.try_refresh(policy);
+  sensors.check_timers(now, policy);
+  CHECK_FALSE(test_spy::measurement_requested);
+  CHECK(sensors.blocks_sleep());
+
+  sensors.test_done();
+  sensors.try_refresh(policy);
+  CHECK(test_spy::measurement_request_count == 1);
+  CHECK(test_spy::last_measurement_origin == MeasurementOrigin::Refresh);
+  CHECK_FALSE(sensors.ble_refresh_busy());
+  CHECK(sensors.measurement_done());
+  CHECK_FALSE(sensors.shake_pending());
+  CHECK(sensors.next_timeout_ms(now, policy) == 0);
+  sensors.check_timers(now, policy);
+  CHECK(test_spy::measurement_request_count == 2);
+  CHECK(test_spy::last_measurement_origin == MeasurementOrigin::Scheduled);
+}
+
+TEST_CASE("SensorLifecycle cancels refresh ownership and timers across a producer pause",
+          "[SensorLifecycle]") {
+  PmSleepFixture f;
+  SensorLifecycle sensors{f.sensor_producer, f.power_service};
+  SensorLifecycle::Policy policy{300000, false};
+  uint32_t now = 1000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  sensors.request_ble_refresh();
+  sensors.request_shake();
+  sensors.try_refresh(policy);
+  REQUIRE(sensors.blocks_sleep());
+  REQUIRE(sensors.ble_refresh_busy());
+
+  sensors.pause();
+  policy.paused = true;
+  CHECK(test_spy::sensor_stop_sleep_pm);
+  CHECK_FALSE(sensors.shake_pending());
+  CHECK_FALSE(sensors.ble_refresh_busy());
+  now += policy.interval_ms;
+  CHECK(sensors.next_timeout_ms(now, policy) == UINT32_MAX);
+  sensors.check_timers(now, policy);
+  CHECK_FALSE(test_spy::prepare_requested);
+  CHECK_FALSE(test_spy::measurement_requested);
+
+  sensors.resume();
+  policy.paused = false;
+  sensors.rebase(now);
+  sensors.request_scheduled();
+  sensors.on_pm_event(EventType::PmPrepared, policy);
+  CHECK(test_spy::measurement_request_count == 1);
+  CHECK_FALSE(sensors.measurement_done());
+  CHECK(sensors.next_timeout_ms(now, policy) == policy.interval_ms);
+  sensors.sleep_pm_if_idle(policy);
+  CHECK(test_spy::pm_sleep_requested);
+}
 
 TEST_CASE("MCU sleep waits for PM transitions before taking sensor ownership",
           "[Orchestrator][sleep][pm][pm_independent]") {

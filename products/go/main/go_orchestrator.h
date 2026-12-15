@@ -26,7 +26,8 @@
 #include "led/go_led.h"
 #include "go_ota.h"
 #include "go_power.h"
-#include "go_sensor_producer.h"
+#include "sensor/go_sensor_lifecycle.h"
+#include "sensor/go_sensor_producer.h"
 #include "go_settings.h"
 #include "go_storage.h"
 #include "go_types.h"
@@ -129,7 +130,6 @@ private:
   BleWindow _ble_window = BleWindow::Closed;
   uint32_t _ble_window_deadline_ms = 0;
   uint32_t _ble_idle_since_ms = 0; // Zero means the idle timer is inactive.
-  bool _co2_calibration_pending = false;
   bool _wifi_fallback = false;
   bool _wifi_setup_pending = false;
 
@@ -137,6 +137,7 @@ private:
   LockState _lock_state = LockState::Locked;
   bool _gps_enabled = true;
   TrackingSession _tracking{_svc.storage_service};
+  SensorLifecycle _sensors{_svc.sensor_producer, _svc.power_service};
 
   // --- Cached data ---
   MeasuresAGo _raw_measures{};       ///< Authoritative sensor results for cloud/storage
@@ -145,7 +146,6 @@ private:
   PowerSnapshot _latest_power{};
 
   // --- Timer tracking (millisecond timestamps) ---
-  uint32_t _last_measurement_ms = 0;
   uint32_t _last_bms_poll_ms = 0;
   uint32_t _last_bms_status_poll_ms = 0;
   uint32_t _last_ext_wdt_ms = 0;
@@ -170,20 +170,6 @@ private:
   bool _ota_committed = false;
   ConfigAccess _local_api_access_before_ota = ConfigAccess::Disabled;
   bool _local_api_access_gated_for_ota = false;
-
-  // --- PM sensor sleep (Portable mode power-cycling) ---
-  enum class PmState { Preparing, Ready, Sleeping, Asleep };
-  PmState _pm_state = PmState::Preparing; ///< Producer starts with boot warmup.
-  bool _measurement_pending = false; ///< Normal measurement or peripheral sweep is outstanding.
-  bool _sensor_test_pending = false; ///< Sweep retains ownership after leaving Hardware Test.
-  bool _refresh_pending = false;     ///< Physical shake owns the buzzer and progress feedback.
-  bool _ble_refresh_pending = false;
-  bool _ble_pm_hold_active = false;
-  uint32_t _ble_pm_hold_deadline_ms = 0;        ///< Zero is valid when active.
-  bool _recheck_pm_sleep_after_prepare = false; ///< BLE hold ended while PM was warming.
-
-  // --- PM sensor recovery (boost-kill power cycle on persistent failure) ---
-  uint32_t _pm_first_fail_ms = 0; ///< 0 = no failure in progress
 
   // --- Stationary networking ---
   bool _provisioning_sensitive_services_paused = false;
@@ -266,7 +252,6 @@ private:
   static constexpr uint32_t BMS_STATUS_POLL_INTERVAL_MS = 5000;
   static constexpr uint32_t EXT_WDT_INTERVAL_MS = 60000;
   static constexpr uint32_t MAX_REASONABLE_TIMEOUT_MS = 3600000;
-  static constexpr uint32_t PM_RECOVERY_TIMEOUT_MS = 30000;
   static constexpr uint32_t BLE_COMMAND_RESULT_DELAY_MS = 200;
   static constexpr uint32_t BLE_REFRESH_PM_HOLD_MS = 30000;
   /// Post-paint dwell before cutting power.  DisplayService::flush() already
@@ -301,13 +286,12 @@ private:
   void on_sensor_data(const MeasuresAGo &data,
                       MeasurementOrigin origin = MeasurementOrigin::Scheduled);
   void on_pm_event(EventType type);
-  void prepare_pm();
-  void start_measurement(MeasurementOrigin origin);
-  void start_refresh_measurement();
+  SensorLifecycle::Policy sensor_policy() const;
+  void show_refresh_progress();
   void try_refresh();
   void clear_refresh();
+  void clear_refresh_message();
   bool request_ble_refresh();
-  void clear_ble_refresh();
   void update_refresh_display();
   void on_gps_fix(const GpsData &data);
   void on_input(const InputEventData &input);
@@ -479,8 +463,6 @@ private:
   void finish_peripheral_test();
   /// Drive the actuator for the current step and push its prompt view.
   void drive_peripheral_actuator();
-  /// Resume PM sleep when no measurement or peripheral test owns the sensor.
-  void sleep_pm_if_idle();
 
   /// Enter the live GPS test: reset the TTFF timer, ungate the receiver if
   /// settings leave GPS inactive, speed up posting for a ~1 Hz refresh, render.

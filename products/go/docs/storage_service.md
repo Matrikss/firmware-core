@@ -497,9 +497,9 @@ orchestrator rejects deletion of the current Recording or Paused session.
 `on_sensor_data()` caches only `Scheduled` measurements, regardless of tracking
 state. Manual `Refresh` results update live presentation without adding chart
 samples, measurement logs, or route points. Scheduled Idle results also append
-a measurement log when enabled. Scheduled results append a `RoutePoint` only when
-`is_recording()` is true: state is
-Recording and the route file is open. Paused measurements are not backfilled
+a measurement log when enabled. For each scheduled result the orchestrator
+calls `TrackingSession::record()`, which appends a route point only while
+Recording with an open route. Paused measurements are not backfilled
 into the route on Resume.
 
 ### On Start, Pause, Resume, and Stop

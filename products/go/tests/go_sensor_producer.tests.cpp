@@ -12,7 +12,7 @@
 #include <trompeloeil/mock.hpp>
 #include <vector>
 
-#include "go_sensor_producer.h"
+#include "sensor/go_sensor_producer.h"
 #include "hal/co2_sensor.h"
 #include "hal/pm_sensor.h"
 #include "hal/pressure_sensor.h"

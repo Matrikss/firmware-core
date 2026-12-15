@@ -1,25 +1,17 @@
 # Sensor Producer
 
-Independent RTOS task that drives sensor measurements for AirGradient Go.
-Wraps the shared `SensorManager` component: the orchestrator signals it with
-an iteration count, sensor groups, and measurement origin via RTOS task
-notification; the task blocks inside `SensorManager::start_measures()` for
-the full averaging window, then posts a
-`SensorDataReady` event to the orchestrator queue.
-
-The same task also runs blocking CO2 calibration requests and posts their
-completion as `Co2CalibrationDone`.
-
-`SensorProducer` holds only a `SensorManager` reference and has no knowledge
-of which sensors are wired — that is the product wiring layer's responsibility
-(`go_hardware_board.cpp`).
+`SensorProducer` runs sensor I/O on a dedicated RTOS task. During interactive
+operation, [SensorLifecycle](sensor_lifecycle.md) requests work by task
+notification. The worker calls the shared `SensorManager` and posts typed
+events to the orchestrator queue. The [board](../main/go_hardware_board.cpp)
+selects and wires the sensors.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| [`products/go/main/go_sensor_producer.h`](../main/go_sensor_producer.h) | `SensorProducer` class declaration, `Config` struct |
-| [`products/go/main/go_sensor_producer.cpp`](../main/go_sensor_producer.cpp) | Task loop, notification handling, event posting |
+| [`products/go/main/sensor/go_sensor_producer.h`](../main/sensor/go_sensor_producer.h) | `SensorProducer` class declaration, `Config` struct |
+| [`products/go/main/sensor/go_sensor_producer.cpp`](../main/sensor/go_sensor_producer.cpp) | Task loop, notification handling, event posting |
 
 ## Dependencies
 
@@ -39,10 +31,10 @@ of which sensors are wired — that is the product wiring layer's responsibility
 | `start()` / `stop(sleep_pm)` | Manage the producer task and PM shutdown policy |
 | `request_measurement(iterations, groups, origin = MeasurementOrigin::Scheduled)` | Request readings tagged as scheduled or manual refresh |
 | `request_prepare()` | Wake PM, schedule PM-only warmup steps, and report preparation boundaries |
-| `request_pm_sleep()` | Sleep PM and report completion before the orchestrator isolates the bus |
+| `request_pm_sleep()` | Sleep PM and report completion before SensorLifecycle isolates the bus |
 | `request_self_test()` | Run the Hardware Test sensor sweep |
 
-See [`go_sensor_producer.h`](../main/go_sensor_producer.h) for full signatures
+See [`go_sensor_producer.h`](../main/sensor/go_sensor_producer.h) for full signatures
 and calibration/settings requests.
 
 ## AGo Sensor Wiring
@@ -83,28 +75,14 @@ Battery data comes from `PowerService::poll_bms()`, not from `SensorManager`.
 
 ## Usage
 
-```cpp
-// Borrow the board's initialized SensorManager and central event queue.
-SensorProducer producer(manager, event_queue, SensorProducer::Config{});
-if (!producer.start()) {
-    return; // caller handles unavailable worker
-}
-producer.request_measurement(1, SensorGroup::All);
-// Later, stop before destroying the manager or event queue.
-producer.stop(true);
-```
+[`GoApp`](../main/go_app.cpp) starts the producer during interactive boot.
+The manager and central event queue must outlive the worker. Call `start()`
+only when stopped because it does not guard against duplicate workers.
 
-See [`go_app.cpp`](../main/go_app.cpp) for composition and
-[`go_orchestrator.cpp`](../main/go_orchestrator.cpp) for request admission.
-Call `start()` only when stopped; it does not guard against duplicate workers.
-
-The orchestrator selects the shutdown mode from the planned sleep duration.
-Short sleeps that hold PM power pass `sleep_pm=false` and set the saved
-`RtcAppFlag::SensorsWarm` flag. Long sleeps pass `sleep_pm=true` and clear
-that flag, ensuring that the next timer boot performs the full PM warmup.
-Both stop modes turn off the gas heater after the worker stops. This also
-applies during provisioning and OTA pauses; restarting the producer runs
-startup conditioning before gas sampling resumes.
+Once the event loop takes over, `SensorLifecycle` sends requests, stops the
+producer for sleep or a service pause, and restarts it on resume. See
+[Power and Service Handoffs](sensor_lifecycle.md#power-and-service-handoffs)
+for PM handling and [Shutdown Behavior](#shutdown-behavior) for worker cleanup.
 
 ## Event Output
 
@@ -125,10 +103,10 @@ The event union contains `SensorEventData sensor_data`, with two members:
 | `measures` | `MeasuresAGo` result; unavailable sensor fields retain invalid sentinels |
 | `origin` | `MeasurementOrigin::Scheduled` (default) or `MeasurementOrigin::Refresh`, copied from the request |
 
-The producer does not infer origin from timing. The orchestrator tags the
-request; a scheduled measurement reused for a shake keeps `Scheduled`.
-Both origins update current readings, while only `Scheduled` writes chart
-cache and route points.
+`SensorLifecycle` supplies the origin when requesting a reading. Reusing a
+scheduled measurement for a shake or BLE refresh preserves `Scheduled`.
+The orchestrator uses the origin to decide which
+[consumers receive the sample](orchestrator.md#measurement-results).
 
 At startup, the producer posts `PmPreparationStarted`, calls `pm_wake()` and
 blocking `warmup()` to condition the gas sensor, then posts `PmPrepared`.
@@ -141,10 +119,8 @@ its existing zero-wait delivery.
 
 ## Iteration Count and Sensor Groups
 
-On AGo, the orchestrator always requests 1 iteration. The product relies on
-each driver's normal single-cycle measurement mode, so multi-iteration firmware
-averaging adds no meaningful data quality. The per-iteration 2 s delay is
-skipped when `iterations == 1`.
+`SensorLifecycle` requests one iteration of `SensorGroup::All` per reading.
+The manager skips its two-second inter-iteration delay for a single iteration.
 
 The `SensorGroup` parameter controls which sensor categories are polled:
 
@@ -171,10 +147,9 @@ Six sentinel values use the remaining notification space:
 | `NOTIFY_CO2_ABC_PERIOD` | `UINT32_MAX - 4` | Apply `Config::co2_abc_days` |
 | `NOTIFY_TVOC_NOX_LEARNING_OFFSETS` | `UINT32_MAX - 5` | Apply `Config` gas-index learning offsets |
 
-The producer applies the configured ABC period before normal sensor warmup. At
-runtime, the orchestrator sends ABC changes through the producer and receives a
-`Co2AbcPeriodDone` event after application, so the producer remains the sole
-owner of CO2 I2C access.
+The producer applies the configured ABC period before normal sensor warmup.
+At runtime `SensorLifecycle::apply_sensor_settings()` forwards changes to the
+producer, which applies them and posts `Co2AbcPeriodDone` to the orchestrator.
 S12 and SCD41 persist the setting in sensor EEPROM only when the requested
 period differs from the current period or the sensor's automatic calibration is
 disabled.
@@ -282,39 +257,17 @@ selection and
 [Fast-Path Boot](hardware_init.md#fast-path-boot-goappexecute_fast_path) for
 acquisition timing.
 
-### Orchestrator Signalling
+### Request Delivery
 
-```cpp
-// Orchestrator calls this when a sensor timer fires:
-sensor_producer.request_measurement(1, groups);
+All commands share one task-notification slot. A new request overwrites any
+unconsumed measurement, prepare, sleep, self-test, calibration, or settings
+request. While a handler blocks, only the latest notification remains for
+the next iteration. Callers cannot assume one completion per request.
 
-// Orchestrator calls this to warm up PM sensor after power-on:
-sensor_producer.request_prepare();
-
-// Internally every request uses the same overwrite notification slot:
-uint32_t value = (static_cast<uint32_t>(groups) << 8) | iterations;
-// Manual refresh requests also set NOTIFY_REFRESH (bit 16).
-RTOS::task_notify_send(_task_handle, value);
-// overwrites any unconsumed notification
-```
-
-All requests share one task-notification value with overwrite semantics. There
-is no request FIFO, busy response, or in-flight calibration owner. Duplicate
-prepare requests are ignored once preparation is active. A new request replaces
-any unconsumed measurement, prepare, sleep,
-self-test, or calibration request. While a handler is blocking, at most the
-latest request remains latched for the next loop iteration; repeated requests
-can therefore coalesce and do not guarantee one completion per call.
-
-For scheduled measurements, shake refresh, and the peripheral-test sweep, the
-orchestrator tracks one pending read and PM preparation/sleep state. It waits
-for the relevant PM completion event before requesting a refresh measurement,
-and reuses an already-requested normal measurement instead of sending another.
-Peripheral Test wakes PM on entry, waits for preparation and any normal
-measurement to finish, then requests its sweep. The sweep holds the same
-pending flag until `SensorTestDone`; normal measurements complete through
-`SensorDataReady`. The notification transport remains unchanged; there is no
-command queue. See [Hardware Test](hardware_test.md#peripheral-test).
+[SensorLifecycle](sensor_lifecycle.md#measurements-and-refreshes) coordinates
+scheduled readings, manual refreshes, and peripheral sweeps before notifying
+the producer. The worker ignores duplicate preparation requests once PM
+warmup is active.
 
 PM preparation after startup advances between command handlers, allowing
 gas-index sampler ticks throughout warmup. Refresh results use the latest
@@ -355,12 +308,11 @@ The wiring layer must follow this sequence:
 
 ## Task Ownership and Errors
 
-Lifecycle and request methods have one orchestrator-side caller. The producer
-owns normal sensor I/O. Requests use the overwrite notification slot described
-above; they are not an acknowledged queue. Runtime ABC and gas-learning setters
-also update fields in `_config` that the worker reads. `_running` is a volatile
-flag, not a mutex or atomic synchronization primitive; these fields do not make
-the service safe for arbitrary concurrent callers.
+After startup, `SensorLifecycle` calls the producer from the orchestrator
+task. The producer owns normal sensor I/O. Runtime ABC and gas-learning
+setters also update fields in `_config` that the worker reads. The volatile
+`_running` flag provides no mutual exclusion. Keep requests on the same
+calling task.
 
 Measurement and PM-boundary events wait indefinitely for central queue space.
 The orchestrator must continue draining that queue during normal operation.
@@ -373,8 +325,8 @@ does not guarantee that its UI acknowledgement is delivered.
 [`go_sensor_producer.tests.cpp`](../tests/go_sensor_producer.tests.cpp) uses
 mock sensor HALs, RTOS test doubles, and friend access to exercise handlers and
 the task loop. Coverage includes origin tags, calibration, PM/CO2 cache expiry,
-PM preparation, gas sampling, and shutdown heater handling. The orchestrator's
-admission policy is covered in
-[`go_orchestrator.tests.cpp`](../tests/go_orchestrator.tests.cpp).
-See the [host-test workflow](../../../tests/README.md). Host tests do not prove
+PM preparation, gas sampling, and shutdown heater handling.
+[Sensor Lifecycle verification](sensor_lifecycle.md#verification) covers
+request coordination and admission. See the
+[host-test workflow](../../../tests/README.md). Host tests do not prove
 safe cancellation of target I/O or physical sensor warmup and power behavior.

@@ -29,7 +29,7 @@ incomplete.
 | `HttpServer` | `airgradient-http-server` (`hal/http_server.h`) | Shared port 80 listener used by provisioning and the local API |
 | `WifiManager` | `airgradient-wifi` (`services/wifi_manager.h`) | Wi-Fi connectivity and `_airgradient._tcp` mDNS lifecycle |
 | `GoSettings`, `ConfigStore` | product (`go_settings.h`) | Authoritative configuration, validation, and persistence |
-| `SensorProducer` | product (`go_sensor_producer.h`) | Asynchronous CO2 calibration execution |
+| [SensorLifecycle](sensor_lifecycle.md#diagnostics-and-calibration) | product (`sensor/go_sensor_lifecycle.h`) | Request asynchronous CO2 calibration from SensorProducer |
 | `retained_uptime` | `airgradient-common` (`retained_uptime.h`) | Completed-minute uptime for system information |
 | `RTOS` | `airgradient-common` (`rtos.h`) | Snapshot mutex, event queue, lifecycle timers, and retained clock abstraction |
 
@@ -240,7 +240,7 @@ fields, and tracking action routes are not provided.
 
 `POST /api/v1/actions/calibrate-co2` admits an action into the same four-entry
 FIFO and returns empty `200` once the request is queued. The orchestrator later
-calls `SensorProducer::request_co2_calibration()`. The HTTP response does not
+calls `SensorLifecycle::request_calibration()`. The HTTP response does not
 mean that calibration started or succeeded.
 
 The implemented action path has no shared busy coordinator across HTTP, BLE,

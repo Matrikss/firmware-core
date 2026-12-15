@@ -19,7 +19,7 @@
 #include "led/go_led.h"
 #include "go_ota.h"
 #include "go_power.h"
-#include "go_sensor_producer.h"
+#include "sensor/go_sensor_producer.h"
 #include "go_storage.h"
 #include "go_type_helpers.hpp"
 #include "go_ulp.h"
