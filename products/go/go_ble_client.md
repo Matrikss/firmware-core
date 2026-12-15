@@ -403,7 +403,9 @@ notifications before pairing, the BLE stack may trigger the passkey pairing
 flow automatically.
 
 Notifications are sent to a connected BLE client when measurements complete.
-Idle uses `idle_int`; Recording and Paused use `tracking_int`. Locking controls
+Recording and Paused use `tracking_int`. Regular readings follow `idle_int` in
+Idle and continue during Tracking when `log_m` is enabled. A reading due on
+both schedules produces one notification. Locking controls
 does not stop notifications to an existing client.
 
 While Idle, a connected client can request an additional live reading with
@@ -711,10 +713,10 @@ Read the characteristic to receive the full device configuration.
 
 | Key | Type | Description |
 |---|---|---|
-| `"idle_int"` | uint | Idle Interval: 300–3600 seconds; default 300. Used without an active tracking session. |
+| `"idle_int"` | uint | Idle Interval: 300–3600 seconds; default 300. Used while Idle and for measurement logging in all states. |
 | `"tracking_int"` | uint | Tracking Interval: 1–3600 seconds; default 10. Used in Recording and Paused. |
 | `"wifi"` | bool | Saved Wi-Fi preference; default `false`. Does not report current connection state. |
-| `"log_m"` | bool | Saved raw measurement logging preference; default `false`. Logs scheduled measurements while Idle. |
+| `"log_m"` | bool | Saved raw measurement logging preference; default `false`. Uses `idle_int` in all states. |
 | `"temp_f"` | bool | `true` = Fahrenheit, `false` = Celsius |
 | `"alt_ft"` | bool | `true` = feet, `false` = meters |
 | `"pm_aqi"` | bool | `true` = US AQI for PM, `false` = raw ug/m3 |
@@ -756,8 +758,9 @@ with unchanged coefficients. Writing this group back selects custom; omit
 
 #### Measurement Logging Preference
 
-`log_m` is a saved toggle, default `false`. It logs scheduled measurements
-while Idle; Recording and Paused suspend logging without changing the toggle.
+`log_m` is a saved toggle, default `false`. When enabled, logging follows
+`idle_int` throughout Recording and Paused. Tracking transitions preserve the
+current file and the time remaining until the next entry.
 Turning it off preserves existing logs. Older logs may be automatically deleted
 when storage fills.
 
@@ -825,7 +828,7 @@ For older config keys, values, and commands, see
 
 | Key | Expected Type | Notes |
 |---|---|---|
-| `"idle_int"` | uint | 300–3600 seconds; affects Idle cadence only |
+| `"idle_int"` | uint | 300–3600 seconds; sets Idle and measurement log cadence |
 | `"tracking_int"` | uint | 1–3600 seconds; affects Recording/Paused cadence only |
 | `"wifi"` | bool | Enable/disable the saved Wi-Fi preference; credentials are preserved |
 | `"log_m"` | bool | Enable/disable persistent raw measurement logging; accepts a CBOR boolean only |

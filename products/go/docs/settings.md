@@ -38,8 +38,8 @@ See [`go_settings.h`](../main/go_settings.h) for full signatures.
 | Field | NVS Key | Type | Default | Valid Range | Notes |
 |---|---|---|---|---|---|
 | `tracking_interval_seconds` | `"mi"` | `int` | `10` | 1 .. 3600 | Cadence for Recording and Paused |
-| `idle_interval_seconds` | `"es_mi"` | `int` | `300` | 300 .. 3600 | Cadence without a tracking session |
-| `log_measurements` | `"log_m"` | `bool` | `false` | — | Persist scheduled raw Idle measurements to NAND |
+| `idle_interval_seconds` | `"es_mi"` | `int` | `300` | 300 .. 3600 | Cadence for Idle readings and measurement logs |
+| `log_measurements` | `"log_m"` | `bool` | `false` | — | Persist raw measurements at the Idle Interval |
 | `co2_abc_days` | `"cad"` | `int` | `7` | -1 or 1 .. 200 | Automatic background calibration period. `-1` disables it; positive values are applied as 24 hours per day to supported S12 and SCD41 CO2 sensors. |
 | `tvoc_learning_offset` | `"tlo"` | `int` | `12` | 1 .. 1000 | Sensirion VOC gas-index learning-time offset in whole hours. |
 | `nox_learning_offset` | `"nlo"` | `int` | `12` | 1 .. 1000 | Sensirion NOx gas-index learning-time offset in whole hours. |
@@ -115,8 +115,8 @@ the effective value.
 
 Settings > Operations > Log Measurement, BLE `log_m`, and local HTTP
 `logMeasurements` change the same saved preference. Missing NVS values default
-to Off. Recording and Paused suspend logging without changing the preference;
-disabling it preserves existing files. See
+to Off. Logging follows the Idle Interval even during Recording and Paused.
+Disabling it preserves existing files. See
 [Measurement Logging](orchestrator.md#measurement-logging) for activation and
 file lifecycle, and [History](../go_ble_client.md#8-history-characteristic) for
 download and deletion.
@@ -289,12 +289,14 @@ handoff is for an explicit Start that needs a charger system reset to wake GPS:
 | NVS Key | Payload | Purpose |
 |---|---|---|
 | `trk_start` | Boolean | One-shot request to create a new session after the reset |
-| `trk_snap` | 36-byte `TrackingStartSnapshot` blob | Eight displayed readings plus the selected duration in minutes |
+| `trk_snap` | 44-byte `TrackingStartSnapshot` blob | Displayed readings, duration, measurement log sequence and time remaining |
 
 The snapshot contains CO2, PM2.5, temperature, humidity, TVOC index, NOx index,
 pressure, and altitude (32 bytes), followed by a `uint16_t` duration and two
-alignment bytes. It preserves unavailable-reading sentinels and has no version
-field because it is temporary data for the same firmware across a power reset.
+alignment bytes. Two `uint32_t` fields carry the selected measurement log
+sequence and milliseconds until the next entry. The snapshot preserves
+unavailable-reading sentinels and has no version field because the same
+firmware writes and reads it across a power reset.
 There is no separate duration key.
 
 `save_pending_tracking_start()` writes the snapshot before setting the latch,

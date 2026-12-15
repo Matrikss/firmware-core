@@ -65,9 +65,9 @@ correction logic — `cache_measurement()` calls `push()`,
 | File limit | `LOG_RECORD_LIMIT`: 1024 complete records |
 | Reclamation threshold | `STORAGE_RESERVE_KB`: 5 KiB; reclaim when whole free KiB are at or below this value |
 
-The application supplies only scheduled Idle measurements when logging is
-enabled. See [logging lifecycle](orchestrator.md#measurement-logging) for boot,
-tracking, settings, and sleep transitions.
+The application supplies readings at the Idle Interval in every Tracking state
+when logging is enabled. See [logging lifecycle](orchestrator.md#measurement-logging)
+for boot, tracking, settings, and sleep transitions.
 
 The header carries magic, version, native record size, sequence, and a reserved
 word. Reads validate the header; native records are not a portable client
@@ -178,13 +178,12 @@ uint16_t n = storage.read_cached_field(CacheField::CO2, buf, PAYLOAD_CACHE_MAX_S
 
 The open API is split into two explicit-intent methods so the resume path and
 the fresh-start path cannot be confused. Both methods refuse to proceed when
-a writer is already active, leaving the existing file untouched.
+a route writer is already active, leaving the existing file untouched.
 Route session IDs must be nonzero.
 
-Routes and measurement logs share one writer and sync timestamp. Callers close
-the current writer before opening the other type. Each new or resumed file syncs
-on its first append. Route cleanup leaves an open measurement log alone, and
-measurement-log cleanup leaves an open route alone.
+Routes and measurement logs have independent file handles. Either can open,
+append, sync or close while the other stays open. Only route writes use the
+[durability interval](#durability-budget).
 
 | Method | Description |
 |---|---|
@@ -405,10 +404,9 @@ failures retain the sequence for a later retry. Complete records have no checksu
 header validation and tail repair do not detect all corruption.
 
 New headers and sequence updates are synchronized before creation succeeds.
-The first append after opening is synchronized; subsequent appends use the
-same `CONFIG_TRACKING_FSYNC_INTERVAL_MS` interval as routes. Closing attempts
-another sync. A successful buffered write is not a durability guarantee, and
-recent unsynchronized records can be lost on power failure.
+Each measurement append calls `fflush` and `fsync`. Closing attempts another
+sync. A sync failure returns an error even if the file accepted the record.
+Measurement syncs leave the route sync deadline unchanged.
 
 ### Sequence and Reclamation
 
@@ -429,7 +427,7 @@ syncs it if it is the open writer, captures its record count, and protects it
 from deletion. Later appends are outside that download's fixed count. Protection
 remains until the export is released; see [History Export](ble_service.md#history-export).
 Direct deletion also refuses the currently selected log, even when its handle
-is closed for sleep or tracking.
+is closed for sleep or a GPS restart.
 
 `clear_measurements()` first closes the writer, then attempts deletion of all
 matching logs. A close failure prevents that deletion pass; a file-deletion
@@ -496,11 +494,11 @@ orchestrator rejects deletion of the current Recording or Paused session.
 
 `on_sensor_data()` caches only `Scheduled` measurements, regardless of tracking
 state. Manual `Refresh` results update live presentation without adding chart
-samples, measurement logs, or route points. Scheduled Idle results also append
-a measurement log when enabled. For each scheduled result the orchestrator
-calls `TrackingSession::record()`, which appends a route point only while
-Recording with an open route. Paused measurements are not backfilled
-into the route on Resume.
+samples, measurement logs, or route points. The
+[sensor schedules](sensor_lifecycle.md#scheduling) determine which files
+receive each scheduled reading. Only Tracking readings
+requested and completed while Recording can append a route point. Pause
+cancels pending route writes and Resume leaves the gap intact.
 
 ### On Start, Pause, Resume, and Stop
 
@@ -566,8 +564,8 @@ because each one is at least one window after the previous successful sync.
 
 [`go_storage.tests.cpp`](../tests/go_storage.tests.cpp) covers create/resume intent,
 empty-file and first-append synchronization, sync failures, and torn-record
-truncation, shared-writer ownership, measurement rotation, sequence recovery,
-oldest-file reclamation, download protection, and log read/delete failures.
+truncation, concurrent route and measurement writes, rotation, sequence
+recovery, reclamation, download protection and log read/delete failures.
 Metadata tests cover initialization retries, concurrent field edits and deletion,
 legacy routes, backup recovery, session ID reuse, and timestamp correction on
 export. Orchestrator tests also cover stopping before the first clock sync.

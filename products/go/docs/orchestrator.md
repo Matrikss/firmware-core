@@ -103,8 +103,8 @@ fresh connection window once BLE releases ownership. A scan-selected SSID in
 the handoff supplies the first target; selection is not required for a timer
 wake that has already promoted to the orchestrator.
 
-Measurement logs have a separate resume sequence: cold boot clears the selected
-log, while a sleep wake resumes the retained sequence when logging is enabled.
+Ordinary power-on starts a new log. Sleep wake and a silent GPS restart can
+resume a retained log sequence when logging is enabled.
 See [Measurement Logging](#measurement-logging).
 
 ### Lock State and Display
@@ -233,9 +233,9 @@ runs `SensorLifecycle::check_timers()` before BMS polling.
 
 | Timer | Interval | Active When |
 |---|---|---|
-| PM pre-wake | `measure_interval - CONFIG_SENSOR_WARMUP_DURATION_MS` | PM asleep, sensitive services not paused; independent of MCU sleep eligibility |
+| PM pre-wake | One warmup period before the earliest measurement | PM asleep, sensitive services not paused; independent of MCU sleep eligibility |
 | BLE refresh PM hold | `BLE_REFRESH_PM_HOLD_MS` (30000 ms) from command acceptance | Armed by an accepted BLE refresh; expiry and lifecycle cancellation clear it |
-| Sensor (all groups) | `sensor_policy().interval_ms` | PM ready, no measurement or sweep pending, sensitive services running |
+| Sensor (all groups) | Earliest regular or Tracking deadline | PM ready, no measurement or sweep pending, sensitive services running |
 | BMS full poll | `BMS_POLL_INTERVAL_MS` (30000 ms) | Sensitive services not paused |
 | BMS status poll | `BMS_STATUS_POLL_INTERVAL_MS` (5000 ms) | Sensitive services not paused |
 | External watchdog | `EXT_WDT_INTERVAL_MS` (60000 ms) | Always — never suppressed during a setup session |
@@ -448,7 +448,8 @@ clears the session ID, deactivates GPS if no longer needed, and shows
 the stop reason; see the [Status contract](../go_ble_client.md#6-status-characteristic).
 The stop path remains best-effort and does not propagate close errors.
 
-For scheduled results, `on_sensor_data()` hands the raw reading, GPS fix, and
+For a reading requested while Recording at the Tracking deadline,
+`on_sensor_data()` hands the raw reading, GPS fix, and
 battery percentage to [`TrackingSession::record()`](../main/tracking/go_tracking_session.cpp).
 It appends a point only while Recording with an open route. A write error
 leaves the session running so later appends can retry. BLE Status distinguishes
@@ -574,11 +575,11 @@ Outside Status, its handlers are skipped once exit cleanup is complete.
 
 `GoRuntimePolicy` derives interval, GPS, Wi-Fi, and sleep eligibility from saved
 settings, `TrackingState`, and runtime Wi-Fi fallback. `reconcile_runtime()`
-synchronizes tracking UI and connectivity; when cadence must reset, it
-recomputes corrected readings and calls `SensorLifecycle::restart_schedule()`
-for an immediate scheduled reading.
+synchronizes the tracking UI and connectivity. On Start or Stop it recomputes
+corrected readings and calls `SensorLifecycle::tracking_changed()` for a fresh
+reading. The [logging schedule](#measurement-logging) survives both transitions.
 
-Idle uses the Idle interval; Recording and Paused use the Tracking interval.
+Recording and Paused use the Tracking Interval for live tracking readings.
 Wi-Fi is allowed when enabled and Idle. Sleep policy allows Idle with Wi-Fi off
 or in fallback, subject to the additional activity gates in [Sleep Cycle](#sleep-cycle).
 The policy has no dependence on sensor completion for Wi-Fi recovery.
@@ -683,10 +684,17 @@ See [Local Server](local_server.md).
 
 ### Measurement Logging
 
-The saved `log_measurements` preference controls raw logging only while tracking
-is Idle. `on_sensor_data()` appends scheduled samples with UTC and the latest
-battery percentage; Refresh, Recording, and Paused samples are excluded. GPS
-and display corrections are not included. The chart cache remains independent.
+When `log_measurements` is enabled, Go saves one raw sample at each Idle
+Interval during Idle, Recording and Paused. Each entry includes UTC and
+battery percentage and excludes GPS and display corrections. Tracking has
+its own interval. When both [schedules](sensor_lifecycle.md#scheduling) are
+due together, one acquisition supplies both records and one chart entry.
+A manual refresh alone adds no history.
+
+For example, with a five-minute Idle Interval and a fifteen-minute Tracking
+Interval, a shared reading at 09:02 produces both records. Readings at 09:07
+and 09:12 update the log, live values and charts. At 09:17 both files receive
+the same fresh reading if the session is still recording.
 
 `build_context()` sets `logging_active` when the saved preference is enabled
 and tracking is Idle. The display uses it for the
@@ -698,10 +706,10 @@ which remains active between samples and does not acknowledge storage writes.
 | Cold boot | Finish the selected log; next append creates a new file |
 | Sleep wake with logging enabled | Resume the sequence from RTC when nonzero |
 | Logging preference changes | Finish the current log after successful settings persistence |
-| Tracking starts | Close before an optional GPS power reset and before opening the route writer |
-| Tracking stops | Clear the selected measurement sequence; next Idle append starts a new file |
+| Tracking starts, pauses, resumes, stops or expires | Keep the same file and regular deadline |
+| Automatic GPS restart | Close and save the sequence and remaining wait in the [one-shot snapshot](settings.md#pending-tracking-start), then resume both after boot |
 | Deep sleep | Close, then retain the sequence in `snapshot_state()` |
-| Shutdown | Close before power-off or charging-only reboot |
+| Shutdown | Finish the file before power-off or charging-only reboot and keep the preference |
 
 Closing retains the selected sequence; finishing clears it. Neither deletes
 the file. File creation, rotation, resume recovery, and automatic deletion belong
@@ -734,7 +742,7 @@ Each cleanup is attempted even if an earlier one failed. Successful deletions
 are not rolled back. The result and snackbar indicate success only when both
 file groups were cleared. BLE status is refreshed when connected.
 
-The logging preference is unchanged, so subsequent scheduled Idle samples can
+The logging preference is unchanged, so subsequent regular readings can
 create logs again. Sequence allocation is preserved across Clear Data.
 
 ### factory_reset()
@@ -1242,17 +1250,17 @@ sleep deadline remains in force. See [GPS Service](gps_service.md#sleep-policy).
 
 ## Sensor Scheduling
 
-`sensor_policy()` passes the [active interval](#runtime-policy), Peripheral
-Test activity, and service pause state to [SensorLifecycle](sensor_lifecycle.md).
-The orchestrator supplies the policy on each call. The lifecycle tracks one
-regular schedule and coordinates requests with PM readiness. See
+`sensor_policy()` supplies both intervals, recording and logging eligibility,
+Peripheral Test activity and service pause state to
+[SensorLifecycle](sensor_lifecycle.md). The lifecycle coordinates both
+schedules with PM readiness. See
 [Scheduling](sensor_lifecycle.md#scheduling) for boot, interval edits, and
 Tracking transitions.
 
 ### Measurement Results
 
 `on_sensor_data()` first calls `SensorLifecycle::measurement_done()` to
-complete pending refreshes and determine whether to clear shake feedback.
+retrieve the write destinations and complete pending refreshes.
 It updates the [raw and corrected views](#raw-and-corrected-measures) using
 the latest power snapshot, then passes raw PM2.5 validity to the lifecycle
 for [recovery](power_management.md#pmid-and-sensor-recovery).
@@ -1261,9 +1269,9 @@ Both `Scheduled` and `Refresh` results update live display values, BLE
 Measures, the local API, and the cloud snapshot. The orchestrator logs the
 raw sample, including invalid field sentinels, and updates the back LED
 indicator unless diagnostics own it. Only scheduled results enter the chart cache.
-[Measurement logging](#measurement-logging) applies while Idle and enabled.
-[Route recording](#tracking-lifecycle) applies while Recording with an open
-route. A live-only `Refresh` leaves the measurement and upload timers intact.
+[Measurement logs](#measurement-logging) receive regular readings when enabled.
+[Route recording](#tracking-lifecycle) accepts Tracking readings while Recording
+with an open route. A live-only `Refresh` leaves both schedules intact.
 See [Measurement Views and Consumers](../ARCHITECTURE.md#measurement-views-and-consumers).
 
 ### PM Sensor Sleep

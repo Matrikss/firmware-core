@@ -54,8 +54,8 @@ Go adapts to the Wi-Fi preference, tracking state and phone connection.
 Wi-Fi defaults to Off. Turn it on or off from the menu or app, and use the app
 to set up or change networks.
 
-Idle Interval controls measurements without a tracking session; Tracking
-Interval controls measurements during Recording and Paused. When locked,
+Idle Interval controls regular readings and [measurement logging](#measurement-logging).
+Tracking Interval controls sampling during Recording and Paused. When locked,
 without tracking or a phone connection, Go can save power between measurements
 if Wi-Fi is off or unavailable. With Wi-Fi enabled it checks for saved networks
 on later measurement wakes and reconnects when one becomes available.
@@ -99,17 +99,13 @@ This chart data is separate from the persistent route log.
 
 ## Measurement Logging
 
-Turn on **Settings → Operations → Log Measurement** to save regular readings
-on the device while not tracking. It defaults to Off and can also be changed
-through Bluetooth or the local API. Logs contain sensor readings before
-corrections, time, and battery percentage, without GPS data.
+Enable **Settings → Operations → Log Measurement** to save readings at the
+Idle Interval, even when a route is active or paused. Logging defaults to
+Off. You can also change it over Bluetooth or the local API.
 
-Logging pauses while tracking is active or paused, and resumes after tracking
-stops. Turning logging off preserves saved files. Each file holds up to 1024
-measurements. When storage is low, the oldest measurement-log files are
-automatically deleted; a file being downloaded is temporarily protected.
-This automatic deletion leaves saved routes untouched. Logs can be downloaded
-over Bluetooth.
+Each file holds up to 1,024 raw readings with timestamps and battery
+percentages, without GPS data. When storage runs low, Go deletes the oldest
+logs first, protecting saved routes and any log being downloaded.
 
 ## Display and Navigation
 

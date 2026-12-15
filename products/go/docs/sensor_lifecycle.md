@@ -3,7 +3,7 @@
 `SensorLifecycle` coordinates interactive sensor work on the AirGradient Go
 orchestrator task. It decides when to request a reading, prepare or sleep the
 particulate matter (PM) sensor, and reuse a reading for a refresh. The
-[orchestrator](orchestrator.md#sensor-scheduling) selects the active interval,
+[orchestrator](orchestrator.md#sensor-scheduling) supplies the intervals,
 admits requests, and distributes results. The
 [timer-wake fast path](sensor_producer.md#timer-wake-fast-path) acquires
 its own sample independently of the interactive loop.
@@ -29,9 +29,17 @@ of its own.
 
 ## Scheduling
 
-`Orchestrator::sensor_policy()` supplies the current interval in milliseconds,
-whether Peripheral Test is active, and whether provisioning or OTA has paused
-sensing. Pausing Tracking keeps sensing active at the Tracking Interval.
+`Orchestrator::sensor_policy()` supplies two intervals and the current
+recording, logging, Peripheral Test and service pause states.
+
+- The regular schedule uses the Idle Interval. It runs while Idle and
+  continues throughout Tracking when Log Measurement is enabled.
+- The Tracking schedule runs during Recording and Paused. It requests live
+  readings in both states. Only Recording can add points to the route.
+
+The earlier deadline controls PM preparation and sleep. When both schedules
+are due, one request advances both. Otherwise the other deadline stays
+unchanged. Each scheduled reading updates live values and chart history once.
 
 `next_timeout_ms()` contributes the nearest sensor deadline to the event loop.
 `check_timers()` handles an expired BLE hold first, then checks preparation and
@@ -42,22 +50,27 @@ the lifecycle returns `UINT32_MAX`, so the loop can wait for another event.
 |---|---|
 | BLE refresh hold armed | Reconsider PM sleep at expiry, even if the reading already completed |
 | PM asleep | Begin preparation one warmup period before the scheduled reading |
-| PM ready and no measurement or sweep outstanding | Request one scheduled reading when the active interval elapses |
+| PM ready and no measurement or sweep outstanding | Request one scheduled reading when either schedule is due |
 | PM preparing or entering sleep, or a read or sweep in progress | Wait for the corresponding producer event |
 | Sensing paused | Suppress pre-wake and scheduled readings |
 
-The schedule uses elapsed uptime. A timer request starts the next interval
-when the request goes out. A late reading does not trigger catch-up samples.
-The following events also set the baseline.
+Both schedules use elapsed uptime. Each interval starts when the request goes
+out. A late reading does not trigger catch-up samples. Other events affect
+the schedules as follows.
 
 - **Boot.** A completed fast-path measurement supplies its original start time.
   Otherwise interactive startup requests a reading and sets a fresh baseline.
-- **Interval edit.** When the active interval changes, `interval_changed()`
-  starts a full interval, reevaluates PM sleep, and retries pending refreshes.
-  Editing the inactive interval leaves the schedule alone.
-- **Tracking transition.** An interactive Start or Stop calls
-  `restart_schedule()` to reset the baseline, prepare PM if asleep, and request
-  a reading immediately. Pause and Resume keep the existing schedule.
+  A [GPS restart](gps_service.md#starting-tracking-while-gps-sleeps) restores
+  the remaining wait for the regular reading. An unfinished log request is
+  due immediately because its result did not survive the reset.
+- **Interval edit.** `interval_changed()` restarts only the affected schedule,
+  reevaluates PM sleep and retries pending refreshes. Enabling logging during
+  Tracking starts a full Idle Interval. Enabling it while Idle keeps the next
+  regular deadline.
+- **Tracking transition.** `tracking_changed()` requests a fresh reading on
+  Start or Stop without moving an enabled log deadline. The request waits for
+  any outstanding read or sweep and for PM readiness. On Stop, an outstanding
+  read can supply the display update. Pause and Resume keep both schedules.
 - **Service resume.** After provisioning or an interrupted OTA transfer,
   the orchestrator requests a fresh reading and restarts the periodic timers.
 
@@ -83,8 +96,11 @@ reading also satisfies the app. A shake alone starts a refresh as soon as PM
 is ready. If a regular reading becomes due during that refresh, it waits for
 the result and remains due.
 
-On `SensorDataReady`, `measurement_done()` clears pending refresh requests and
-reports whether the orchestrator should clear shake feedback. This also
+The lifecycle saves the log and route destinations when it requests the
+reading. Pause and Stop cancel a pending route write. Changing the logging
+preference cancels a pending log write. On `SensorDataReady`,
+`measurement_done()` returns the destinations once, clears pending refreshes
+and reports whether the orchestrator should clear shake feedback. This also
 applies to invalid readings. The [BLE PM hold](power_management.md#ble-refresh-hold)
 can outlast the reading. Cancelling BLE leaves a pending shake or scheduled
 read intact. If the hold ends during preparation, the lifecycle reevaluates
@@ -127,8 +143,9 @@ also be [lost if the event queue is full](sensor_producer.md#task-ownership-and-
 
 The `[SensorLifecycle]` cases in
 [`go_orchestrator.tests.cpp`](../tests/go_orchestrator.tests.cpp)
-exercise BLE warmup across uptime rollover, a sweep that outlives its screen,
-and pause/resume with pending refreshes. The surrounding orchestrator cases
-cover admission, feedback, PM recovery, and sleep handoff. See the
+exercise PM pre-wake and BLE warmup across uptime rollover, a sweep that
+outlives its screen, and pause/resume with pending refreshes. The orchestrator
+cases cover both schedules, file continuity, GPS restart, PM recovery and
+sleep handoff. See the
 [host-test workflow](../../../tests/README.md). Actual warmup, bus isolation,
 and power transitions require device verification.

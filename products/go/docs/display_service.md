@@ -592,7 +592,8 @@ Tracking and measurement logging share one slot beside the battery/plug group:
 
 The dot and ring use the same center and two-pixel radius (5 × 5 pixels).
 They are drawing primitives, requiring no additional icon font. Tracking
-indicators take precedence over `header.logging_active`.
+indicators take precedence over `header.logging_active`. Logging continues
+while the dot or pause bars cover the ring.
 
 The ring stays visible between scheduled measurements. It indicates that
 background logging is enabled and eligible to run, not that an individual
