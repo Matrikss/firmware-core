@@ -274,6 +274,7 @@ add_library(go_orchestrator_test_support
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/accel/accel_service.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/accel/shake_detector.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_orchestrator.cpp"
+    "${AIRGRADIENT_REPO_ROOT}/products/go/main/sensor/go_sensor_lifecycle.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/tracking/go_tracking_session.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/serial_command/serial_command.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_local_api.cpp"
@@ -632,7 +633,7 @@ catch_discover_tests(go_app_tests)
 # ---------------------------------------------------------------------------
 
 add_library(go_sensor_producer_test_support
-    "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_sensor_producer.cpp"
+    "${AIRGRADIENT_REPO_ROOT}/products/go/main/sensor/go_sensor_producer.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-sensors/services/gas_index_processor.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-sensors/services/sensor_manager.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-common/rtos.cpp"

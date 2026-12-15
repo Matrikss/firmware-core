@@ -44,7 +44,7 @@ inline esp_reset_reason_t esp_reset_reason() { return ESP_RST_UNKNOWN; }
 #include "go_orchestrator.h"
 #include "go_ota.h"
 #include "go_power.h"
-#include "go_sensor_producer.h"
+#include "sensor/go_sensor_producer.h"
 #include "go_runtime_policy.h"
 #include "go_settings.h"
 #include "go_storage.h"
