@@ -98,8 +98,22 @@ bool S8::is_baseline_calibration_done() {
   return false;
 }
 
+bool S8::do_baseline_calibration(int baseline_ppm) {
+  return baseline_ppm == CALIBRATION_BASELINE_PPM && set_baseline_calibration();
+}
+
+bool S8::set_abc_period_days(int days) {
+  if (days == -1) {
+    return set_abc_period(0);
+  }
+  if (days < 1 || days > ABC_PERIOD_MAX_HOURS / HOURS_PER_DAY) {
+    return false;
+  }
+  return set_abc_period(days * HOURS_PER_DAY);
+}
+
 bool S8::set_abc_period(int hours) {
-  if (hours < 0 || hours > 4800) {
+  if (hours < 0 || hours > ABC_PERIOD_MAX_HOURS) {
     ESP_LOGE(TAG, "Invalid ABC period: %d (must be 0-4800)", hours);
     return false;
   }

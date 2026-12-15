@@ -11,6 +11,7 @@
 #include "go_storage.h"
 #include "rtos.h"
 #include "hal/ble_server.h"
+#include "tests/fake_ble.h"
 
 #include <cbor.h>
 
@@ -22,9 +23,10 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <utility>
 #include <vector>
 
-static constexpr uint64_t EXPECTED_ROUTE_POINT_WIRE_SIZE = 56;
+static constexpr uint64_t EXPECTED_ROUTE_POINT_WIRE_SIZE = 60;
 
 // ===========================================================================
 // Mock BLE types
@@ -598,6 +600,8 @@ static MeasuresAGo make_valid_measures() {
   m.co2.co2 = 450;
   m.tvoc_nox.tvoc_index = 120;
   m.tvoc_nox.nox_index = 5;
+  m.tvoc_nox.tvoc_raw = 25000;
+  m.tvoc_nox.nox_raw = 18000;
   m.pressure.pressure = 1013.2f;
   return m;
 }
@@ -635,6 +639,124 @@ TEST_CASE("BLE: state queries default values") {
 
   CHECK(svc.is_initialized() == false);
   CHECK(svc.is_connected() == false);
+}
+
+TEST_CASE("BLE: standard battery service coexists with data and Device Information", "[ble][bas]") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  FakeBleServer server;
+  BleService svc(nullptr, storage, server);
+  REQUIRE(svc.init_stack_and_register("112233445566", "Go", "test"));
+  CHECK_FALSE(server.advertising);
+  REQUIRE(server.services.size() == 3);
+  CHECK(server.services.count("180A") == 1);
+  CHECK(server.services.count("d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1") == 1);
+  CHECK(server.battery_level().properties ==
+        (AgBleProperty::READ | AgBleProperty::NOTIFY | AgBleProperty::READ_AUTHEN));
+  CHECK(server.battery_status().properties == server.battery_level().properties);
+
+  PowerSnapshot power = make_valid_power();
+  svc.update_battery(power);
+  CHECK(server.battery_level().value == std::vector<uint8_t>{72});
+  REQUIRE(svc.start_advertising());
+  CHECK(server.advertised_services ==
+        std::vector<std::string>{"d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1", "180F"});
+  svc.deinit();
+  svc.update_battery(power);
+  CHECK(server.services.empty());
+  CHECK_FALSE(svc.is_initialized());
+  REQUIRE(svc.init_stack_and_register("112233445566"));
+  power.battery_percentage = 61;
+  svc.update_battery(power);
+  CHECK(server.battery_level().value == std::vector<uint8_t>{61});
+  svc.deinit();
+}
+
+TEST_CASE("BLE: battery registration failures roll back the shared server", "[ble][bas]") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  FakeBleServer server;
+  BleService svc(nullptr, storage, server);
+  SECTION("service") { server.fail_service = "180F"; }
+  SECTION("level") { server.fail_characteristic = "2A19"; }
+  SECTION("status") { server.fail_characteristic = "2BED"; }
+  CHECK_FALSE(svc.init_stack_and_register("112233445566"));
+  CHECK(server.deinit_count == 1);
+  CHECK(server.services.empty());
+  CHECK_FALSE(svc.is_initialized());
+  svc.update_battery(make_valid_power());
+}
+
+TEST_CASE("BLE: Go maps charger readings to Bluetooth power states", "[ble][bas]") {
+  struct Example {
+    BmsPowerSource source;
+    BmsChargingState charging;
+    uint8_t expected;
+  };
+  const Example examples[] = {
+      {BmsPowerSource::Unknown, BmsChargingState::Unknown, 0x05},
+      {BmsPowerSource::None, BmsChargingState::Unknown, 0x01},
+      {BmsPowerSource::None, BmsChargingState::NotCharging, 0x41},
+      {BmsPowerSource::OtgMode, BmsChargingState::NotCharging, 0x41},
+      {BmsPowerSource::UnknownAdapter, BmsChargingState::FastCharge, 0x23},
+      {BmsPowerSource::UsbSdp, BmsChargingState::TrickleCharge, 0x23},
+      {BmsPowerSource::UsbSdp, BmsChargingState::PreCharge, 0x23},
+      {BmsPowerSource::UsbSdp, BmsChargingState::TaperCharge, 0x23},
+      {BmsPowerSource::UsbSdp, BmsChargingState::TopOffTimerActiveCharging, 0x23},
+      {BmsPowerSource::UnknownAdapter, BmsChargingState::ChargeTerminationDone, 0x63},
+      {BmsPowerSource::UnknownAdapter, BmsChargingState::NotCharging, 0x63},
+      {BmsPowerSource::UnknownAdapter, BmsChargingState::Unknown, 0x03},
+      {BmsPowerSource::Unknown, BmsChargingState::NotCharging, 0x05},
+  };
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  FakeBleServer server;
+  BleService svc(nullptr, storage, server);
+  REQUIRE(svc.init_stack_and_register("112233445566"));
+  for (const auto &example : examples) {
+    CAPTURE(example.source, example.charging);
+    auto power = make_valid_power();
+    power.charger_status.power_source = example.source;
+    power.charging_status = example.charging;
+    svc.update_battery(power);
+    CHECK(server.battery_status().value == std::vector<uint8_t>{0, example.expected, 0});
+  }
+  svc.deinit();
+}
+
+TEST_CASE("BLE: battery changes wait for authentication and survive reconnect", "[ble][bas]") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  FakeBleServer server;
+  BleService svc(nullptr, storage, server);
+  REQUIRE(svc.init_stack_and_register("112233445566"));
+  auto &level = server.battery_level();
+  auto &status = server.battery_status();
+  level.subscribed = status.subscribed = true;
+  auto power = make_valid_power();
+  svc.update_battery(power);
+  REQUIRE(svc.start_advertising());
+  server.connect(1);
+  svc.update_battery(power);
+  CHECK(level.notifications.empty());
+  server.authenticated = true;
+  svc.update_battery(power);
+  REQUIRE(level.notifications.size() == 1);
+  CHECK(level.notifications.back() == std::vector<uint8_t>{72});
+  svc.update_battery(power);
+  CHECK(level.notifications.size() == 1);
+
+  server.disconnect(1, 0);
+  server.authenticated = false;
+  power.battery_percentage = 69;
+  svc.update_battery(power);
+  CHECK(level.value == std::vector<uint8_t>{69});
+  CHECK(level.notifications.size() == 1);
+  server.connect(2);
+  svc.update_battery(power);
+  CHECK(level.notifications.size() == 1);
+  server.authenticated = true;
+  svc.update_battery(power);
+  CHECK(level.notifications.back() == std::vector<uint8_t>{69});
+  CHECK(level.notifications.size() == 2);
+  CHECK(status.notifications.size() == 1); // No forced resend of unchanged power state.
+  svc.deinit();
 }
 
 TEST_CASE("BLE: characteristics always require authenticated access") {
@@ -784,6 +906,7 @@ TEST_CASE("BLE: encode_measures with all sensors valid and GPS fix") {
   uint8_t buf[512];
   size_t len = BleServiceTestAccess::encode_measures(svc, buf, sizeof(buf), m, gps, ts);
   REQUIRE(len > 0);
+  CHECK(len <= TEST_NOTIFY_BUDGET);
 
   auto entries = decode_cbor_map(buf, len);
 
@@ -796,6 +919,10 @@ TEST_CASE("BLE: encode_measures with all sensors valid and GPS fix") {
   CHECK(find_entry(entries, "co2") != nullptr);
   CHECK(find_entry(entries, "tvoc") != nullptr);
   CHECK(find_entry(entries, "nox") != nullptr);
+  REQUIRE(find_entry(entries, "tvocr") != nullptr);
+  REQUIRE(find_entry(entries, "noxr") != nullptr);
+  CHECK(find_entry(entries, "tvocr")->uint_val == 25000);
+  CHECK(find_entry(entries, "noxr")->uint_val == 18000);
   CHECK(find_entry(entries, "pres") != nullptr);
 
   // GPS fields present
@@ -816,6 +943,39 @@ TEST_CASE("BLE: encode_measures with all sensors valid and GPS fix") {
   CHECK_THAT(find_entry(entries, "lat")->float_val, Catch::Matchers::WithinAbs(47.376887, 0.0001));
   CHECK(find_entry(entries, "fix")->uint_val == 3);
   CHECK(find_entry(entries, "sat")->uint_val == 12);
+}
+
+TEST_CASE("BLE: gas indices and raw readings are independently optional") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  BleService svc(nullptr, storage, default_ble_server);
+  MeasuresAGo m{};
+  m.tvoc_nox.tvoc_index = GENERATE(-1, 0, 120);
+  m.tvoc_nox.nox_index = GENERATE(-1, 5);
+  m.tvoc_nox.tvoc_raw = GENERATE(-1, 0, 65535);
+  m.tvoc_nox.nox_raw = GENERATE(-1, 22000);
+
+  uint8_t buf[256];
+  const size_t len = BleServiceTestAccess::encode_measures(svc, buf, sizeof(buf), m, {}, 100);
+  REQUIRE(len > 0);
+  const auto entries = decode_cbor_map(buf, len);
+  const std::pair<const char *, int> fields[] = {{"tvoc", m.tvoc_nox.tvoc_index},
+                                                 {"nox", m.tvoc_nox.nox_index},
+                                                 {"tvocr", m.tvoc_nox.tvoc_raw},
+                                                 {"noxr", m.tvoc_nox.nox_raw}};
+  size_t expected_count = 1; // Timestamp.
+  for (const auto &field : fields) {
+    CAPTURE(field.first, field.second);
+    const auto *entry = find_entry(entries, field.first);
+    if (field.second < 0) {
+      CHECK(entry == nullptr);
+    } else {
+      REQUIRE(entry != nullptr);
+      CHECK(entry->type == CborIntegerType);
+      CHECK(entry->uint_val == static_cast<uint64_t>(field.second));
+      ++expected_count;
+    }
+  }
+  CHECK(entries.size() == expected_count);
 }
 
 TEST_CASE("BLE: encode_measures without GPS fix omits GPS keys") {
@@ -2316,7 +2476,7 @@ TEST_CASE("BLE: decode_config_write decodes set_aiding with time only") {
 // Wire format: RoutePointWire
 // ---------------------------------------------------------------------------
 
-TEST_CASE("BLE: route_point_to_wire produces 56 bytes with all valid fields") {
+TEST_CASE("BLE: route_point_to_wire produces 60 bytes with all valid fields") {
   RoutePoint point{};
   point.timestamp = 1711234567;
   point.gps.position.latitude = 47.376887;
@@ -2331,10 +2491,12 @@ TEST_CASE("BLE: route_point_to_wire produces 56 bytes with all valid fields") {
   point.sensors.co2.co2 = 450;
   point.sensors.tvoc_nox.tvoc_index = 120;
   point.sensors.tvoc_nox.nox_index = 5;
+  point.sensors.tvoc_nox.tvoc_raw = 25000;
+  point.sensors.tvoc_nox.nox_raw = 18000;
   point.sensors.pressure.pressure = 1013.2f;
   point.battery_percentage = 72.0f;
 
-  uint8_t wire[56];
+  uint8_t wire[60];
   BleServiceTestAccess::route_point_to_wire(point, wire);
 
   // Verify timestamp at offset 0 (uint32_le)
@@ -2377,6 +2539,10 @@ TEST_CASE("BLE: route_point_to_wire produces 56 bytes with all valid fields") {
 
   // Verify battery_percentage at offset 55 (uint8)
   CHECK(wire[55] == 72);
+  CHECK(wire[56] == 0xa8);
+  CHECK(wire[57] == 0x61);
+  CHECK(wire[58] == 0x50);
+  CHECK(wire[59] == 0x46);
 }
 
 TEST_CASE("BLE: route_point_to_wire uses sentinels for invalid fields") {
@@ -2394,7 +2560,7 @@ TEST_CASE("BLE: route_point_to_wire uses sentinels for invalid fields") {
   point.sensors.pressure.pressure = MeasuresInvalid::PRESSURE;
   // battery_percentage left at default -1.0f (invalid)
 
-  uint8_t wire[56];
+  uint8_t wire[60];
   BleServiceTestAccess::route_point_to_wire(point, wire);
 
   // Latitude should be GPS_LATITUDE_INVALID (91.0)
@@ -2429,6 +2595,10 @@ TEST_CASE("BLE: route_point_to_wire uses sentinels for invalid fields") {
 
   // Battery percentage should be 255 (invalid sentinel)
   CHECK(wire[55] == 255);
+  CHECK(wire[56] == 0);
+  CHECK(wire[57] == 0);
+  CHECK(wire[58] == 0);
+  CHECK(wire[59] == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2930,6 +3100,9 @@ TEST_CASE("BLE: handle_history_list sends session list with pagination fields") 
   auto entries =
       decode_cbor_map(history_char.last_value.data() + 1, history_char.last_value.size() - 1);
   CHECK(find_entry(entries, "type")->text_val == "sessions");
+  REQUIRE(find_entry(entries, "ver") != nullptr);
+  CHECK(find_entry(entries, "ver")->uint_val == 2);
+  CHECK(find_entry(entries, "version") == nullptr);
   CHECK(find_entry(entries, "pg")->uint_val == 1);
   CHECK(find_entry(entries, "tpg")->uint_val == 1);
   CHECK(find_entry(entries, "cnt")->uint_val == 2);
@@ -2958,6 +3131,8 @@ TEST_CASE("BLE: handle_history_list empty list sends one page with count zero") 
   CHECK(find_entry(entries, "pg")->uint_val == 1);
   CHECK(find_entry(entries, "tpg")->uint_val == 1);
   CHECK(find_entry(entries, "cnt")->uint_val == 0);
+  REQUIRE(find_entry(entries, "ver") != nullptr);
+  CHECK(find_entry(entries, "ver")->uint_val == 2);
 }
 
 TEST_CASE("BLE: handle_history_list paginates large session lists") {
@@ -2983,11 +3158,13 @@ TEST_CASE("BLE: handle_history_list paginates large session lists") {
   for (size_t page = 0; page < history_char.all_values.size(); ++page) {
     const auto &val = history_char.all_values[page];
     REQUIRE(val[0] == 0);
-    CHECK(val.size() <= 253);
+    CHECK(val.size() <= 258);
     auto entries = decode_cbor_map(val.data() + 1, val.size() - 1);
     CHECK(find_entry(entries, "pg")->uint_val == page + 1);
     CHECK(find_entry(entries, "tpg")->uint_val == 258);
     CHECK(find_entry(entries, "cnt")->uint_val == 772);
+    REQUIRE(find_entry(entries, "ver") != nullptr);
+    CHECK(find_entry(entries, "ver")->uint_val == 2);
 
     CborParser parser;
     CborValue root, sessions, item;
@@ -2997,6 +3174,10 @@ TEST_CASE("BLE: handle_history_list paginates large session lists") {
     const size_t page_count = page + 1 == history_char.all_values.size() ? 1 : 3;
     for (size_t i = 0; i < page_count; ++i) {
       CborValue field;
+      REQUIRE(cbor_value_map_find_value(&item, "ver", &field) == CborNoError);
+      CHECK(!cbor_value_is_valid(&field));
+      REQUIRE(cbor_value_map_find_value(&item, "version", &field) == CborNoError);
+      CHECK(!cbor_value_is_valid(&field));
       uint64_t id = 0;
       REQUIRE(cbor_value_map_find_value(&item, "id", &field) == CborNoError);
       REQUIRE(cbor_value_get_uint64(&field, &id) == CborNoError);
@@ -3013,7 +3194,7 @@ TEST_CASE("BLE: handle_history_list paginates large session lists") {
     }
     CHECK(cbor_value_at_end(&item));
   }
-  CHECK(history_char.all_values[256].size() == 253);
+  CHECK(history_char.all_values[256].size() == 258);
 }
 
 TEST_CASE("BLE: handle_history_start sends error for non-existent session") {
@@ -3060,6 +3241,9 @@ TEST_CASE("BLE: handle_history_start completes an empty session") {
   CHECK(find_entry(started_entries, "session")->uint_val == 10001);
   CHECK(find_entry(started_entries, "total")->uint_val == 0);
   CHECK(find_entry(started_entries, "pt_size")->uint_val == EXPECTED_ROUTE_POINT_WIRE_SIZE);
+  REQUIRE(find_entry(started_entries, "ver") != nullptr);
+  CHECK(find_entry(started_entries, "ver")->uint_val == 2);
+  CHECK(find_entry(started_entries, "version") == nullptr);
 
   const auto &done_value = history_char.all_values[1];
   REQUIRE(!done_value.empty());
@@ -3843,7 +4027,7 @@ struct MeasurementHistoryFixture {
 };
 
 TEST_CASE_METHOD(MeasurementHistoryFixture,
-                 "Measurement history completes a blocking fixed snapshot with 39-byte records",
+                 "Measurement history completes a blocking fixed snapshot with 43-byte records",
                  "[BLE][logs]") {
   characteristic.on_notify = [&] {
     if (characteristic.set_value_count == 1) {
@@ -3856,11 +4040,13 @@ TEST_CASE_METHOD(MeasurementHistoryFixture,
   const auto &header = characteristic.all_values[0];
   auto started = decode_cbor_map(header.data() + 1, header.size() - 1);
   CHECK(find_entry(started, "total")->uint_val == 2);
-  CHECK(find_entry(started, "pt_size")->uint_val == 39);
-  CHECK(find_entry(started, "version")->uint_val == 1);
+  CHECK(find_entry(started, "pt_size")->uint_val == 43);
+  REQUIRE(find_entry(started, "ver") != nullptr);
+  CHECK(find_entry(started, "ver")->uint_val == 2);
+  CHECK(find_entry(started, "version") == nullptr);
   CHECK(find_entry(started, "kind")->text_val == "measurements");
   const auto packet = characteristic.all_values[1];
-  REQUIRE(packet.size() == 3 + 2 * 39);
+  REQUIRE(packet.size() == 3 + 2 * 43);
   CHECK(packet[0] == 1);
   CHECK(packet[1] == 0);
   CHECK(packet[2] == 0);
@@ -3869,9 +4055,9 @@ TEST_CASE_METHOD(MeasurementHistoryFixture,
   RoutePoint point{};
   point.sensors = storage_spy::measurements[0].sensors;
   point.battery_percentage = 72;
-  uint8_t route[56]{};
+  uint8_t route[60]{};
   BleServiceTestAccess::route_point_to_wire(point, route);
-  CHECK(std::equal(route + 25, route + 56, packet.begin() + 11));
+  CHECK(std::equal(route + 25, route + 60, packet.begin() + 11));
   CHECK(find_entry(response(), "sent")->uint_val == 2);
   CHECK_FALSE(storage.delete_measurement_log(1));
   const uint32_t outside = 2;
@@ -3882,7 +4068,7 @@ TEST_CASE_METHOD(MeasurementHistoryFixture,
   service.handle_history_fill(&index, 1);
   REQUIRE(characteristic.all_values.size() == before_fill + 2);
   const auto &filled = characteristic.all_values[before_fill];
-  REQUIRE(filled.size() == 42);
+  REQUIRE(filled.size() == 46);
   CHECK(std::equal(filled.begin(), filled.end(), packet.begin()));
   CHECK(find_entry(response(), "sent")->uint_val == 1);
   service.handle_history_fill(nullptr, 0);
@@ -3904,8 +4090,8 @@ TEST_CASE_METHOD(MeasurementHistoryFixture, "Route History retains four-point bl
   REQUIRE(characteristic.all_values.size() == 4); // started, 4 points, 3 points, done
   const auto &first = characteristic.all_values[1];
   const auto &last = characteristic.all_values[2];
-  REQUIRE(first.size() == 3 + 4 * 56);
-  REQUIRE(last.size() == 3 + 3 * 56);
+  REQUIRE(first.size() == 243);
+  REQUIRE(last.size() == 3 + 3 * 60);
   CHECK(first[0] == 1);
   CHECK(first[1] == 0);
   CHECK(last[0] == 1);
@@ -3913,7 +4099,7 @@ TEST_CASE_METHOD(MeasurementHistoryFixture, "Route History retains four-point bl
   CHECK(find_entry(response(), "sent")->uint_val == 7);
   const auto timestamp_at = [](const std::vector<uint8_t> &packet, size_t slot) {
     uint32_t timestamp;
-    std::memcpy(&timestamp, packet.data() + 3 + 56 * slot, sizeof(timestamp));
+    std::memcpy(&timestamp, packet.data() + 3 + 60 * slot, sizeof(timestamp));
     return timestamp;
   };
   CHECK(timestamp_at(first, 3) == 1800000048);
@@ -3923,11 +4109,70 @@ TEST_CASE_METHOD(MeasurementHistoryFixture, "Route History retains four-point bl
   REQUIRE(characteristic.all_values.size() == 7); // two valid indices, then done
   const auto &fill_four = characteristic.all_values[4];
   const auto &fill_three = characteristic.all_values[5];
-  REQUIRE(fill_four.size() == 3 + 56);
-  REQUIRE(fill_three.size() == 3 + 56);
+  REQUIRE(fill_four.size() == 3 + 60);
+  REQUIRE(fill_three.size() == 3 + 60);
   CHECK(timestamp_at(fill_four, 0) == 1800000058);
   CHECK(timestamp_at(fill_three, 0) == 1800000048);
   CHECK(find_entry(response(), "sent")->uint_val == 2);
+}
+
+TEST_CASE_METHOD(MeasurementHistoryFixture,
+                 "History exports raw gas independently in four-record batches and fills",
+                 "[BLE][history][logs]") {
+  const bool measurements = GENERATE(false, true);
+  const int raw[][2] = {{-1, 0x1234}, {0, 65535}, {65535, -1}, {256, 0}, {65536, 255}};
+  const uint8_t expected[][4] = {
+      {0, 0, 0x34, 0x12}, {0, 0, 0xff, 0xff}, {0xff, 0xff, 0, 0}, {0, 1, 0, 0}, {0, 0, 0xff, 0}};
+  storage_spy::measurements.resize(5);
+  storage_spy::points.resize(5);
+  storage_spy::sessions = {{10001, 5, 0}};
+  for (size_t i = 0; i < 5; ++i) {
+    auto sensors = make_valid_measures();
+    sensors.tvoc_nox.tvoc_index = i % 2 == 0 ? -1 : 42;
+    sensors.tvoc_nox.nox_index = i % 2 == 0 ? 5 : -1;
+    sensors.tvoc_nox.tvoc_raw = raw[i][0];
+    sensors.tvoc_nox.nox_raw = raw[i][1];
+    storage_spy::measurements[i].sensors = sensors;
+    storage_spy::points[i].sensors = sensors;
+  }
+  if (measurements) {
+    service.handle_measurement_start(1);
+  } else {
+    service.handle_history_start(10001);
+  }
+  REQUIRE(characteristic.all_values.size() == 4); // started, four records, one record, done
+  const auto &header = characteristic.all_values[0];
+  const auto started = decode_cbor_map(header.data() + 1, header.size() - 1);
+  const size_t record_size = measurements ? 43 : 60;
+  REQUIRE(find_entry(started, "ver") != nullptr);
+  CHECK(find_entry(started, "ver")->uint_val == 2);
+  CHECK(find_entry(started, "version") == nullptr);
+  CHECK(find_entry(started, "pt_size")->uint_val == record_size);
+  const auto first = characteristic.all_values[1];
+  const auto last = characteristic.all_values[2];
+  REQUIRE(first.size() == (measurements ? 175 : 243));
+  REQUIRE(last.size() == 3 + record_size);
+  CHECK(first[1] == 0);
+  CHECK(last[1] == 4);
+  for (size_t i = 0; i < 5; ++i) {
+    const auto &packet = i < 4 ? first : last;
+    const size_t offset = 3 + (i % 4) * record_size;
+    CHECK(std::equal(std::begin(expected[i]), std::end(expected[i]),
+                     packet.begin() + offset + record_size - 4));
+    int16_t tvoc_index, nox_index;
+    const size_t index_offset = offset + (measurements ? 30 : 47);
+    memcpy(&tvoc_index, packet.data() + index_offset, sizeof(tvoc_index));
+    memcpy(&nox_index, packet.data() + index_offset + 2, sizeof(nox_index));
+    CHECK(tvoc_index == (i % 2 == 0 ? -1 : 42));
+    CHECK(nox_index == (i % 2 == 0 ? 5 : -1));
+  }
+  const uint32_t missing = 1;
+  service.handle_history_fill(&missing, 1);
+  REQUIRE(characteristic.all_values.size() == 6);
+  const auto &filled = characteristic.all_values[4];
+  REQUIRE(filled.size() == 3 + record_size);
+  CHECK(filled[1] == 1);
+  CHECK(std::equal(filled.begin() + 3, filled.end(), first.begin() + 3 + record_size));
 }
 
 TEST_CASE_METHOD(MeasurementHistoryFixture, "History retries backpressure inside the handler",
@@ -3957,6 +4202,9 @@ TEST_CASE_METHOD(MeasurementHistoryFixture,
   service.handle_measurement_list(0);
   auto list = response();
   CHECK(find_entry(list, "kind")->text_val == "measurements");
+  REQUIRE(find_entry(list, "ver") != nullptr);
+  CHECK(find_entry(list, "ver")->uint_val == 2);
+  CHECK(find_entry(list, "version") == nullptr);
   CHECK(find_entry(list, "next")->uint_val == 1);
   CborParser parser;
   CborValue root, logs, entry, value;
@@ -3970,8 +4218,14 @@ TEST_CASE_METHOD(MeasurementHistoryFixture,
   CHECK(timestamp == 0);
   REQUIRE(cbor_value_map_find_value(&entry, "boundary", &value) == CborNoError);
   CHECK(cbor_value_get_type(&value) == CborInvalidType);
+  REQUIRE(cbor_value_map_find_value(&entry, "ver", &value) == CborNoError);
+  CHECK(!cbor_value_is_valid(&value));
+  REQUIRE(cbor_value_map_find_value(&entry, "version", &value) == CborNoError);
+  CHECK(!cbor_value_is_valid(&value));
   service.handle_measurement_list(1);
   CHECK(find_entry(response(), "next")->uint_val == 0);
+  REQUIRE(find_entry(response(), "ver") != nullptr);
+  CHECK(find_entry(response(), "ver")->uint_val == 2);
 }
 
 TEST_CASE_METHOD(MeasurementHistoryFixture,
@@ -4232,5 +4486,37 @@ TEST_CASE("BLE: stop reason is present in snapshots and deltas and survives reco
       CHECK(find_entry(entries, "stop_reason") == nullptr);
       CHECK(bytes.size() <= TEST_NOTIFY_BUDGET);
     }
+  }
+}
+
+TEST_CASE("BLE: refresh command decodes and acknowledges on Config", "[ble_refresh]") {
+  StorageService storage(*null_cache_ptr, *null_nand_ptr);
+  BleService svc(nullptr, storage, default_ble_server);
+  MockBleCharacteristic config_char;
+  BleServiceTestAccess::set_config_char(svc, &config_char);
+  BleServiceTestAccess::set_connected(svc, true);
+  uint8_t buf[64];
+  const auto len = encode_cmd_cbor(buf, sizeof(buf), "refresh");
+  GoSettings settings;
+  const auto decoded = BleService::decode_config_write(buf, len, settings);
+  REQUIRE(decoded.op == BleConfigOp::Command);
+  REQUIRE(decoded.cmd == BleCommand::Refresh);
+  CHECK_FALSE(decoded.has_invalid_config_values);
+  const char *error = nullptr;
+  SECTION("accepted") {}
+  SECTION("busy") { error = BLE_VAL_ERR_BUSY; }
+  SECTION("tracking") { error = BLE_VAL_ERR_ALREADY_TRACKING; }
+  svc.notify_command_result(decoded.cmd, error == nullptr, error);
+  const auto entries = decode_cbor_map(config_char.last_notified_value.data(),
+                                       config_char.last_notified_value.size());
+  REQUIRE(find_entry(entries, "type") != nullptr);
+  CHECK(find_entry(entries, "type")->text_val == "cmd_result");
+  REQUIRE(find_entry(entries, "cmd") != nullptr);
+  CHECK(find_entry(entries, "cmd")->text_val == "refresh");
+  REQUIRE(find_entry(entries, "ok") != nullptr);
+  CHECK(find_entry(entries, "ok")->bool_val == (error == nullptr));
+  if (error) {
+    REQUIRE(find_entry(entries, "err") != nullptr);
+    CHECK(find_entry(entries, "err")->text_val == error);
   }
 }

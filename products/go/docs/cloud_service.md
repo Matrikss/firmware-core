@@ -230,14 +230,15 @@ Cloud FETCH does not own connectivity or writer authority. The parser ignores
 orchestrator's Cloud-Fetch merge also refuses those update bits. Local,
 provisioning, and factory flows retain ownership of those settings.
 
-The orchestrator merges selected fields into a candidate `GoSettings`, commits
-and activates it, then asynchronously requests changed ABC periods or gas-index
-learning offsets through the producer task. HTTP failures, truncated bodies,
-malformed roots, and trailing non-whitespace data produce an empty update mask.
+The orchestrator merges selected fields into a candidate `GoSettings`,
+commits it, and activates it. [SensorLifecycle](sensor_lifecycle.md#diagnostics-and-calibration)
+forwards changed ABC periods or gas-index learning offsets to the producer.
+HTTP failures, truncated bodies, malformed roots, and trailing non-whitespace
+data produce an empty update mask.
 
-`co2CalibrationRequested: true` queues background CO2 calibration through the
-sensor producer. `ledTestRequested: true` then runs the three-second LED
-diagnostic. `gpsTestRequested: true` finally opens the live GPS Test screen and
+`co2CalibrationRequested: true` triggers `SensorLifecycle::request_calibration()`
+for background CO2 calibration. `ledTestRequested: true` then runs the
+three-second LED diagnostic. `gpsTestRequested: true` finally opens the live GPS Test screen and
 starts its receiver, fast-posting, and TTFF behavior. This ordering lets all
 three actions run when one response requests them. A GPS trigger is ignored if
 the Peripheral or Accelerometer test is active, and is a no-op if the GPS Test

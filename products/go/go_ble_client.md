@@ -2,18 +2,22 @@
 
 Current protocol reference for mobile app developers integrating with the
 AirGradient Go (AGo) BLE peripheral. Covers discovery, pairing, GATT
-operations, payload decoding, sleep-cycle measurement broadcasts, history
-downloads, Wi-Fi provisioning, and firmware updates.
+operations, automatic reconnection, battery reporting, payload decoding,
+sleep-cycle measurement broadcasts, history downloads, Wi-Fi provisioning,
+and firmware updates.
 
 Describe requests, responses, timing, errors, and behavior the app must handle.
-Explain firmware internals only when they affect client behavior; link to
-service documentation for implementation details.
+Use Go or the client as the subject when describing behavior. Use direct
+commands for integration steps and avoid second-person pronouns.
+Explain firmware internals only when they affect client behavior.
+Keep this reference self-contained; do not mention or link to other documents.
+Links to sections within this document are allowed.
 
 ---
 
 ## Table of Contents
 
-1. [Discovery and Connection](#1-discovery-and-connection)
+1. [Discovery and Connection](#1-discovery-and-connection) — [App Connection Flow](#app-connection-flow)
 2. [Pairing and Security](#2-pairing-and-security)
 3. [GATT Service Overview](#3-gatt-service-overview)
 4. [Serialization](#4-serialization)
@@ -22,15 +26,16 @@ service documentation for implementation details.
 7. [Config Characteristic](#7-config-characteristic)
 8. [History Characteristic](#8-history-characteristic)
 9. [Device Information Service](#9-device-information-service)
-10. [Wi-Fi Provisioning](#10-wi-fi-provisioning)
-11. [Firmware Update (OTA)](#11-firmware-update-ota)
-12. [MTU Considerations](#12-mtu-considerations)
-13. [Error Reference](#13-error-reference)
-14. [Legacy and Removed API](#14-legacy-and-removed-api)
-15. [Appendix: RoutePointWire Binary Format](#appendix-routepointwire-binary-format)
-16. [Appendix: Measurement Record Binary Format](#appendix-measurement-record-binary-format)
-17. [Appendix: CBOR Quick Reference](#appendix-cbor-quick-reference)
-18. [Appendix: Invalid Sentinel Values](#appendix-invalid-sentinel-values)
+10. [Battery Service](#10-battery-service)
+11. [Wi-Fi Provisioning](#11-wi-fi-provisioning)
+12. [Firmware Update (OTA)](#12-firmware-update-ota)
+13. [MTU Considerations](#13-mtu-considerations)
+14. [Error Reference](#14-error-reference)
+15. [Legacy and Removed API](#15-legacy-and-removed-api)
+16. [Appendix: RoutePointWire Binary Format](#appendix-routepointwire-binary-format)
+17. [Appendix: Measurement Record Binary Format](#appendix-measurement-record-binary-format)
+18. [Appendix: CBOR Quick Reference](#appendix-cbor-quick-reference)
+19. [Appendix: Invalid Sentinel Values](#appendix-invalid-sentinel-values)
 
 ---
 
@@ -54,11 +59,6 @@ advertising payload, with no Flags, local name, or scan response:
 |---|---|---|
 | Complete List of 128-bit Service UUIDs | `0x07` | 18: header + broadcast UUID |
 | Manufacturer Specific Data | `0xFF` | 13: header + 2-byte little-endian company ID + 9-byte payload |
-
-For normal iOS background scanning, enable `bluetooth-central` and scan for
-the service UUID. Background discoveries may be coalesced and scanning less
-frequent; the UUID list enables filtering, not guaranteed delivery. See
-[Apple's scanning API](https://developer.apple.com/documentation/corebluetooth/cbcentralmanager/scanforperipherals(withservices:options:)).
 
 The 9-byte **v1** payload follows the company ID. Fields are unsigned and
 bit-packed: bit `n` is bit `n % 8` of byte `n / 8`, least significant bit first.
@@ -102,8 +102,11 @@ Stop with Ctrl+C. Optional `--address` filters by Bluetooth address or macOS
 device UUID. These broadcasts do not open a connectable BLE window. The
 connection and GATT sections below describe connecting to Go over BLE.
 
-### When You Can Connect
+### Connection Availability
 
+- After onboarding, Go starts unlocked on power-on, including when Power is
+  pressed on the USB charging screen. The client can connect during sensor
+  warmup, before Home shows the first reading.
 - Go is connectable while unlocked or tracking (Recording or Paused).
   Advertising may take a few seconds to appear after unlocking.
 - Auto-lock without a client allows another **60 seconds** to connect, starting
@@ -119,9 +122,9 @@ connection and GATT sections below describe connecting to Go over BLE.
 When Go is Locked and tracking is Idle (neither Recording nor Paused), an
 existing BLE connection times out after **60 seconds of inactivity**. Subscribe
 to Status for the best-effort `{"disc":"idle_timeout"}` notice. Go allows
-200 ms for delivery before closing the link. If the notice arrives, treat the
-ensuing disconnect as expected and ask the user to unlock Go before reconnecting.
-Go may resume Wi-Fi or sleep (to save power) afterward.
+200 ms for delivery before closing the link. Go may then resume Wi-Fi or
+sleep, so `idle_timeout` does not confirm that Go is asleep. Automatic
+reconnection follows the [App Connection Flow](#app-connection-flow).
 
 For app integration:
 
@@ -158,17 +161,70 @@ The 128-bit service UUID is included in the advertising payload:
 d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1
 ```
 
-The complete local name is placed in the scan response data.
+Connectable advertisements also include the standard Battery Service UUID
+`0x180F`. Its presence announces the service; battery values are read or notified
+over the connection. The complete local name is placed in the scan response data.
 
 ### Scanning Recommendations
 
-- **Preferred**: filter by the service UUID above for reliable discovery.
-  This is robust to future name format changes.
+- **Preferred**: filter by Go's service UUID
+  `d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1` for reliable discovery.
+  This is robust to future name format changes. To also receive measurement
+  broadcasts while waiting to connect, scan for either of the two UUIDs in
+  [App Connection Flow](#app-connection-flow).
 - **Fallback**: filter by name prefix `"AirGradient Go "` (note the trailing
   space).
 - The device supports a single concurrent connection. While a client is
   connected, the device stops advertising. Advertising resumes after
   disconnect only while BLE remains available under the policy above.
+
+### App Connection Flow
+
+For an onboarded Go, scanning for **either UUID** allows the app to receive
+measurement broadcasts while waiting for a connection to become available.
+
+| Advertised Service UUID | Meaning |
+|---|---|
+| `d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1` | Go accepts a GATT connection |
+| `992f1fe6-4519-4d4f-8ca7-546d36126ee8` | Measurements only; Go does not accept a connection |
+
+These UUIDs are shared by all Go devices. The flow below refers to the same
+Go and assumes automatic reconnection is enabled in the app.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Go
+    Go-->>App: Connectable advertisement
+    App->>Go: Connect and authenticate
+    App->>Go: Subscribe to notifications and read Status
+    Go-->>App: Measurements and status updates
+    Note over Go: Locked and inactive connection reaches idle timeout
+    opt Disconnect notice delivered
+        Go-->>App: Status disc = idle_timeout
+    end
+    Go-->>App: BLE disconnect
+    Note over App: Pause connection attempts, keep scanning for either UUID
+    loop Eligible measurement wakes
+        Go-->>App: Non-connectable measurement broadcast
+    end
+    Note over Go: User unlocks Go
+    Go-->>App: Connectable advertisement
+    App->>Go: Reconnect and authenticate
+    App->>Go: Subscribe to notifications and read Status
+```
+
+After an idle disconnect, measurement broadcasts remain readable without a
+connection. They do not indicate that Go is ready to connect. The same Go's
+**connectable advertisement is the signal to resume connection attempts**;
+no manual reconnect action is needed. Advertising may take a few seconds to
+appear after unlocking.
+
+Existing bonds allow reconnection without entering a new passkey; see
+[Pairing and Security](#2-pairing-and-security). Each connection needs its
+notification subscriptions and a [Status Read](#read-is-authoritative) to
+establish the current state. The disconnect notice is best-effort, so the flow
+also applies when the BLE link closes without a notice.
 
 ### Connection Parameters
 
@@ -183,7 +239,7 @@ initiate connections.
 
 The Go data service connection, including its provisioning service, uses
 **Passkey Entry** pairing with **Display Only** IO capability. Standalone Wi-Fi
-setup uses the security described in [§10](#10-wi-fi-provisioning).
+setup uses the security described in [§11](#11-wi-fi-provisioning).
 The device generates and displays a 6-digit numeric passkey (000000–999999)
 on its e-paper screen. The user must enter this passkey on the phone to
 complete pairing.
@@ -224,6 +280,7 @@ lists the characteristic access requirements:
 | Wi-Fi Scan (provisioning) | — | Encrypted | Yes |
 | Credentials/Status (provisioning) | Encrypted | Encrypted | Yes |
 | Device Information (DIS) | Encrypted | — | — |
+| Battery Level / Battery Level Status | Authenticated | — | Yes |
 
 Complete passkey pairing on the Go data service connection before reading, writing,
 or subscribing. Subscribe to the relevant notifications before sending requests.
@@ -265,12 +322,13 @@ The bonded connection exposes these alongside the AGo data service:
 
 | Service | UUID | Purpose |
 |---|---|---|
-| AirGradient Provisioning | `acbcfea8-e541-4c40-9bfd-17820f16c95c` | Wi-Fi scan + credentials + live status (§10) |
-| AirGradient OTA | `ab9a0001-1e3c-4f5a-9b6d-0a1b2c3d4e5f` | Firmware update push (§11) |
+| AirGradient Provisioning | `acbcfea8-e541-4c40-9bfd-17820f16c95c` | Wi-Fi scan + credentials + live status (§11) |
+| AirGradient OTA | `ab9a0001-1e3c-4f5a-9b6d-0a1b2c3d4e5f` | Firmware update push (§12) |
 | Device Information (DIS) | `0x180A` | Model / Serial / Firmware / Manufacturer (§9) |
+| Battery Service (BAS) | `0x180F` | Standard battery percentage and power state (§10) |
 
-These service UUIDs are not added to the advertising payload; discover them via
-GATT service discovery after connecting.
+Only the Battery Service UUID is advertised alongside the Go data service.
+Discover all additional services via GATT service discovery after connecting.
 
 ---
 
@@ -310,13 +368,13 @@ contains the full snapshot.
 
 | Characteristic | Typical Size | Max/Limit | Transport |
 |---|---:|---:|---|
-| Measures | ~120 B | ~135 B | One notification when MTU is at least 138 |
+| Measures | ~143 B with all sensor and GPS fields | <180 B | One notification when MTU is at least 185 |
 | Status Read | Varies | ≤256 B | Read; notifications carry small deltas |
 | Status Tracking Notify | 42–46 B while active | 46 B | One notification carrying `tracking`, `session`, `trk`, `stop`, and `rem_min` |
 | Config Read | — | <512 B | Read-Long / Read Blob |
 | Config Notify | — | <180 B | One notification when MTU is at least 185 |
-| History control | ~40 B; larger for lists | Up to 253 B for a route list page | One notification per response; request MTU 512 |
-| History data | 159 B (4 measurements), 227 B (4 route points) | 227 B | Up to four records on Start, one on Fill; see §12 for MTU requirements |
+| History control | ~40 B; larger for lists | Up to 258 B for a route list page | One notification per response; request MTU 512 |
+| History data | 175 B (4 measurements), 243 B (4 route points) | 243 B | Up to four records on Start, one on Fill; see §13 for MTU requirements |
 | OTA data | — | `MTU - 3` (509 B at MTU 512) | Sequential Write Without Response |
 
 ---
@@ -345,12 +403,19 @@ notifications before pairing, the BLE stack may trigger the passkey pairing
 flow automatically.
 
 Notifications are sent to a connected BLE client when measurements complete.
-Idle uses `idle_int`; Recording and Paused use `tracking_int`. Locking controls
+Recording and Paused use `tracking_int`. Regular readings follow `idle_int` in
+Idle and continue during Tracking when `log_m` is enabled. A reading due on
+both schedules produces one notification. Locking controls
 does not stop notifications to an existing client.
 
-Measures contain the device's raw sensor values. The correction settings in the
-Config characteristic do not alter Measures reads or notifications; clients may
-apply those settings locally or use their own correction policy.
+While Idle, a connected client can request an additional live reading with
+[Refresh](#refresh-live-readings). The request leaves the regular measurement
+schedule unchanged.
+
+Measures contain sensor readings before user corrections. The correction
+settings in the Config characteristic do not alter Measures reads or
+notifications; clients may apply those settings locally or use their own
+correction policy.
 
 Temperature and humidity custom correction is `scale * raw + intercept`. PM
 custom preserves exact raw zero; otherwise it computes
@@ -368,8 +433,10 @@ CBOR map. All keys are optional except `"ts"`.
 | `"pm25"` | float32 | ug/m3 | PM 2.5 |
 | `"pm10"` | float32 | ug/m3 | PM 10 |
 | `"co2"` | uint | ppm | CO2 concentration |
-| `"tvoc"` | uint | index | TVOC index (zero is accepted during startup) |
-| `"nox"` | uint | index | NOx index (zero is accepted during startup) |
+| `"tvoc"` | uint | index | TVOC index (zero is accepted) |
+| `"nox"` | uint | index | NOx index (zero is accepted) |
+| `"tvocr"` | uint | ticks | Raw SGP41 VOC signal |
+| `"noxr"` | uint | ticks | Raw SGP41 NOx signal |
 | `"pres"` | float32 | hPa | Atmospheric pressure |
 | `"lat"` | float64 | degrees | GPS latitude |
 | `"lon"` | float64 | degrees | GPS longitude |
@@ -377,6 +444,10 @@ CBOR map. All keys are optional except `"ts"`.
 | `"fix"` | uint | enum | GPS fix type: 0=none, 2=2D, 3=3D |
 | `"sat"` | uint | count | Satellite count |
 | `"ts"` | uint | unix seconds | Measurement timestamp (**always present**) |
+
+Raw gas readings (`"tvocr"`, `"noxr"`) may be available while their corresponding
+indices are unavailable. Raw readings are sensor ticks and use a different
+scale from indices.
 
 ### GPS Field Rules
 
@@ -400,6 +471,7 @@ When GPS is included:
   "t": 23.5, "h": 45.2,
   "pm1": 5.0, "pm25": 8.3, "pm10": 12.1,
   "co2": 450, "tvoc": 120, "nox": 5,
+  "tvocr": 25000, "noxr": 18000,
   "pres": 1013.2,
   "lat": 47.376887, "lon": 8.541694, "alt": 408.0,
   "fix": 3, "sat": 12,
@@ -414,12 +486,22 @@ When GPS is included:
   "t": 23.5, "h": 45.2,
   "pm1": 5.0, "pm25": 8.3, "pm10": 12.1,
   "tvoc": 120, "nox": 5,
+  "tvocr": 25000, "noxr": 18000,
   "pres": 1013.2,
   "ts": 1711234567
 }
 ```
 
 GPS keys absent (no valid fix in this example). `"co2"` key absent (sensor not ready).
+
+**Gas raw readings available, indices unavailable:**
+
+```json
+{"tvocr": 21000, "noxr": 22000, "ts": 1711234567}
+```
+
+This example omits all other unavailable fields. The client treats both gas
+indices as unavailable.
 
 ---
 
@@ -454,8 +536,8 @@ A Status **NOTIFY carries only a delta** — never the full snapshot. There are
 - **Disconnect notice** — `{"disc": <text>}`, pushed just before the device drops
   the BLE link (see [Disconnect notice](#disconnect-notice-disc) below).
 
-The shapes have **disjoint keys**, so just **merge whichever keys arrive** into
-your local model. A notification is a single ATT PDU and is kept bounded by
+The shapes have **disjoint keys**. Merge the received keys into the client's
+local model. A notification is a single ATT PDU and is kept bounded by
 sending the relevant state fields. The **Read** value remains the full 12-key snapshot
 (see Payload); re-read Status for the full state on connect.
 
@@ -523,8 +605,8 @@ result.
 
 #### Reconciling an Unexpected Session End
 
-If you receive a NOTIFY with `trk: 0` that did **not** follow
-a client-issued `stop_tracking` command, treat it as "session ended on
+If the client receives a NOTIFY with `trk: 0` without having issued
+`stop_tracking`, treat it as "session ended on
 device" and refresh local state from the device (re-list History,
 re-read Status). `stop: 2` identifies countdown expiry;
 `stop: 1` covers normal Stop, including the device menu and data clearing.
@@ -631,10 +713,10 @@ Read the characteristic to receive the full device configuration.
 
 | Key | Type | Description |
 |---|---|---|
-| `"idle_int"` | uint | Idle Interval: 300–3600 seconds; default 300. Used without an active tracking session. |
+| `"idle_int"` | uint | Idle Interval: 300–3600 seconds; default 300. Used while Idle and for measurement logging in all states. |
 | `"tracking_int"` | uint | Tracking Interval: 1–3600 seconds; default 10. Used in Recording and Paused. |
 | `"wifi"` | bool | Saved Wi-Fi preference; default `false`. Does not report current connection state. |
-| `"log_m"` | bool | Saved raw measurement logging preference; default `false`. Logs scheduled measurements while Idle. |
+| `"log_m"` | bool | Saved raw measurement logging preference; default `false`. Uses `idle_int` in all states. |
 | `"temp_f"` | bool | `true` = Fahrenheit, `false` = Celsius |
 | `"alt_ft"` | bool | `true` = feet, `false` = meters |
 | `"pm_aqi"` | bool | `true` = US AQI for PM, `false` = raw ug/m3 |
@@ -676,8 +758,9 @@ with unchanged coefficients. Writing this group back selects custom; omit
 
 #### Measurement Logging Preference
 
-`log_m` is a saved toggle, default `false`. It logs scheduled measurements
-while Idle; Recording and Paused suspend logging without changing the toggle.
+`log_m` is a saved toggle, default `false`. When enabled, logging follows
+`idle_int` throughout Recording and Paused. Tracking transitions preserve the
+current file and the time remaining until the next entry.
 Turning it off preserves existing logs. Older logs may be automatically deleted
 when storage fills.
 
@@ -739,13 +822,13 @@ one recognized config key (or the same key twice) is rejected before any value
 is applied. To change several settings, send one `set` per field.
 
 For older config keys, values, and commands, see
-[Legacy and Removed API](#14-legacy-and-removed-api).
+[Legacy and Removed API](#15-legacy-and-removed-api).
 
 #### Config Key Types for Writes
 
 | Key | Expected Type | Notes |
 |---|---|---|
-| `"idle_int"` | uint | 300–3600 seconds; affects Idle cadence only |
+| `"idle_int"` | uint | 300–3600 seconds; sets Idle and measurement log cadence |
 | `"tracking_int"` | uint | 1–3600 seconds; affects Recording/Paused cadence only |
 | `"wifi"` | bool | Enable/disable the saved Wi-Fi preference; credentials are preserved |
 | `"log_m"` | bool | Enable/disable persistent raw measurement logging; accepts a CBOR boolean only |
@@ -826,6 +909,7 @@ Write a CBOR map to execute a device command.
 | `"cmd"` Value | Action |
 |---|---|
 | `"co2_cal"` | Request manual CO2 calibration |
+| `"refresh"` | Request one live reading while Idle; see [Refresh Live Readings](#refresh-live-readings) |
 | `"clear_data"` | End any History export, erase stored routes and measurement logs, and clear chart cache |
 | `"factory_rst"` | Reset to factory defaults: clears data, restores default settings, deletes BLE bonds, and reboots the device |
 | `"start_tracking"` | Begin GPS + sensor route logging session |
@@ -858,9 +942,10 @@ the command pending until a `cmd_result` arrives; the GATT write response and
 progress notification are not completion signals.
 
 Other commands (`"start_tracking"`, `"stop_tracking"`, `"pause_tracking"`,
-`"resume_tracking"`, `"tracking_duration"`, `"release_ble"`, `"set_aiding"`) normally respond with a
-command result notification only (no progress notification). A successful
-tracking-start power reset can occur before its result is sent.
+`"resume_tracking"`, `"tracking_duration"`, `"release_ble"`, `"set_aiding"`,
+`"refresh"`) normally respond with a command result notification only (no
+progress notification). A successful tracking-start power reset can occur
+before its result is sent.
 
 **Notes**:
 
@@ -890,6 +975,46 @@ tracking-start power reset can occur before its result is sent.
   request ID nor an origin and can result from BLE, local HTTP, or UI
   calibration. Wait for a result before retrying, but do not assume it belongs
   to a particular BLE write.
+
+#### Refresh Live Readings
+
+`refresh` requests one live reading while tracking is Idle. Complete pairing
+and subscribe to Config and Measures notifications, then write this map as
+CBOR to Config:
+
+```json
+{"op": "cmd", "cmd": "refresh"}
+```
+
+Go responds on Config:
+
+```json
+{"type": "cmd_result", "cmd": "refresh", "ok": true}
+```
+
+`ok: true` acknowledges acceptance. Wait for the reading on
+[Measures](#5-measures-characteristic) before sending another refresh. Each
+accepted request produces one Measures update unless cancelled. The payload
+has no request ID. Notifications remain best-effort; retain client timeout
+handling.
+
+A cold request includes about 10 seconds of sensor warmup before acquisition.
+Go keeps PM awake for **30 seconds from each accepted request**, so repeated
+requests within that window avoid another warmup. Warmup consumes part of the
+window; receiving a reading or sending a rejected request does not restart it.
+After the window ends, normal PM power saving resumes.
+
+Go returns `busy` if a refresh is already pending or another operation blocks
+it, and `already_tracking` during Recording or Paused. Disconnect, BLE shutdown,
+or leaving Idle cancels a pending refresh and ends the awake window.
+Provisioning or firmware updates that stop sensing also cancel it.
+
+**Example: collect 10 readings.** Subscribe to Config and Measures, send
+`refresh`, check the command result, and wait for the Measures notification.
+Count the reading, wait two seconds, and repeat until 10 readings arrive.
+The pause starts after each reading; it is not a fixed sampling interval.
+Each accepted request renews the awake window. After the final reading, stop
+requesting; the window expires 30 seconds after the last accepted request.
 
 #### Tracking Start and GPS Restart
 
@@ -1016,7 +1141,7 @@ which normally changes one setting at a time) yields a 2-key map:
 {"type": "config", "tracking_int": 10}
 ```
 
-Merge the changed key(s) into your local model. Production sends no Config
+Merge the changed keys into the client's local model. Production sends no Config
 notification for a no-op write. The full config is always available via **Read /
 Read-Long** (no `"type"` key) — re-read it on connect to establish the baseline.
 Collect Read-Long fragments when the negotiated MTU cannot carry the complete
@@ -1028,7 +1153,7 @@ If a notification **fails to CBOR-decode**, do not guess — re-Read the
 characteristic. A notification is a single ATT PDU and is never fragmented, so a
 payload that exceeds the negotiated MTU may be lost or incomplete. Re-read
 Config to recover settings; a command result is not retained by that Read.
-Keep MTU at least 185 for the notification budget in §12, and retain timeout
+Keep MTU at least 185 for the notification budget in §13, and retain timeout
 handling for lost notifications.
 
 Decoupling NOTIFY from the Read snapshot keeps every notification within one ATT
@@ -1069,7 +1194,7 @@ overlapping retries.
 
 ### 7.6 Notify: Command Result
 
-After executing a command, the device sends a result notification.
+Go sends command results on Config to report success or failure.
 
 #### Success
 
@@ -1095,6 +1220,7 @@ description is available.
 | Error String | Command | Cause |
 |---|---|---|
 | `"busy"` | `release_ble` | Tracking, export, provisioning/setup or update prevents release, or release is already pending |
+| `"busy"` | `refresh` | A refresh is pending, or calibration, a sensor test, provisioning, an update, or shutdown prevents sensor access |
 | `"busy"` | Config writes | BLE release is pending |
 | `"invalid_config_value"` | `set`, `start_tracking`, `tracking_duration` | Invalid field type, range, correction group, settings candidate, or duration argument |
 | `"config_save_failed"` | `set` | Persistence failed; active settings were not replaced |
@@ -1103,7 +1229,7 @@ description is available.
 | `"calibration_failed"` | `co2_cal` | CO2 calibration procedure failed |
 | `"clear_failed"` | `clear_data` | Route data erase did not complete fully |
 | `"factory_reset_failed"` | `factory_rst` | Settings save, data clear, or bond delete failed |
-| `"already_tracking"` | `start_tracking` | Session was already Recording or Paused |
+| `"already_tracking"` | `start_tracking`, `refresh` | Session was already Recording or Paused |
 | `"flash_error"` | `start_tracking`, `pause_tracking`, `resume_tracking` | Start was blocked or could not establish tracking; Pause failed to sync/close; Resume could not reopen the route. Read `trk` to reconcile state. |
 | `"not_tracking"` | `stop_tracking`, `pause_tracking`, `resume_tracking`, `tracking_duration` | No tracking session was active |
 | `"no_aiding_data"` | `set_aiding` | No valid position or time data in the payload |
@@ -1119,7 +1245,7 @@ Config notifications always contain a `"type"` key. Use it to dispatch:
 |---|---|
 | `"config"` | Config changed — delta (changed key(s) only); merge into local model |
 | `"cmd_progress"` | Command accepted — show loading state |
-| `"cmd_result"` | Command finished — check `"ok"` and `"err"` |
+| `"cmd_result"` | Command result — check `"ok"` and `"err"` |
 
 ---
 
@@ -1130,12 +1256,21 @@ Config notifications always contain a `"type"` key. Use it to dispatch:
 **Direction**: Bidirectional
 
 Download routes and measurement logs using CBOR control messages and packed
-binary records. All operations require authentication. Readings are raw;
-clients may apply Config corrections locally.
+binary records. All operations require authentication. Readings are exported
+before user corrections; clients may apply Config corrections locally.
+
+Both binary layouts contain separate TVOC/NOx index and raw fields.
+The raw fields are unsigned 16-bit values; zero means unavailable in History,
+including a literal raw zero. Treat `65535` as a valid raw value.
 
 Omit `kind` for routes; use `"kind":"measurements"` on `list`, `start`, and
 `delete` for logs. No other `kind` is supported. Keep the kind with each ID:
 routes and logs have separate IDs and record layouts.
+
+List and `started` responses include top-level `ver:2` for both datasets,
+including empty lists. This version describes the exported binary layout for
+all records in that dataset, not the stored file format. Individual session
+and log entries do not carry a version.
 
 Only one download can be active. A `start` that passes authentication and busy
 checks replaces the previous download, even if opening the requested file fails.
@@ -1282,6 +1417,7 @@ with pagination metadata. Collect pages until `"pg" == "tpg"`.
 ```json
 {
   "type": "sessions",
+  "ver": 2,
   "sessions": [
     {"id": 10001, "pts": 150, "ts": 1737000000, "name": "Morning walk"},
     {"id": 10002, "pts": 300, "ts": 1737100000},
@@ -1302,6 +1438,7 @@ with pagination metadata. Collect pages until `"pg" == "tpg"`.
 | `"pg"` | uint | Current page number (1-based) |
 | `"tpg"` | uint | Total number of pages |
 | `"cnt"` | uint | Total number of sessions across all pages |
+| `"ver"` | uint | Top-level route export format version; currently 2 |
 
 Sessions are paginated in groups of 3 per notification. There is no hard
 cap on the total number of sessions — all sessions stored on the device
@@ -1318,10 +1455,10 @@ Sent in response to `{"op":"list","kind":"measurements","after":0}`:
 
 ```json
 {
-  "type":"list", "kind":"measurements", "next":42,
+  "type":"list", "kind":"measurements", "ver":2, "next":42,
   "logs":[{
     "session":42, "count":300,
-    "first_ts":0, "last_ts":1790000000, "version":1
+    "first_ts":0, "last_ts":1790000000
   }]
 }
 ```
@@ -1336,7 +1473,7 @@ identifiers of previously deleted logs may then be reused.
 | `session` | uint32 | File sequence for `start` and `delete`; retained across deletion and Clear Data |
 | `count` | uint | Records when listed; use `started.total` for downloads |
 | `first_ts`, `last_ts` | int | First and last record's UTC Unix seconds; 0 means unknown |
-| `version` | uint | Measurement format version; currently 1 |
+| `ver` | uint | Top-level measurement export format version; currently 2 |
 | `next` | uint32 | Cursor for the next request; 0 marks the end |
 
 #### Download Started
@@ -1345,22 +1482,22 @@ Sent at the beginning of a `start` operation, before binary data streaming
 begins.
 
 ```json
-{"type": "started", "session": 10042, "total": 300, "pt_size": 56}
+{"type": "started", "session": 10042, "total": 300, "pt_size": 60, "ver": 2}
 ```
 
 For a measurement log:
 
 ```json
-{"type":"started","session":42,"total":300,"pt_size":39,"kind":"measurements","version":1}
+{"type":"started","session":42,"total":300,"pt_size":43,"kind":"measurements","ver":2}
 ```
 
 | Field | Type | Description |
 |---|---|---|
 | `"session"` | uint | Route session ID or measurement file sequence |
 | `"total"` | uint | Fixed number of records in this export |
-| `"pt_size"` | uint | Bytes per record: 56 for routes, 39 for measurement version 1 |
+| `"pt_size"` | uint | Bytes per record: 60 for routes, 43 for measurement logs |
 | `"kind"` | text | `"measurements"` for measurement logs; absent for routes |
-| `"version"` | uint | 1 for measurement logs; absent for routes |
+| `"ver"` | uint | Export format version; currently 2 for either dataset |
 
 Validate the format before decoding; send `end` if unsupported. Use the
 [route layout](#appendix-routepointwire-binary-format) or
@@ -1386,9 +1523,9 @@ Binary layout:
 | 1 | 2 | uint16_le | Index of the first point in this chunk |
 | 3 | N × pt_size | bytes | Packed records using the layout from `started` |
 
-Initial downloads send up to four records per notification: at most 227 bytes
-for routes or 159 bytes for measurement logs, including the three-byte header.
-Fill responses send one record per notification (59 or 42 bytes respectively).
+Initial downloads send up to four records per notification: at most 243 bytes
+for routes or 175 bytes for measurement logs, including the three-byte header.
+Fill responses send one record per notification (63 or 46 bytes respectively).
 Derive the record count from `(notification_length - 3) / pt_size`; reject
 payloads that are not an exact multiple.
 
@@ -1465,7 +1602,7 @@ Sent when an operation fails.
 | `"unsupported_export"` | Export exceeds 65,535 records |
 | `"invalid_index"` | A measurement `fill` index is outside the fixed export count |
 | `"session_active"` | Cannot delete the active tracking session |
-| `"busy"` | Provisioning/setup blocks `list` / `start` / `fill`, or BLE release is pending (see §10) |
+| `"busy"` | Provisioning/setup blocks `list` / `start` / `fill`, or BLE release is pending (see §11) |
 
 ### 8.4 Download Protocol Flow
 
@@ -1563,7 +1700,7 @@ length and `pt_size`.
 
 Standard BLE Device Information Service (`0x180A`) exposing read-only device
 identity. All characteristics require an encrypted connection: the
-passkey-paired link, or the standalone setup link described in §10.
+passkey-paired link, or the standalone setup link described in §11.
 
 | Characteristic | UUID | Type | Value |
 |---|---|---|---|
@@ -1581,7 +1718,72 @@ the running firmware version; it is not duplicated in the Status characteristic
 
 ---
 
-## 10. Wi-Fi Provisioning
+## 10. Battery Service
+
+Go exposes one primary Battery Service (`0x180F`) alongside the Go data service.
+Standalone Wi-Fi setup does not include this service.
+It uses the standard Bluetooth Battery Service 1.1 characteristics below.
+Expand a 16-bit UUID using the Bluetooth base UUID
+`0000xxxx-0000-1000-8000-00805f9b34fb` when the client library requires it.
+
+| Characteristic | UUID | Properties | Value |
+|---|---|---|---|
+| Battery Level | `0x2A19` | Read, Notify | One unsigned byte: percentage, 0–100 |
+| Battery Level Status | `0x2BED` | Read, Notify | Flags byte followed by a little-endian 16-bit Power State |
+
+Both characteristics have a Client Characteristic Configuration Descriptor
+(`0x2902`) for notification subscriptions. Complete passkey pairing before
+access. Go has one battery, so no Characteristic Presentation Format descriptor
+(`0x2904`) is included.
+
+If the service is missing after a firmware upgrade, follow the
+[GATT cache guidance](#gatt-cache-after-an-upgrade).
+
+### Battery Level Value
+
+The percentage is a whole number; fractional readings are truncated. For example,
+75% is the single byte `4B` in hexadecimal. Before the first valid reading, the
+value is empty and no Battery Level notification is sent. Treat an empty value
+as unavailable. After a valid reading, unavailable readings retain the last
+valid percentage; no special numeric value represents unavailable data.
+
+### Battery Level Status Value
+
+The value is three bytes: Flags (`00`, no optional fields), then Power State
+least-significant byte first. Battery percentage is carried separately by
+Battery Level.
+
+| Power State Bits | Field | Go Values |
+|---|---|---|
+| 0 | Battery Present | `1`: installed battery |
+| 1–2 | Wired External Power Source Connected | `0`: no, `1`: yes, `2`: unknown |
+| 3–4 | Wireless External Power Source Connected | `0`: no wireless power input |
+| 5–6 | Battery Charge State | `0`: unknown, `1`: charging, `2`: discharging active, `3`: discharging inactive |
+| 7–15 | Charge level, charging type, faults, and reserved bit | Zero; unsupported charge fields are unknown and no charging fault is reported |
+
+Typical complete values, in hexadecimal:
+
+| Condition | Battery Charge State | Bytes |
+|---|---|---|
+| External power connected and charging | Charging | `00 23 00` |
+| No external power and not charging | Discharging: active | `00 41 00` |
+| External power connected and not charging, including charge complete | Discharging: inactive | `00 63 00` |
+
+External power and charging state are independent. A client must not interpret
+external power being present as proof that the battery is actively charging.
+Unavailable source or charging readings are reported as unknown in the
+corresponding field.
+
+### Update Timing
+
+Go normally refreshes percentage and power state every 30 seconds, with
+additional power-state updates every 5 seconds. Battery Level notifies when
+the whole-number percentage changes; Battery Level Status notifies when the
+encoded power state changes. Updates pause during provisioning and OTA.
+
+---
+
+## 11. Wi-Fi Provisioning
 
 The provisioning service is registered alongside the AGo data service.
 Use the same authenticated BLE connection to scan or add Wi-Fi credentials;
@@ -1633,7 +1835,7 @@ pairing instead of a passkey. Only provisioning and Device Information are
 available on that connection. After successful standalone setup, reconnect to
 the AGo data service. Switching setup to the Wi-Fi portal disconnects BLE.
 
-### 10.1 Wi-Fi Scan
+### 11.1 Wi-Fi Scan
 
 Write **any** non-empty value to the Wi-Fi Scan characteristic to trigger a
 scan, for example UTF-8 `1` (hex `31`). Results arrive as one or more
@@ -1670,7 +1872,7 @@ Empty result (no networks): a single notification `{"found": 0}`.
 Collect pages until `"page" == "tpage"`. Results are deduplicated and
 RSSI-sorted by the device.
 
-### 10.2 Submit Credentials
+### 11.2 Submit Credentials
 
 Write a JSON object to the Credentials/Status characteristic:
 
@@ -1704,7 +1906,7 @@ ignored without an error notification. Apply a client timeout and correct the
 payload before retrying. Omit `staticIp` to request DHCP and clear prior static
 metadata after a successful save.
 
-### 10.3 Status Notifications
+### 11.3 Status Notifications
 
 After credentials are admitted on the Go data service connection, Go allows
 up to 30 seconds for the connection attempt; failures can be reported earlier.
@@ -1766,7 +1968,7 @@ service discovery as proof of the current firmware's capabilities.
 
 ---
 
-## 11. Firmware Update (OTA)
+## 12. Firmware Update (OTA)
 
 Push a firmware image over the **authenticated BLE connection**.
 The device exposes a dedicated OTA service alongside the data service; the
@@ -1793,9 +1995,9 @@ value); subscribe to its CCCD before starting. Control payloads are **CBOR**;
 Data payloads are **raw image bytes** (not CBOR).
 
 The OTA service UUID is not advertised; discover it after connecting. A bonded
-phone may need to refresh its GATT cache after a firmware upgrade (see §10).
+phone may need to refresh its GATT cache after a firmware upgrade (see §11).
 
-### 11.1 Control (Phone -> Device)
+### 12.1 Control (Phone -> Device)
 
 CBOR map with an `"op"` key.
 
@@ -1841,7 +2043,7 @@ equals `total`, validates the image, sets it as the boot partition, emits
 Cancel an in-flight transfer. The device discards the partial image and emits
 `Failed / Aborted`.
 
-### 11.2 Data (Phone -> Device)
+### 12.2 Data (Phone -> Device)
 
 After the ready NOTIFY, stream the **raw image bytes in order** via
 **Write-Without-Response** to the Data characteristic. No framing, no CBOR —
@@ -1858,7 +2060,7 @@ just the file bytes split into chunks.
   downloading, empty or oversized writes and bytes beyond `total` do likewise.
   Data outside an active transfer is ignored.
 
-### 11.3 Status (Device -> Phone)
+### 12.3 Status (Device -> Phone)
 
 Subscribe for progress and the terminal result. CBOR map, always 3 keys:
 
@@ -1872,8 +2074,8 @@ Subscribe for progress and the terminal result. CBOR map, always 3 keys:
 | `"result"` | uint | Result code (see below); `0` while in progress |
 | `"bytes"` | uint | Bytes the device has accepted/flashed (true progress) |
 
-Drive the progress bar from `"bytes"`, **not** your own send count — with
-Write-Without-Response the send count runs ahead of what the device has flashed.
+Drive the progress bar from `"bytes"`. With Write-Without-Response, the
+client's send count can run ahead of the bytes Go has flashed.
 
 #### State Values
 
@@ -1899,7 +2101,7 @@ A mid-transfer **disconnect** ends the transfer as `TransportError` (not
 `Aborted`); only an explicit `abort` yields `Aborted`. If no Data arrives for
 ~10 s the device aborts the stall with `TransportError`.
 
-### 11.4 Flow
+### 12.4 Flow
 
 ```mermaid
 sequenceDiagram
@@ -1920,7 +2122,7 @@ sequenceDiagram
     Device->>Device: Reboot
 ```
 
-### 11.5 Constraints
+### 12.5 Constraints
 
 - Stop Recording or Paused tracking before OTA. Otherwise Go ignores `start`
   without sending an OTA Status notification or preparing or writing the image.
@@ -1931,9 +2133,9 @@ sequenceDiagram
 - **Do not interleave** an OTA `start` with an active History export (§8) — the
   two share the device's single foreground task. Finish or abort the export
   first.
-- Negotiate **MTU 512** before starting for best throughput (see §12).
+- Negotiate **MTU 512** before starting for best throughput (see §13).
 
-### 11.6 Connection Parameters
+### 12.6 Connection Parameters
 
 When the transfer begins the device requests a **fast connection interval**
 (15–30 ms, slave latency 0, ~2 s supervision timeout) to maximize Data
@@ -1948,7 +2150,7 @@ finish without a timeout.
 
 ---
 
-## 12. MTU Considerations
+## 13. MTU Considerations
 
 ### Negotiation
 
@@ -1975,14 +2177,14 @@ finish without a timeout.
   full Config or Status snapshot. Keep the negotiated MTU at **185 bytes or
   higher** for the documented notification budget (up to 180 application
   bytes). Re-Read the characteristic if a notification cannot be decoded.
-- **Measures notifications**: the maximum Measures payload is approximately
-  135 bytes, requiring an MTU of at least 138 bytes. MTU 185 or higher is
-  recommended for normal operation.
+- **Measures notifications**: use MTU **185 bytes or higher** for the
+  under-180-byte payload, including raw gas fields and GPS when available.
+  The application sends one notification and does not fragment it.
 - **History notifications**: initial binary chunks contain up to four records:
-  227 application bytes for routes (MTU at least 230), or 159 for measurement logs
-  (MTU at least 162). These binary minima do not cover all CBOR control responses.
+  243 application bytes for routes (MTU at least 246), or 175 for measurement logs
+  (MTU at least 178). These binary minima do not cover all CBOR control responses.
   A route list page with three named sessions can reach
-  **253 bytes including its tag**, requiring a negotiated **MTU of at least 256**.
+  **258 bytes including its tag**, requiring a negotiated **MTU of at least 261**.
   Request the preferred **MTU 512** to leave room for CBOR list responses.
   Batches do not shrink to fit a smaller MTU. Fill responses contain one record.
 - **OTA Data writes**: use Write Without Response with chunks no larger than
@@ -1991,7 +2193,7 @@ finish without a timeout.
 
 ---
 
-## 13. Error Reference
+## 14. Error Reference
 
 ### Config Command Errors
 
@@ -2023,7 +2225,7 @@ errors and [Config Response](#response) for validation and persistence behavior.
 
 ---
 
-## 14. Legacy and Removed API
+## 15. Legacy and Removed API
 
 Use this section when updating an older client or supporting older firmware.
 The tables distinguish rejected requests, ignored inputs, and legacy Status
@@ -2079,15 +2281,23 @@ produces no Config delta.
 See [Status Characteristic](#6-status-characteristic) for current payloads and
 notification handling.
 
+### Legacy History Payloads
+
+Earlier firmware exports 56-byte routes without a version field and 39-byte
+measurement records with `version:1` in `started` and each log-list entry.
+Those layouts have no separate raw gas fields. Clients supporting both formats
+must select the decoder from the export metadata; current firmware reports
+top-level `ver:2`. End downloads whose format is unsupported by the client.
+
 ---
 
 ## Appendix: RoutePointWire Binary Format
 
-Each route point is 56 bytes, packed little-endian. Use this layout to parse
-binary data from History notifications. Use the timestamps as received in
-both downloads and `fill` responses. They already include any available time
-correction for early points. For a nonempty route, the session list reports
-the timestamp of the first exported point.
+Each route point is 60 bytes, packed little-endian. Use this layout when
+`started` reports `ver:2` and `pt_size:60` with no `kind`. Use the timestamps as
+received in both downloads and `fill` responses. They already include any
+available time correction for early points. For a nonempty route, the session
+list reports the timestamp of the first exported point.
 
 | Offset | Size | Type | Field | Invalid Sentinel |
 |---|---|---|---|---|
@@ -2106,8 +2316,10 @@ the timestamp of the first exported point.
 | 49 | 2 | int16_le | nox_index | `-1` |
 | 51 | 4 | float32_le | pressure (hPa) | `-1001.0` |
 | 55 | 1 | uint8 | battery_percentage (0–100 %) | `255` |
+| 56 | 2 | uint16_le | tvoc_raw (ticks) | `0` |
+| 58 | 2 | uint16_le | nox_raw (ticks) | `0` |
 
-**Total**: 56 bytes per point.
+**Total**: 60 bytes per point.
 
 ### Parsing Notes
 
@@ -2122,8 +2334,8 @@ the timestamp of the first exported point.
 
 ## Appendix: Measurement Record Binary Format
 
-Use this 39-byte, little-endian layout when `started` reports
-`kind:"measurements"`, `version:1`, and `pt_size:39`. No GPS fields are included.
+Use this 43-byte, little-endian layout when `started` reports
+`kind:"measurements"`, `ver:2`, and `pt_size:43`. No GPS fields are included.
 
 | Offset | Size | Type | Field | Invalid Sentinel |
 |---|---|---|---|---|
@@ -2138,9 +2350,21 @@ Use this 39-byte, little-endian layout when `started` reports
 | 32 | 2 | int16_le | nox_index | `-1` |
 | 34 | 4 | float32_le | pressure (hPa) | `-1001.0` |
 | 38 | 1 | uint8 | battery_percentage (0–100 %) | `255` |
+| 39 | 2 | uint16_le | tvoc_raw (ticks) | `0` |
+| 41 | 2 | uint16_le | nox_raw (ticks) | `0` |
 
 Floats use IEEE 754 binary32. Check sentinels per field. Timestamp 0 means
 unknown time, not an invalid record; order records by file sequence and index.
+
+Sleep-cycle samples have `-1` in both gas-index fields because Go does not
+calculate indices for those readings. Raw gas fields can still contain valid
+readings.
+
+### Compatibility With Earlier Logs
+
+Logs created by earlier firmware can contain raw ticks in the gas-index
+fields. Go exports saved field values; firmware updates leave existing records
+intact.
 
 ---
 
@@ -2168,7 +2392,7 @@ if history_bytes[0] == 0x00:
     control = cbor2.loads(history_bytes[1:])
 elif history_bytes[0] == 0x01:
     first_index = int.from_bytes(history_bytes[1:3], "little")
-    packed_records = history_bytes[3:]  # Use started.kind/version/pt_size.
+    packed_records = history_bytes[3:]  # Use started.kind/ver/pt_size.
 ```
 
 Decode each packed record using the layout for the requested dataset:

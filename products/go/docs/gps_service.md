@@ -145,8 +145,10 @@ An explicit Start checks the stopped worker's stable sleep deadline before route
 creation. If GPS needs activation and more than `GPS_RESET_THRESHOLD_MS` remains,
 the orchestrator returns to Home, shows persistent `Starting tracking...`, and
 flushes the display before requesting a charger system power reset. It closes
-the measurement log and saves the selected duration and current displayed readings
-with the one-shot intent. This is attempted with either battery or USB power.
+the measurement log and saves its sequence and time remaining alongside
+the selected duration and displayed readings. After restart, Go resumes the
+same log and waits the saved time before appending. Boot time can delay
+the entry slightly. This is attempted with either battery or USB power.
 The chart cache is not backed up for this reset: RTC RAM does not survive the
 power cycle. The temporary NVS snapshot is described in
 [Pending Tracking Start](settings.md#pending-tracking-start).

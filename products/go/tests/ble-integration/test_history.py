@@ -45,6 +45,8 @@ async def _list_sessions(
             raw = await collector.wait_for(timeout)
             tag, payload = proto.parse_history_notification(raw)
             assert tag == proto.HISTORY_TAG_CBOR and payload["type"] == "sessions", payload
+            assert set(payload) == {"type", "ver", "sessions", "pg", "tpg", "cnt"}, payload
+            assert type(payload["ver"]) is int and payload["ver"] == proto.ROUTE_WIRE_VERSION
             if page == 1:
                 count = payload["cnt"]
                 assert type(count) is int and count >= 0, payload
@@ -53,6 +55,8 @@ async def _list_sessions(
             entries = payload["sessions"]
             assert isinstance(entries, list)
             assert len(entries) == min(page_size, count - len(all_sessions)), payload
+            for entry in entries:
+                assert proto.SESSION_ENTRY_KEYS <= set(entry) <= proto.SESSION_ENTRY_KEYS | {"name"}
             all_sessions.extend(entries)
             if page == total_pages:
                 break
@@ -94,6 +98,9 @@ async def _collect_download(
         if tag == proto.HISTORY_TAG_CBOR:
             msg_type = payload.get("type")
             if msg_type == "started":
+                assert set(payload) == {"type", "session", "total", "pt_size", "ver"}, payload
+                assert type(payload["ver"]) is int and payload["ver"] == proto.ROUTE_WIRE_VERSION
+                assert payload["pt_size"] == proto.ROUTE_POINT_WIRE_SIZE
                 started = payload
             elif msg_type == "done":
                 done = payload
@@ -120,36 +127,8 @@ class TestHistoryList:
         history_notifications: NotificationCollector,
         ago_notify_timeout: float,
     ):
-        """Writing 'list' must return a CBOR response with type='sessions' and pagination fields."""
-        write_data = proto.encode_history_list()
-        await ago_client.write_gatt_char(
-            proto.CHAR_HISTORY_UUID, write_data, response=True,
-        )
-
-        notif_data = await history_notifications.wait_for(timeout=ago_notify_timeout)
-        tag, payload = proto.parse_history_notification(notif_data)
-
-        assert tag == proto.HISTORY_TAG_CBOR, f"Expected CBOR tag, got 0x{tag:02x}"
-        assert isinstance(payload, dict), f"Expected dict, got {type(payload).__name__}"
-        assert payload.get("type") == "sessions", (
-            f"Expected type='sessions', got '{payload.get('type')}'"
-        )
-        assert "sessions" in payload, "'sessions' key missing from list response"
-        assert isinstance(payload["sessions"], list), (
-            f"'sessions' must be a list, got {type(payload['sessions']).__name__}"
-        )
-        # Pagination fields
-        assert "pg" in payload, "'pg' (page) key missing from list response"
-        assert "tpg" in payload, "'tpg' (total pages) key missing from list response"
-        assert "cnt" in payload, "'cnt' (count) key missing from list response"
-        assert isinstance(payload["pg"], int), f"'pg' must be int, got {type(payload['pg']).__name__}"
-        assert isinstance(payload["tpg"], int), f"'tpg' must be int, got {type(payload['tpg']).__name__}"
-        assert isinstance(payload["cnt"], int), f"'cnt' must be int, got {type(payload['cnt']).__name__}"
-        assert payload["pg"] >= 1, f"'pg' must be >= 1, got {payload['pg']}"
-        assert payload["tpg"] >= 1, f"'tpg' must be >= 1, got {payload['tpg']}"
-        assert payload["pg"] <= payload["tpg"], (
-            f"'pg' ({payload['pg']}) must be <= 'tpg' ({payload['tpg']})"
-        )
+        """Consume and validate every page before ending the list request."""
+        await _list_sessions(ago_client, history_notifications, ago_notify_timeout)
 
     async def test_session_entry_format(
         self,
@@ -215,7 +194,7 @@ class TestHistoryDownload:
         first_nonempty_session: dict,
     ):
         """Starting a download must return a 'started' CBOR response with
-        the correct session ID, total points, and pt_size=56.
+        the correct session ID, total points, ver=2, and pt_size=60.
         """
         session_id = first_nonempty_session["id"]
         expected_pts = first_nonempty_session["pts"]
@@ -271,7 +250,7 @@ class TestHistoryDownload:
         first_nonempty_session: dict,
     ):
         """Binary data notifications must have correct wire format:
-        tag 0x01, uint16_le point index, then N x 56-byte route points.
+        tag 0x01, uint16_le point index, then N x 60-byte route points.
         """
         session_id = first_nonempty_session["id"]
         expected_pts = first_nonempty_session["pts"]

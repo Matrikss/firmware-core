@@ -5,6 +5,7 @@
 #include "measurement_corrections.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -23,6 +24,7 @@ constexpr float PM25_INTERPOLATION_SCALE = 0.05f;
 constexpr float PM25_HIGH_INTERPOLATION_OFFSET = 1.5f;
 constexpr float PM25_VERY_HIGH_INTERPOLATION_SCALE = 0.02f;
 constexpr float PM25_VERY_HIGH_INTERPOLATION_OFFSET = 4.2f;
+constexpr float PM25_BATCH_CORRECTION_LIMIT = 31.0f;
 
 bool is_pm25_algorithm_valid(Pm25CorrectionAlgorithm algorithm) {
   switch (algorithm) {
@@ -30,6 +32,9 @@ bool is_pm25_algorithm_valid(Pm25CorrectionAlgorithm algorithm) {
   case Pm25CorrectionAlgorithm::Epa2021:
   case Pm25CorrectionAlgorithm::CustomViaPm25Raw:
   case Pm25CorrectionAlgorithm::FactoryCalibration:
+  case Pm25CorrectionAlgorithm::CustomViaPm03Count:
+  case Pm25CorrectionAlgorithm::FactoryCalibrationViaPm03Count:
+  case Pm25CorrectionAlgorithm::Pms5003Batch:
     return true;
   }
   return false;
@@ -88,11 +93,13 @@ float correct_linear_value(float raw, const LinearCorrection &correction) {
 } // namespace
 
 bool is_pm25_correction_valid(const Pm25Correction &correction) {
-  return is_pm25_algorithm_valid(correction.algorithm);
+  return is_pm25_algorithm_valid(correction.algorithm) &&
+         std::isfinite(correction.scaling_factor) && std::isfinite(correction.intercept);
 }
 
 bool is_linear_correction_valid(const LinearCorrection &correction) {
-  return is_linear_algorithm_valid(correction.algorithm);
+  return is_linear_algorithm_valid(correction.algorithm) &&
+         std::isfinite(correction.scaling_factor) && std::isfinite(correction.intercept);
 }
 
 bool are_measurement_corrections_valid(const MeasurementCorrections &corrections) {
@@ -103,73 +110,85 @@ bool are_measurement_corrections_valid(const MeasurementCorrections &corrections
 
 bool measurement_corrections_equal(const MeasurementCorrections &lhs,
                                    const MeasurementCorrections &rhs) {
-  return lhs.pm25.algorithm == rhs.pm25.algorithm &&
-         lhs.pm25.scaling_factor == rhs.pm25.scaling_factor &&
-         lhs.pm25.intercept == rhs.pm25.intercept && lhs.pm25.use_epa2021 == rhs.pm25.use_epa2021 &&
-         lhs.temperature.algorithm == rhs.temperature.algorithm &&
-         lhs.temperature.scaling_factor == rhs.temperature.scaling_factor &&
-         lhs.temperature.intercept == rhs.temperature.intercept &&
-         lhs.humidity.algorithm == rhs.humidity.algorithm &&
-         lhs.humidity.scaling_factor == rhs.humidity.scaling_factor &&
-         lhs.humidity.intercept == rhs.humidity.intercept;
+  return lhs.pm25 == rhs.pm25 && lhs.temperature == rhs.temperature && lhs.humidity == rhs.humidity;
+}
+
+float apply_pm25_correction(const PMData &raw, const TempHumData &ambient,
+                            const Pm25Correction &correction) {
+  if (!raw.is_pm_25_valid() || !std::isfinite(raw.pm_25) || !is_pm25_correction_valid(correction)) {
+    return MeasuresInvalid::PM;
+  }
+
+  float corrected_pm25 = raw.pm_25;
+  switch (correction.algorithm) {
+  case Pm25CorrectionAlgorithm::None:
+    return raw.pm_25;
+  case Pm25CorrectionAlgorithm::Epa2021:
+    break;
+  case Pm25CorrectionAlgorithm::CustomViaPm25Raw:
+  case Pm25CorrectionAlgorithm::FactoryCalibration:
+    if (raw.pm_25 != 0.0f) {
+      corrected_pm25 = correction.scaling_factor * raw.pm_25 + correction.intercept;
+    }
+    break;
+  case Pm25CorrectionAlgorithm::CustomViaPm03Count:
+  case Pm25CorrectionAlgorithm::FactoryCalibrationViaPm03Count:
+  case Pm25CorrectionAlgorithm::Pms5003Batch:
+    if (!raw.is_pm_03_pc_valid() || !std::isfinite(raw.pm_03_pc)) {
+      return MeasuresInvalid::PM;
+    }
+    corrected_pm25 = correction.scaling_factor * raw.pm_03_pc + correction.intercept;
+    // Validate before the batch fallback so overflow cannot masquerade as a valid reading.
+    if (!std::isfinite(corrected_pm25)) {
+      return MeasuresInvalid::PM;
+    }
+    if (correction.algorithm == Pm25CorrectionAlgorithm::Pms5003Batch &&
+        corrected_pm25 >= PM25_BATCH_CORRECTION_LIMIT) {
+      corrected_pm25 = raw.pm_25;
+    }
+    break;
+  }
+
+  if (!std::isfinite(corrected_pm25)) {
+    return MeasuresInvalid::PM;
+  }
+  corrected_pm25 = std::max(0.0f, corrected_pm25);
+
+  if (correction.algorithm == Pm25CorrectionAlgorithm::Epa2021 || correction.use_epa2021) {
+    if (!ambient.is_hum_valid()) {
+      return raw.pm_25;
+    }
+    corrected_pm25 = epa_2021_pm25(corrected_pm25, ambient.humidity);
+  }
+
+  return std::isfinite(corrected_pm25) ? std::max(0.0f, corrected_pm25) : MeasuresInvalid::PM;
+}
+
+TempHumData apply_temp_hum_corrections(const TempHumData &raw, const LinearCorrection &temperature,
+                                       const LinearCorrection &humidity) {
+  TempHumData corrected{};
+  if (raw.is_temp_valid() && is_linear_correction_valid(temperature)) {
+    const float value = correct_linear_value(raw.temperature, temperature);
+    if (std::isfinite(value) && value >= MeasuresRange::MIN_VALID_TEMP &&
+        value <= MeasuresRange::MAX_VALID_TEMP) {
+      corrected.temperature = value;
+    }
+  }
+  if (raw.is_hum_valid() && is_linear_correction_valid(humidity)) {
+    const float value = correct_linear_value(raw.humidity, humidity);
+    if (std::isfinite(value) && value >= MeasuresRange::MIN_VALID_HUM &&
+        value <= MeasuresRange::MAX_VALID_HUM) {
+      corrected.humidity = value;
+    }
+  }
+  return corrected;
 }
 
 MeasuresAGo apply_measurement_corrections(const MeasuresAGo &raw,
                                           const MeasurementCorrections &corrections) {
   MeasuresAGo corrected = raw;
-
-  if (!raw.temp_hum_a.is_temp_valid()) {
-    corrected.temp_hum_a.temperature = MeasuresInvalid::TEMPERATURE;
-  } else {
-    const float value = correct_linear_value(raw.temp_hum_a.temperature, corrections.temperature);
-    if (value >= MeasuresRange::MIN_VALID_TEMP && value <= MeasuresRange::MAX_VALID_TEMP) {
-      corrected.temp_hum_a.temperature = value;
-    } else {
-      corrected.temp_hum_a.temperature = MeasuresInvalid::TEMPERATURE;
-    }
-  }
-
-  if (!raw.temp_hum_a.is_hum_valid()) {
-    corrected.temp_hum_a.humidity = MeasuresInvalid::HUMIDITY;
-  } else {
-    const float value = correct_linear_value(raw.temp_hum_a.humidity, corrections.humidity);
-    if (value >= MeasuresRange::MIN_VALID_HUM && value <= MeasuresRange::MAX_VALID_HUM) {
-      corrected.temp_hum_a.humidity = value;
-    } else {
-      corrected.temp_hum_a.humidity = MeasuresInvalid::HUMIDITY;
-    }
-  }
-
-  if (!raw.pm_a.is_pm_25_valid()) {
-    corrected.pm_a.pm_25 = MeasuresInvalid::PM;
-    return corrected;
-  }
-
-  const Pm25Correction &pm25 = corrections.pm25;
-  float corrected_pm25 = raw.pm_a.pm_25;
-  if (pm25.algorithm == Pm25CorrectionAlgorithm::Epa2021) {
-    if (raw.temp_hum_a.is_hum_valid()) {
-      corrected_pm25 = epa_2021_pm25(raw.pm_a.pm_25, raw.temp_hum_a.humidity);
-    }
-  } else if (pm25.algorithm == Pm25CorrectionAlgorithm::CustomViaPm25Raw ||
-             pm25.algorithm == Pm25CorrectionAlgorithm::FactoryCalibration) {
-    float linear_pm25 = 0.0f;
-    if (raw.pm_a.pm_25 != 0.0f) {
-      linear_pm25 = pm25.scaling_factor * raw.pm_a.pm_25 + pm25.intercept;
-    }
-
-    linear_pm25 = std::max(0.0f, linear_pm25);
-
-    corrected_pm25 = linear_pm25;
-    if (pm25.use_epa2021) {
-      if (!raw.temp_hum_a.is_hum_valid()) {
-        corrected_pm25 = raw.pm_a.pm_25;
-      } else {
-        corrected_pm25 = epa_2021_pm25(linear_pm25, raw.temp_hum_a.humidity);
-      }
-    }
-  }
-
-  corrected.pm_a.pm_25 = std::max(0.0f, corrected_pm25);
+  corrected.temp_hum_a =
+      apply_temp_hum_corrections(raw.temp_hum_a, corrections.temperature, corrections.humidity);
+  corrected.pm_a.pm_25 = apply_pm25_correction(raw.pm_a, raw.temp_hum_a, corrections.pm25);
   return corrected;
 }

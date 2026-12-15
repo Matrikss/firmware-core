@@ -33,6 +33,10 @@ public:
   bool init() override;
   bool read(CO2Data &out) override;
   TempHumData temp_hum_data() override;
+  bool supports_calibration() const override { return true; }
+  bool do_baseline_calibration(int baseline_ppm = 400) override;
+  bool supports_abc_period_configuration() const override { return true; }
+  bool set_abc_period_days(int days) override;
 
   /**
    * @brief Perform manual baseline calibration to 400 PPM
@@ -46,7 +50,7 @@ public:
    * @brief Check if baseline calibration is complete
    * @return true if calibration done, false if still in progress
    */
-  [[nodiscard]] bool is_baseline_calibration_done();
+  [[nodiscard]] bool is_baseline_calibration_done() override;
 
   /**
    * @brief Set ABC (Automatic Baseline Calibration) period
@@ -67,6 +71,9 @@ private:
   static constexpr int BAUDRATE = 9600;
   static constexpr int TIMEOUT_MS = 5000;
   static constexpr int BUF_SIZE = 20;
+  static constexpr int CALIBRATION_BASELINE_PPM = 400;
+  static constexpr int HOURS_PER_DAY = 24;
+  static constexpr int ABC_PERIOD_MAX_HOURS = 4800;
 
   uint8_t _buf[BUF_SIZE];
   bool _is_calibrating;

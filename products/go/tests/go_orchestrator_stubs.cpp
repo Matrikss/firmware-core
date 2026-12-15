@@ -19,7 +19,7 @@
 #include "led/go_led.h"
 #include "go_ota.h"
 #include "go_power.h"
-#include "go_sensor_producer.h"
+#include "sensor/go_sensor_producer.h"
 #include "go_storage.h"
 #include "go_type_helpers.hpp"
 #include "go_ulp.h"
@@ -49,6 +49,7 @@ bool sensor_started = false;
 bool sensor_stopped = false;
 bool sensor_stop_sleep_pm = false;
 bool measurement_requested = false;
+uint32_t measurement_request_count = 0;
 MeasurementOrigin last_measurement_origin = MeasurementOrigin::Scheduled;
 uint8_t last_iterations = 0;
 SensorGroup last_groups = SensorGroup::None;
@@ -105,6 +106,7 @@ TouchLedIntensity led_last_touch_intensity = TouchLedIntensity::Off;
 bool led_touch_bright_seen = false;
 
 // --- StorageService ---
+std::function<void()> during_measurement_append;
 int measurement_appends = 0;
 int measurement_closes = 0;
 int measurement_resumes = 0;
@@ -112,6 +114,7 @@ bool measurement_sync_ok = true;
 bool measurements_cleared = false;
 MeasurementLogRecord last_measurement{};
 bool cache_measurement_called = false;
+uint32_t cache_measurement_count = 0;
 MeasuresAGo last_cached_measurement{};
 std::vector<MeasuresAGo> cached_measurements;
 bool route_started = false; ///< set when create_route() runs successfully
@@ -162,9 +165,12 @@ bool ble_initialized = false;
 bool ble_connected = false;
 bool ble_authenticated = false;
 bool ble_notify_measures_called = false;
+uint32_t ble_notify_measures_count = 0;
 MeasuresAGo ble_last_measures{};
 TrackingState ble_tracking_state = TrackingState::Idle;
 bool ble_update_status_called = false;
+uint32_t ble_update_battery_count = 0;
+PowerSnapshot ble_last_battery{};
 bool ble_notify_tracking_status_called = false;
 uint32_t ble_notify_tracking_status_count = 0;
 bool ble_notify_charging_status_called = false;
@@ -303,6 +309,7 @@ bool ble_connectable = true;
 std::vector<std::string> connectivity_calls;
 
 void reset() {
+  during_measurement_append = nullptr;
   measurement_appends = measurement_closes = measurement_resumes = 0;
   measurement_sync_ok = true;
   measurements_cleared = false;
@@ -326,6 +333,7 @@ void reset() {
   sensor_stopped = false;
   sensor_stop_sleep_pm = false;
   measurement_requested = false;
+  measurement_request_count = 0;
   last_measurement_origin = MeasurementOrigin::Scheduled;
   last_iterations = 0;
   co2_calibration_requested = false;
@@ -379,6 +387,7 @@ void reset() {
   led_touch_bright_seen = false;
 
   cache_measurement_called = false;
+  cache_measurement_count = 0;
   cached_measurements.clear();
   last_cached_measurement = MeasuresAGo{};
   route_started = false;
@@ -415,9 +424,12 @@ void reset() {
   ble_connected = false;
   ble_authenticated = false;
   ble_notify_measures_called = false;
+  ble_notify_measures_count = 0;
   ble_last_measures = MeasuresAGo{};
   ble_tracking_state = TrackingState::Idle;
   ble_update_status_called = false;
+  ble_update_battery_count = 0;
+  ble_last_battery = PowerSnapshot{};
   ble_notify_tracking_status_called = false;
   ble_notify_tracking_status_count = 0;
   ble_notify_charging_status_called = false;
@@ -572,6 +584,7 @@ void SensorProducer::stop(bool sleep_pm) {
 void SensorProducer::request_measurement(uint8_t iterations, SensorGroup groups,
                                          MeasurementOrigin origin) {
   test_spy::measurement_requested = true;
+  ++test_spy::measurement_request_count;
   test_spy::last_measurement_origin = origin;
   test_spy::last_iterations = iterations;
   test_spy::last_groups = groups;
@@ -687,6 +700,7 @@ bool StorageService::init() { return true; }
 
 void StorageService::cache_measurement(const MeasuresAGo &m) {
   test_spy::cache_measurement_called = true;
+  ++test_spy::cache_measurement_count;
   test_spy::last_cached_measurement = m;
 }
 
@@ -1010,8 +1024,14 @@ bool BleService::is_authenticated() const { return test_spy::ble_authenticated; 
 
 void BleService::notify_measures(const MeasuresAGo &m, const GpsData & /*gps*/, time_t /*ts*/) {
   test_spy::ble_notify_measures_called = true;
+  ++test_spy::ble_notify_measures_count;
   test_spy::ble_last_measures = m;
 }
+void BleService::update_battery(const PowerSnapshot &power) {
+  ++test_spy::ble_update_battery_count;
+  test_spy::ble_last_battery = power;
+}
+
 void BleService::update_status(const PowerSnapshot & /*power*/, const GpsData & /*gps*/,
                                uint32_t session_id, TrackingState tracking_state,
                                uint32_t remaining_minutes) {
@@ -1664,6 +1684,9 @@ bool WifiService::resume_station(const WifiStaticIpConfig *ip, const char *saved
 bool StorageService::append_measurement(const MeasurementLogRecord &record) {
   ++test_spy::measurement_appends;
   test_spy::last_measurement = record;
+  if (test_spy::during_measurement_append) {
+    test_spy::during_measurement_append();
+  }
   if (_log_sequence == 0) {
     _log_sequence = 1;
   }

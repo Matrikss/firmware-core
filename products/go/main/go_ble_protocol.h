@@ -40,6 +40,8 @@ inline constexpr const char *BLE_KEY_PM10 = "pm10";
 inline constexpr const char *BLE_KEY_CO2 = "co2";
 inline constexpr const char *BLE_KEY_TVOC = "tvoc";
 inline constexpr const char *BLE_KEY_NOX = "nox";
+inline constexpr const char *BLE_KEY_TVOC_RAW = "tvocr";
+inline constexpr const char *BLE_KEY_NOX_RAW = "noxr";
 inline constexpr const char *BLE_KEY_PRES = "pres";
 inline constexpr const char *BLE_KEY_LAT = "lat";
 inline constexpr const char *BLE_KEY_LON = "lon";
@@ -113,6 +115,7 @@ inline constexpr const char *BLE_KEY_TIME_ACC = "time_acc";
 // History characteristic keys
 // ---------------------------------------------------------------------------
 
+inline constexpr const char *BLE_KEY_VER = "ver";
 inline constexpr const char *BLE_KEY_NAME = "name";
 inline constexpr const char *BLE_KEY_SESSIONS = "sessions";
 inline constexpr const char *BLE_KEY_ID = "id";
@@ -211,6 +214,7 @@ inline constexpr const char *BLE_VAL_BACK_LED_INDICATOR_CO2 = "co2";
 // ---------------------------------------------------------------------------
 
 inline constexpr const char *BLE_VAL_CMD_CO2_CAL = "co2_cal";
+inline constexpr const char *BLE_VAL_CMD_REFRESH = "refresh";
 inline constexpr const char *BLE_VAL_CMD_CLEAR_DATA = "clear_data";
 inline constexpr const char *BLE_VAL_CMD_FACTORY_RST = "factory_rst";
 inline constexpr const char *BLE_VAL_CMD_START_TRACKING = "start_tracking";

@@ -4,7 +4,7 @@ Go composes shared ESP-IDF components into a battery-powered air-quality monitor
 with GPS, an e-paper display, touch/buttons, and BLE or Wi-Fi connectivity.
 It measures PM, CO2, TVOC, NOx, temperature, humidity, and pressure;
 tracking combines measurements with GPS in persistent route files. Optional
-measurement logging stores raw Idle samples without GPS on the same NAND.
+measurement logging stores raw samples at the Idle Interval without GPS on the same NAND.
 This document explains ownership, boot paths, task boundaries, and data flow.
 Use the [product README](README.md) for setup and the
 [detailed documentation](#detailed-documentation) for subsystem contracts.
@@ -27,7 +27,10 @@ flowchart TD
     App --> Interface["GoBoard interface"]
     Interface --> Board
     App --> Orch["Orchestrator: runtime policy and state"]
-    Orch --> Producers["Sensor, GPS, input, and accelerometer services"]
+    Orch --> Life["SensorLifecycle"]
+    Life --> Sensor["SensorProducer"]
+    Sensor --> Board
+    Orch --> Producers["GPS, input, and accelerometer services"]
     Orch --> Consumers["Storage, display, LEDs, and connectivity services"]
     Orch --> UI["UIManager: navigation and display values"]
     Producers --> Board
@@ -41,6 +44,11 @@ flowchart TD
 | [`GoBoard`](main/go_board.h) | Abstract hardware factories and platform operations | Interface implemented by the mock board |
 | [`GoHardwareBoard`](main/go_hardware_board.h) | Initialize ESP-IDF, buses, drivers, and interrupts | Hardware-specific implementation |
 | [`Orchestrator`](main/go_orchestrator.h) and [`UIManager`](main/go_ui.h) | Coordinate runtime policy and navigation | Services and platform operations can be substituted |
+
+During interactive operation the orchestrator supplies both measurement intervals
+and forwards sensor events to its [`SensorLifecycle`](main/sensor/go_sensor_lifecycle.h).
+The lifecycle sends commands to the producer and uses `PowerService` for
+PM decisions and bus control.
 
 ### Hardware Boundaries
 
@@ -66,8 +74,9 @@ The orchestrator separately owns connectivity handoffs and interaction gates.
 |---|---|---|
 | Wi-Fi preference | GoSettings | Enables network use without requiring a connection to be available |
 | Behavior | Orchestrator | Idle, Tracking, or Shutdown |
-| Tracking state | Orchestrator with StorageService | Recording and Paused use Tracking Interval and BLE; only Recording appends route points |
-| Measurement logging preference | GoSettings | Enables persistent scheduled Idle samples in both interactive and timer-wake paths |
+| Sensor operation | SensorLifecycle | Coordinates scheduled readings, refreshes, PM state, and peripheral sweeps |
+| Tracking state | TrackingSession | Recording and Paused use Tracking Interval and BLE; only Recording appends route points |
+| Measurement logging preference | GoSettings | Enables raw logging at the Idle Interval, including during Tracking |
 | Lock state | Orchestrator | Gates menu interaction and measurement sleep |
 | Connectivity state | Orchestrator | Chooses BLE or Wi-Fi service ownership, including handoff cleanup |
 | Wi-Fi fallback | Orchestrator | Gives up network attempts for this runtime and permits Idle sleep |
@@ -83,7 +92,8 @@ stateDiagram-v2
     Paused --> Idle: Stop
 ```
 
-Idle uses Idle Interval. Recording and Paused use Tracking Interval, keep BLE
+Regular logging follows the Idle Interval in every state.
+Recording and Paused use the Tracking Interval, keep BLE
 available, and stop/release Wi-Fi regardless of its saved preference. Start
 failure leaves Idle; Resume failure leaves Paused. Lock/unlock does not end a
 session. GPS On When Tracking acquires during Recording and Paused; Always Off
@@ -255,6 +265,9 @@ flowchart TD
     HTTP --> Queue
     Serial --> Queue
     Queue --> Orch
+    Orch -->|policy and sensor events| Life["SensorLifecycle"]
+    Life -->|task notifications| Sensor
+    Life -->|PM control| Power
     Orch -->|poll| BMS
     Orch --> Display
     Orch --> Storage
@@ -270,11 +283,10 @@ flowchart TD
     Cloud -->|availability check| OTA
 ```
 
-These are runtime roles, not disjoint object categories. Cloud receives commands
-and produces result events; BLE receives publication calls and produces callback
-events. A direct service call may enqueue work on that service's worker rather
-than execute all hardware work inline. Sensor requests likewise leave the
-orchestrator by task notification and return through the central event queue.
+Cloud and BLE both receive commands and post events. Sensor requests also
+cross a task boundary. `SensorLifecycle` runs on the orchestrator task, while
+`SensorProducer` performs the requested work on its own task and posts
+completion events to the central queue.
 
 ### Event Loop and Handoffs
 
@@ -286,7 +298,7 @@ a separate timer producer task.
 
 | Event Family | Data Crossing the Boundary | Orchestrator Responsibility |
 |---|---|---|
-| `SensorDataReady`, PM boundary events | Raw measures plus Scheduled/Refresh origin; PM lifecycle completion | Update views, release pending work, control PM bus isolation |
+| `SensorDataReady`, PM boundary events | Raw measures plus Scheduled/Refresh origin; PM lifecycle completion | Forward completions to SensorLifecycle and publish measurement results |
 | `GpsFixUpdate`, `ShakeDetected` | Fix snapshot or detection timestamp | Update GPS state or admit a manual refresh |
 | `InputPress` | Classified input source and gesture | Apply lock/setup gates, then route to UIManager |
 | BLE connection, pairing, Config, and History events | Connection/authentication data or a pending-buffer signal | Own onboarding, settings changes, commands, and export |
@@ -325,14 +337,12 @@ Display refresh runs asynchronously, but lifecycle transitions can explicitly
 wait for a frame to finish. These blocking boundaries matter when adding events
 or changing timing.
 
-Sensor acquisition and measurement publication have different clocks. In
-awake operation, SensorProducer samples gas indices on its own cadence while
-the orchestrator requests measurements at the selected interval. PM preparation
-also spans multiple worker steps; completion events keep the orchestrator from
-requesting acquisition before PM is ready. The timer fast path
+During interactive operation, [SensorLifecycle](docs/sensor_lifecycle.md)
+contributes the next sensor deadline to the event loop. The
+[producer](docs/sensor_producer.md#task-loop) samples gas indices on its own
+cadence, including during PM preparation after startup. The timer fast path
 does not retain the gas algorithm across deep sleep and uses raw gas placeholders
-instead. See [Sensor Producer](docs/sensor_producer.md#task-loop) and its
-[Timer-Wake Fast Path](docs/sensor_producer.md#timer-wake-fast-path).
+instead. See [Timer-Wake Fast Path](docs/sensor_producer.md#timer-wake-fast-path).
 
 GpsService owns receiver access and a protected latest fix, including time
 synchronization. Inactive receiver sleep has its own deadline; requesting GPS
@@ -431,37 +441,43 @@ Locking changes interaction; Recording and Paused sessions keep the MCU awake.
 ```mermaid
 sequenceDiagram
     participant Orch as Orchestrator
-    participant Sensor as Sensor Producer
+    participant Life as SensorLifecycle
+    participant Sensor as SensorProducer
     participant Queue as Event Queue
     participant Storage
     participant LEDs
     participant Display
     participant BLE
-    Orch->>Orch: Measurement deadline due and PM ready
-    Orch->>Sensor: Request scheduled measurement
+    Orch->>Life: Check timers with current policy
+    Life->>Sensor: Request due reading when PM is ready and idle
     Sensor->>Sensor: Acquire and validate sensor fields
     Sensor->>Queue: SensorDataReady with Scheduled origin
     Queue-->>Orch: Receive and dispatch
-    Orch->>Orch: Combine latest GPS and power, derive corrected view
+    Orch->>Life: Complete measurement and pending refreshes
+    Orch->>Orch: Attach power data and derive corrected view
     Orch->>LEDs: Update selected indicator unless diagnostics own LEDs
     Orch->>Storage: Cache raw sample for charts
-    opt Recording with an open route
-        Orch->>Storage: Append raw route point
+    opt Regular reading due and logging enabled
+        Orch->>Storage: Append raw measurement without GPS
+    end
+    opt Tracking reading due while Recording with an open route
+        Orch->>Storage: Append raw route point with GPS via TrackingSession
     end
     Orch->>BLE: Raw Measures snapshot and notification when connected
+    Orch->>Life: Check waiting sweep and PM sleep eligibility
     Orch->>Display: Corrected view and eligible refresh
     Note over Orch: Continue event loop, Tracking prevents deep sleep
 ```
 
-Idle follows the acquisition and chart-cache path and, when logging is enabled,
-appends a raw measurement record without GPS. It publishes raw data to the cloud
-snapshot and corrected data to the local API.
+When both intervals expire together, the files share one sample and the
+chart receives one entry. All readings update the raw cloud snapshot and
+the corrected local API snapshot.
 The cloud worker posts independently on its transport schedule. A snapshot
 update is not itself a network POST.
 
 The timer-wake path logs its sample directly because the orchestrator is not
 running. Both paths close the log before deep sleep and retain its sequence in
-RTC for resume. StorageService owns the shared route/log writer, rotation, and
+RTC for resume. StorageService owns the two writers, rotation, and
 reclamation. See [Measurement Logging](docs/orchestrator.md#measurement-logging)
 for lifecycle and [Storage Service](docs/storage_service.md#measurement-log-lifecycle)
 for file contracts.
@@ -486,10 +502,14 @@ without changing saved calibration; lock state alone does not.
 [Measurement Corrections](docs/measurement_corrections.md) owns the complete
 consumer mapping, runtime policy, and wake initialization rules.
 
-A manual refresh updates current readings and transport snapshots without
-adding chart, measurement-log, or route samples or resetting scheduled timers.
-A pending scheduled measurement may satisfy the refresh and retain its scheduled origin. See
-[Shake-To-Refresh](docs/orchestrator.md#shake-to-refresh).
+A shake or Idle BLE refresh updates current readings and transport snapshots.
+Refresh-only readings do not add chart, measurement-log, or route samples or
+reset scheduled timers. A pending scheduled measurement can satisfy either
+request; a scheduled reading due when BLE warmup finishes also serves both
+purposes and is recorded once under the normal rules. BLE refresh is available
+on V1 and V2; physical shakes own buzzer and progress feedback. See
+[Shake-To-Refresh](docs/orchestrator.md#shake-to-refresh) and
+[BLE Refresh](docs/orchestrator.md#ble-refresh).
 
 ### Unlock While the Runtime Is Active
 
@@ -565,6 +585,7 @@ production reset paths preserve active corrections. See
 ## Detailed Documentation
 
 - [Settings Service](docs/settings.md)
+- [Sensor Lifecycle](docs/sensor_lifecycle.md)
 - [Sensor Producer](docs/sensor_producer.md)
 - [Accelerometer Service](docs/accel_service.md)
 - [GPS Service](docs/gps_service.md)

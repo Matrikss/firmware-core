@@ -315,6 +315,8 @@ DisplayValues UIManager::build_values(const BuildContext &ctx) const {
   v.home.readings.humidity_pct = ctx.sensor_data.temp_hum_a.humidity;
   v.home.readings.tvoc_index = ctx.sensor_data.tvoc_nox.tvoc_index;
   v.home.readings.nox_index = ctx.sensor_data.tvoc_nox.nox_index;
+  v.home.readings.tvoc_raw = ctx.sensor_data.tvoc_nox.tvoc_raw;
+  v.home.readings.nox_raw = ctx.sensor_data.tvoc_nox.nox_raw;
   v.home.readings.pressure_hpa = ctx.sensor_data.pressure.pressure;
   v.home.readings.altitude_m = ctx.sensor_data.pressure.altitude;
 

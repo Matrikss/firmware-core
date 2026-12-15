@@ -235,9 +235,9 @@ The four slow Read-only fields (`gps_fix`, `gps_sat`, `flash_kb`,
 (aligned with the full BMS poll) while a relevant screen is visible.
 
 The legacy tracking boolean derives from `TrackingState` and is true for
-Recording and Paused. Route-write eligibility is the orchestrator's separate
-`is_recording()` decision; BLE Status does not prove that the last append was
-durable. See [Tracking Lifecycle](orchestrator.md#tracking-lifecycle).
+Recording and Paused. `TrackingSession::record()` requires Recording and an
+open route. BLE Status does not prove that the last append was durable.
+See [Tracking Lifecycle](orchestrator.md#tracking-lifecycle).
 
 The orchestrator sets the cached stop reason before publishing tracking status.
 The same `stop` value appears in full Reads and tracking deltas. It resets on
@@ -286,10 +286,10 @@ keys are ignored as documented in the [write contract](../go_ble_client.md#72-wr
 
 Accepted candidates are persisted before activation. Updating a correction
 recomputes the display/LED view without rewriting routes or emitting corrected
-Measures. Sensor configuration changes are handed to SensorProducer; GPS aiding
-is handed to GpsService. The latter can provisionally seed an unsynchronized
-system clock, which affects route timestamps; see
-[Set Aiding](../go_ble_client.md#set-aiding-payload) for the contract.
+Measures. [SensorLifecycle](sensor_lifecycle.md#diagnostics-and-calibration)
+forwards sensor settings to the producer. `GpsService` handles GPS aiding
+and can provisionally seed an unsynchronized system clock, which affects
+route timestamps. See [Set Aiding](../go_ble_client.md#set-aiding-payload) for the contract.
 
 ### Callback Handoff and Thread Safety
 
@@ -332,6 +332,12 @@ and side effects run on the orchestrator task. Commands and aiding requests have
 their own dispatch paths. Persistence failure leaves
 active settings unchanged and produces a command error.
 
+The `refresh` command dispatches to the orchestrator's
+[BLE refresh flow](orchestrator.md#ble-refresh). Its successful command result
+acknowledges acceptance; measurement completion publishes through the existing
+Measures notification. The BLE service adds no sensor work or refresh-specific
+measurement payload. See the [client contract](../go_ble_client.md#refresh-live-readings).
+
 ### CO2 Calibration Completion
 
 `Co2CalibrationDone` is a shared completion event with no origin or request ID.
@@ -340,8 +346,9 @@ the BLE notify is a no-op when no client is connected. Consequently, progress
 is emitted only for a BLE-originated request, while a connected client can
 observe a completion caused by an HTTP or on-device request.
 
-The orchestrator tracks pending calibration for idle BLE release until
-`Co2CalibrationDone`, or until stopping the sensor worker cancels the work.
+The orchestrator checks `SensorLifecycle::calibration_pending()` before
+releasing an idle BLE connection. `Co2CalibrationDone` or a service pause
+clears the pending state.
 This tracking does not provide a duplicate-request gate. Every decoded BLE
 `co2_cal` emits progress and signals the producer, but the producer uses one
 overwrite notification slot. Repeated or overlapping requests can coalesce and
@@ -402,7 +409,7 @@ little-endian representation using `memcpy` for floating-point bit conversion.
 Do not send the native struct: its layout differs from
 [RoutePointWire](../go_ble_client.md#appendix-routepointwire-binary-format).
 `measurement_to_wire()` writes the 64-bit UTC followed by the same sensor/battery
-encoding used for routes. Full batches are 227 bytes for routes or 159 bytes for
+encoding used for routes. Full batches are 243 bytes for routes or 175 bytes for
 measurement logs, including the three-byte header; final batches can be smaller.
 Batching does not adapt to the negotiated MTU. See the
 [client MTU requirements](../go_ble_client.md#required-mtus-by-operation).
@@ -440,8 +447,8 @@ stateDiagram-v2
 - Null, empty, or oversized callback writes are logged and dropped. The pending
   buffer limit is defined in [`go_ble.h`](../main/go_ble.h).
 - Encoding failure skips output. Most encoders use a 256-byte stack buffer;
-  Config Read uses a separate 512-byte buffer. Do not size snapshots from the
-  notification budget.
+  route lists use a 272-byte buffer and Config Read uses a 512-byte buffer.
+  Do not size snapshots from the notification budget.
 - Notifications are best-effort and require subscription. Status Read remains
   authoritative after reconnect; no retry policy makes a transition durable.
 - History helpers retry backpressure with a 1 ms delay and check connection
@@ -450,7 +457,7 @@ stateDiagram-v2
   [History errors](../go_ble_client.md#8-history-characteristic).
 - History batching assumes the documented payload budget; the declared
   `MIN_USEFUL_MTU` constant does not enforce an MTU gate. Follow the
-  [MTU requirements](../go_ble_client.md#12-mtu-considerations);
+  [MTU requirements](../go_ble_client.md#13-mtu-considerations);
   do not assume large notifications are fragmented like reads.
 
 ## Build Integration
@@ -471,7 +478,8 @@ the [payload budgets](../go_ble_client.md#payload-sizes-and-transport).
 ## Verification
 
 [`go_ble.tests.cpp`](../tests/go_ble.tests.cpp) covers CBOR encoding and decoding,
-wire conversion, pending buffers, snapshot versus notification behavior,
+wire conversion, refresh command decoding and result encoding, pending buffers,
+snapshot versus notification behavior,
 connection lifecycle, and history export/deletion. Tests inject mock BLE HAL
 objects and storage stubs; they do not exercise the actual NimBLE radio or SMP.
 [`go_ble_advertisement.tests.cpp`](../tests/go_ble_advertisement.tests.cpp) covers

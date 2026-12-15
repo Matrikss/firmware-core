@@ -948,6 +948,7 @@ TEST_CASE("GoApp::run: V1 eFuse fallbacks retain normal boot", "[board][efuse]")
 TEST_CASE("GoApp::run: ineligible charging boots start the application normally") {
   test_spy::reset();
   MockBoard board;
+  board.settings.onboarding_done = true;
   SECTION("software reset with USB connected") {
     board._bms.status.power_source = BmsPowerSource::UsbDcp;
   }
@@ -960,6 +961,7 @@ TEST_CASE("GoApp::run: ineligible charging boots start the application normally"
 
   CHECK(test_spy::orchestrator_run_called);
   CHECK(test_spy::orchestrator_wake_cause == WakeCause::PowerOn);
+  CHECK(test_spy::orchestrator_handoff.initial_lock_state == LockState::Unlocked);
   CHECK(test_spy::light_sleep_count == 0);
   CHECK_FALSE(test_spy::shutdown_called);
   CHECK(board.bms_init_attempts == 1);
@@ -1100,6 +1102,7 @@ TEST_CASE("Charging-only shutdown handoff: consumes the request before entering 
   test_spy::wake_cause = WakeCause::PowerOn;
   app.run();
   CHECK(test_spy::orchestrator_run_called);
+  CHECK(test_spy::orchestrator_handoff.initial_lock_state == LockState::Unlocked);
   CHECK(test_spy::light_sleep_count == 1);
 }
 
@@ -1401,6 +1404,18 @@ TEST_CASE("build_fast_path_display: valid sensors -> values populated") {
   CHECK(v.preferences.pm_use_usaqi == true);
 }
 
+TEST_CASE("build_fast_path_display: gas indices take priority over available raw readings") {
+  MeasuresAGo m{};
+  m.tvoc_nox = {.tvoc_index = 120, .tvoc_raw = 21000, .nox_index = 5, .nox_raw = 22000};
+  const auto readings = build_fast_path_display(m, {}, {}).home.readings;
+  CHECK(readings.tvoc_value() == 120);
+  CHECK(readings.nox_value() == 5);
+  CHECK_FALSE(readings.tvoc_uses_raw());
+  CHECK_FALSE(readings.nox_uses_raw());
+  CHECK(readings.tvoc_raw == 21000);
+  CHECK(readings.nox_raw == 22000);
+}
+
 TEST_CASE("build_fast_path_display: invalid sensors -> sentinels preserved") {
   MeasuresAGo m{};
   m.co2.co2 = MeasuresInvalid::CO2;
@@ -1493,6 +1508,28 @@ TEST_CASE("build_wake_values: restores external power only from a valid snapshot
   CHECK(values.header.battery.is_charging == (snapshot_valid && snapshot.is_battery_charging));
 }
 
+TEST_CASE("build_wake_values: restores raw gas fallback only from a valid snapshot") {
+  RtcDisplaySnapshot snapshot{};
+  snapshot.tvoc_index = MeasuresInvalid::TVOC;
+  snapshot.nox_index = MeasuresInvalid::NOX;
+  snapshot.tvoc_raw = 21000;
+  snapshot.nox_raw = 22000;
+
+  const auto readings = build_wake_values(snapshot, true).home.readings;
+  CHECK(readings.tvoc_index == MeasuresInvalid::TVOC);
+  CHECK(readings.nox_index == MeasuresInvalid::NOX);
+  CHECK(readings.tvoc_value() == 21000);
+  CHECK(readings.nox_value() == 22000);
+  CHECK(readings.tvoc_uses_raw());
+  CHECK(readings.nox_uses_raw());
+
+  const auto invalid = build_wake_values(snapshot, false).home.readings;
+  CHECK(invalid.tvoc_value() == MeasuresInvalid::TVOC);
+  CHECK(invalid.nox_value() == MeasuresInvalid::NOX);
+  CHECK_FALSE(invalid.tvoc_uses_raw());
+  CHECK_FALSE(invalid.nox_uses_raw());
+}
+
 TEST_CASE("build_wake_values: snapshot valid -> values seeded") {
   RtcDisplaySnapshot snap{};
   snap.co2_ppm = 500;
@@ -1570,13 +1607,14 @@ TEST_CASE("build_wake_values: snapshot invalid -> defaults, unlocked") {
 // Tests: build_boot_splash_values
 // ============================================================================
 
-TEST_CASE("build_boot_splash_values: shows Booting on Screen::Info, locked") {
-  DisplayValues v = build_boot_splash_values();
+TEST_CASE("build_boot_splash_values: shows Booting with the initial lock state") {
+  const auto lock_state = GENERATE(LockState::Locked, LockState::Unlocked);
+  DisplayValues v = build_boot_splash_values(lock_state);
 
   CHECK(v.screen == Screen::Info);
   REQUIRE(v.info_text != nullptr);
   CHECK(std::string(v.info_text) == BOOT_SPLASH_TEXT);
-  CHECK(v.header.locked == true);
+  CHECK(v.header.locked == (lock_state == LockState::Locked));
   CHECK(v.home.display_off == false);
   // Sensor sentinels stay untouched — Info does not render them.
   CHECK(v.home.readings.co2_ppm == MeasuresInvalid::CO2);
@@ -1867,14 +1905,19 @@ TEST_CASE("fast path: gas finishes before other sampling and PM stops before sto
   CHECK(result.measures.pm_a.pm_25 == 12);
   CHECK(result.measures.tvoc_nox.tvoc_raw == 21000);
   CHECK(result.measures.tvoc_nox.nox_raw == 22000);
-  CHECK(result.measures.tvoc_nox.tvoc_index == 21000);
-  CHECK(result.measures.tvoc_nox.nox_index == 22000);
+  CHECK_FALSE(result.measures.tvoc_nox.is_tvoc_index_valid());
+  CHECK_FALSE(result.measures.tvoc_nox.is_nox_index_valid());
   CHECK(test_spy::last_cached_measurement.tvoc_nox.tvoc_raw == 21000);
-  CHECK(test_spy::last_cached_measurement.tvoc_nox.tvoc_index == 21000);
-  CHECK(test_spy::last_cached_measurement.tvoc_nox.nox_index == 22000);
+  CHECK(test_spy::last_cached_measurement.tvoc_nox.nox_raw == 22000);
+  CHECK_FALSE(test_spy::last_cached_measurement.tvoc_nox.is_tvoc_index_valid());
+  CHECK_FALSE(test_spy::last_cached_measurement.tvoc_nox.is_nox_index_valid());
   const auto display = build_fast_path_display(result.measures, {}, board.settings);
-  CHECK(display.home.readings.tvoc_index == 21000);
-  CHECK(display.home.readings.nox_index == 22000);
+  CHECK(display.home.readings.tvoc_index == MeasuresInvalid::TVOC);
+  CHECK(display.home.readings.nox_index == MeasuresInvalid::NOX);
+  CHECK(display.home.readings.tvoc_value() == 21000);
+  CHECK(display.home.readings.nox_value() == 22000);
+  CHECK(display.home.readings.tvoc_uses_raw());
+  CHECK(display.home.readings.nox_uses_raw());
   CHECK_FALSE(result.sensors_warm);
   CHECK(test_spy::light_sleep_count == 1);
   CHECK(test_spy::fast_path_timer_only);
@@ -2204,6 +2247,9 @@ TEST_CASE("run_fast_path: promotion saves RTC state before BMS retry and interac
   if (!expect_restart) {
     check_rtc_state(test_spy::orchestrator_rtc_state, expected);
     CHECK(test_spy::orchestrator_wake_cause == WakeCause::Timer);
+    const auto expected_lock =
+        board.press_button_on_isr_install ? LockState::Unlocked : LockState::Locked;
+    CHECK(test_spy::orchestrator_handoff.initial_lock_state == expected_lock);
   }
 }
 
@@ -3518,6 +3564,9 @@ extern MeasurementLogRecord last_measurement;
 
 TEST_CASE("Fast path logs one raw sample and closes before ordinary sleep", "[GoApp][logs]") {
   test_spy::reset();
+  test_spy::gas_begin_ok = true;
+  test_spy::gas_sample.tvoc_raw = 21000;
+  test_spy::gas_sample.nox_raw = 22000;
   test_spy::sleep_decision_to_return = {PowerService::SleepType::Deep, 60000};
   MockBoard board;
   board.settings.log_measurements = true;
@@ -3532,4 +3581,8 @@ TEST_CASE("Fast path logs one raw sample and closes before ordinary sleep", "[Go
   CHECK(test_spy::measurement_resumes == 1);
   CHECK(test_spy::measurement_closes == 1);
   CHECK(test_spy::last_measurement.sensors.pm_a.pm_25 == result.measures.pm_a.pm_25);
+  CHECK(test_spy::last_measurement.sensors.tvoc_nox.tvoc_raw == 21000);
+  CHECK(test_spy::last_measurement.sensors.tvoc_nox.nox_raw == 22000);
+  CHECK_FALSE(test_spy::last_measurement.sensors.tvoc_nox.is_tvoc_index_valid());
+  CHECK_FALSE(test_spy::last_measurement.sensors.tvoc_nox.is_nox_index_valid());
 }

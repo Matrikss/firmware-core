@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "dd991c9",
+  "rev": "5e58825",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -2512,7 +2512,7 @@
         "Disconnect nRF Connect and restore recorded GPS, Auto Lock and Wi-Fi settings, including after interruption. Saved test credentials and cloud/static-IP metadata are not restored; factory-reset the expendable unit before repurposing it."
       ],
       "references": [
-        "products/go/go_ble_client.md#10-wi-fi-provisioning",
+        "products/go/go_ble_client.md#11-wi-fi-provisioning",
         "products/go/docs/wifi_service.md#attached-ble-provisioning"
       ]
     },

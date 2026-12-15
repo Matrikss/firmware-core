@@ -396,8 +396,8 @@ place while a choice is open.
 LED Indicator appears above LED Brightness in Display & Touch. Brightness omits
 its value in the parent menu; its choice screen selects the current value.
 
-Log Measurement remains selectable during Recording and Paused; the preference
-applies to subsequent Idle measurements. See
+Log Measurement remains selectable during Recording and Paused. Logging
+continues at the Idle Interval in both states. See
 [Measurement Logging](settings.md#measurement-logging).
 
 Home Assistant is in the Wi-Fi submenu, including when Wi-Fi is off. Its

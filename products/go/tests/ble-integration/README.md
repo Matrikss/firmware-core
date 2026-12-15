@@ -76,7 +76,7 @@ payload is shown as a decoded CBOR value (or a hex dump for binary data):
 DEBUG ago_ble_test:conftest.py WRITE Config   {'op': 'set', 'temp_f': True}
 DEBUG ago_ble_test:conftest.py NOTIFY Config   {'type': 'config', 'temp_f': True, ...}
 DEBUG ago_ble_test:conftest.py READ   Status   {'bat_pct': 87, 'used_kb': 8192, ...}
-DEBUG ago_ble_test:conftest.py NOTIFY History  <binary idx=2 record_bytes=56>
+DEBUG ago_ble_test:conftest.py NOTIFY History  <binary idx=2 record_bytes=60>
 ```
 
 ## Device Side Effects
@@ -95,6 +95,10 @@ export any routes and measurement logs you need to keep, and run one test proces
   tracking idle. Each temporarily
   sets GPS Off and restores the preference afterward to avoid a GPS-triggered
   restart during notification tests. The original session is not restored.
+- `test_refresh.py` stops any existing tracking session, temporarily changes
+  the Idle interval and GPS, and enables `log_m` for the live-only check.
+  Cleanup restores those settings and leaves tracking Idle. Rejection cases
+  create test routes, which remain stored; the original session is not restored.
 - `TestHistoryDelete::test_delete_session` deletes an existing non-active
   route. Deleted data is not restored.
 - `test_history_names.py` stops any active session, temporarily sets GPS Off,
@@ -112,14 +116,16 @@ For an initial read/notification check without those mutations:
 pytest products/go/tests/ble-integration/test_service_discovery.py \
   products/go/tests/ble-integration/test_measures.py \
   products/go/tests/ble-integration/test_status.py \
-  products/go/tests/ble-integration/test_device_info.py -v \
+  products/go/tests/ble-integration/test_device_info.py \
+  products/go/tests/ble-integration/test_battery.py -v \
   --ago-address AA:BB:CC:DD:EE:FF
 ```
 
-Choose a notification timeout longer than `idle_int` (default 300 seconds), or
-`tracking_int` while Recording or Paused,
-when checking Measures. After a failed mutation test, read back settings and
-tracking state before retrying; a timeout does not undo a device action.
+Measures notification tests request `refresh` while Idle, so the timeout need
+not span `idle_int`. Recording and Paused use scheduled measurements; choose
+a timeout longer than `tracking_int` in those states. After a failed mutation
+test, read back settings and tracking state before retrying; a timeout does not
+undo a device action.
 
 ## Test Overview
 
@@ -132,16 +138,55 @@ and its Scan and Credentials/Status characteristics share this connection.
 ### `test_measures.py` — Measures Characteristic
 
 Subscribes to Measures notifications once (module-scoped fixture), captures a
-single notification, then validates it across all tests:
+single notification, then validates it across all tests. While Idle, the fixture
+subscribes to Config, requests `refresh`, and checks acceptance. Recording and
+Paused use their scheduled notifications. Subscriptions are cleaned up on
+success or failure. A separate fixture reads Measures once.
 
 - A notification arrives within the timeout
 - Payload is valid CBOR decoding to a map
 - `"ts"` (unix timestamp) is always present
 - All keys belong to the known set (`t`, `h`, `pm1`, `pm25`, `pm10`, `co2`,
-  `tvoc`, `nox`, `pres`, `lat`, `lon`, `alt`, `fix`, `sat`, `ts`)
+  `tvoc`, `nox`, `tvocr`, `noxr`, `pres`, `lat`, `lon`, `alt`, `fix`, `sat`, `ts`)
 - Each field has the correct CBOR type (float, uint, float64)
+- Raw gas fields are optional independently of their indices and allow
+  unsigned 16-bit values, including zero in live readings
 - GPS fields follow the grouping rule: `fix`+`sat` always appear together;
   position fields only appear when the fix group is present
+
+### `test_refresh.py` — Live Refresh
+
+Exercises [Refresh Live Readings](../../go_ble_client.md#refresh-live-readings)
+through Config and Measures on either board:
+
+- Ten accepted requests each produce one Measures notification with valid PM
+  readings, with a two-second pause after each reading. With logging enabled,
+  the measurement-log listing and record counts remain unchanged.
+- A second request while the first is pending returns `busy`; only one reading
+  follows the two commands.
+- A new request after a 35-second pause still completes successfully.
+- Recording and Paused return `already_tracking` without changing the session
+  or configuration.
+
+The Idle cases reset the scheduled deadline to five minutes and settle for
+35 seconds before counting notifications. Each case must finish before that
+scheduled reading, preventing it from being mistaken for a refresh response.
+Keep Go stationary and avoid device controls or other clients during the run.
+These cases require working PM sensing; a missing PM value fails the run.
+The repeated-request and busy cases use a fixed five-second final check for
+extra notifications. `--ago-notify-timeout` controls response waits, not this
+quiet window.
+
+```sh
+pytest products/go/tests/ble-integration/test_refresh.py -v \
+  --ago-address AA:BB:CC:DD:EE:FF --ago-board-variant=v2
+```
+
+Use `v1` for a V1 run. PM power state is not exposed over BLE: the pause case
+checks that refresh still works afterward, not the exact sleep deadline.
+Timer renewal/expiry, scheduled overlap, chart cadence, and cancellation remain
+covered by the [orchestrator host tests](../go_orchestrator.tests.cpp).
+This module does not exercise disconnect/reconnect during warmup.
 
 ### `test_status.py` — Status Characteristic
 
@@ -249,12 +294,12 @@ Covers read, write, delta-notify, and command operations:
 Exercises the full download protocol. Download tests select a session with at
 least one point and at most 65,535 points; they skip when no eligible session exists.
 
-- **List**: writes `{"op": "list"}`, verifies `"sessions"` array with
-  `id`/`pts`/`ts` per entry
+- **List**: writes `{"op": "list"}`, consumes all pages, and verifies top-level
+  `ver:2` with `id`/`pts`/`ts` and an optional `name` per session entry
 - **Start download**: verifies `"started"` response with `session`, `total`,
-  `pt_size=56`
-- **Binary format**: validates tag `0x01`, uint16 LE point index, and 56-byte
-  RoutePointWire struct layout
+  `ver:2`, and `pt_size:60`
+- **Binary format**: validates tag `0x01`, uint16 LE point index, and 60-byte
+  RoutePointWire layout, including separate raw TVOC/NOx fields
 - **Done count**: `"done"` response `"sent"` matches `"started"` `"total"`
 - **End**: `"ended"` response after `{"op": "end"}`
 - **Errors**: invalid session ID returns `"session_not_found"`; `fill` without
@@ -269,23 +314,51 @@ and clearing the name. It checks the History acknowledgment and reads each
 change back from the session list. Rejected writes preserve the saved name.
 A second test creates four named routes to verify the three-entry page limit
 and read all four names back. Use a bonded Go with a negotiated MTU of at least
-256 for the largest session-list notification.
+261 for the largest session-list notification; request the preferred MTU 512.
 
 ### `test_measurement_history.py` — Measurement Logs
 
-Checks `kind:"measurements"` cursor pagination, version-1 39-byte records,
+Checks `kind:"measurements"` cursor pagination, top-level `ver:2` in list and
+`started` responses, 43-byte records with raw TVOC/NOx fields,
 `started.total` snapshot bounds, deliberate gap recovery with `fill`, empty
 fills, end cleanup, and missing-log errors. Download cases skip without stored
 logs. Deletion ends an active export, removes only the chosen log, and preserves
 route IDs; it skips while `log_m` is enabled.
 
+To exercise the stored-log cases, enable **Log Measurement** and allow at least
+one scheduled Idle measurement to be saved. `refresh` does not save a log.
+Disable Log Measurement afterward so the deletion case can run; that case
+deletes one saved log. Run the module with skip reasons visible:
+
+```sh
+uv run --project products/go/tests/ble-integration pytest \
+  products/go/tests/ble-integration/test_measurement_history.py \
+  -v -rs --ago-board-variant=v1
+```
+
 ### `test_protocol_offline.py` — Offline Protocol Checks
 
 Checks command encoding, binary offsets, signed 64-bit UTC (including unknown
-time), invalid sentinels, malformed packets, route compatibility, and download
-helper behavior with simulated notifications. Tracking cleanup checks cover
+time), invalid sentinels, malformed packets, version-2 route and measurement
+layouts, four-record batches, and download helper behavior with simulated
+notifications. History decoders support the current export version only.
+List checks cover top-level version metadata and consumption of every page
+before the next request. Tracking cleanup checks cover
 both delivery orders of the Stop acknowledgement and the Idle notification.
+Refresh helper checks cover both Config/Measures delivery orders and reject
+missing replies, command failure, or missing PM readings.
+Measures fixture checks cover Idle refresh, scheduled tracking notifications,
+and subscription cleanup after failures. Quiet-window checks stay short even
+with a longer configured response timeout and still reject extra readings.
 No device fixtures are used.
+
+### `test_export_offline.py` — CSV Exporters
+
+Exercises the [route exporter](../../../../scripts/ago_export_routes.py) and
+[measurement exporter](../../../../scripts/ago_export_measurements.py) with
+simulated notifications. Checks version metadata, record decoding, gap recovery,
+and raw gas CSV columns: zero becomes an empty cell and `65535` remains valid.
+Unsupported export formats are rejected before record decoding.
 
 ### `test_device_info.py` — Device Information Service
 
@@ -299,6 +372,32 @@ read-only identity strings over the encrypted bonded link:
 - Serial Number (`0x2A25`) is a 12-char lowercase hex string
 - Manufacturer Name (`0x2A29`) is `"AirGradient"`
 
+### `test_battery.py` — Battery Service
+
+Checks the [standard Battery Service](../../go_ble_client.md#10-battery-service)
+on the connected, paired Go:
+
+- Battery Level and Battery Level Status exist under `0x180F`, with Read and
+  Notify properties, no write properties, and a `0x2902` subscription descriptor.
+- Battery Level is one byte in the range 0–100. An empty value fails the check;
+  wait for a valid battery reading before rerunning.
+- Battery Level Status is three bytes with no optional fields, an installed
+  battery, no wireless input, and valid supported power-state fields.
+
+Run these read-only checks separately:
+
+```sh
+uv run --project products/go/tests/ble-integration pytest \
+  products/go/tests/ble-integration/test_battery.py -v
+```
+
+The tests inspect notification properties and descriptors; they do not subscribe
+or exercise plug/unplug transitions, reconnect updates, or advertised UUIDs.
+Those behaviors require separate on-device checks. The fixture disconnects at
+the end of the run. For native battery display checks, reconnect with a BLE
+client and leave that connection open. Native Apple display support remains
+unresolved.
+
 ## File Structure
 
 ```text
@@ -308,6 +407,7 @@ products/go/tests/ble-integration/
   ago_protocol.py             UUIDs, CBOR key sets, type maps, encode/decode
   test_service_discovery.py   GATT service and characteristic verification
   test_measures.py            Measures read + notification tests
+  test_refresh.py             Live refresh, repeated requests and rejections
   test_status.py              Status read tests
   test_status_notify.py       Status NOTIFY on tracking transitions
   test_tracking_duration.py   Duration validation and real countdowns
@@ -315,7 +415,9 @@ products/go/tests/ble-integration/
   test_history.py             Route History download flow tests
   test_measurement_history.py  Measurement History protocol tests
   test_protocol_offline.py     Offline decoder and helper checks
+  test_export_offline.py       Offline CSV exporter checks
   test_device_info.py         Device Information Service (DIS) read tests
+  test_battery.py             Standard Battery Service properties and read values
 ```
 
 ## Design Notes
@@ -351,7 +453,8 @@ firmware and are stricter than the forward-compatible parsing expected of apps.
 The suite does not cover sleep-cycle broadcasts, provisioning requests, Wi-Fi
 enable/setup transitions, successful `release_ble` disconnects, OTA transfer,
 fresh pairing, charging/disconnect notifications, or GPS-restart reconnect
-recovery. Route History tests skip downloads without an eligible route. Measurement
+recovery. Battery Service tests do not establish native operating-system battery
+display support. Route History tests skip downloads without an eligible route. Measurement
 History tests discard one received record to exercise gap filling but do not
 simulate radio loss. They do not establish persistence across reboot, storage
 reclamation under pressure or live-writer deletion rejection. Passing schema and notification checks does not establish physical sensor accuracy or calibration quality.
@@ -369,5 +472,6 @@ Run the offline checks separately, without Bluetooth access:
 
 ```sh
 uv run --project products/go/tests/ble-integration pytest \
-  products/go/tests/ble-integration/test_protocol_offline.py -q
+  products/go/tests/ble-integration/test_protocol_offline.py \
+  products/go/tests/ble-integration/test_export_offline.py -q
 ```

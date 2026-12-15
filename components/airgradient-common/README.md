@@ -66,10 +66,64 @@ The shared types do not perform acquisition or averaging. See the
 
 ### Corrections and Air Quality
 
-`apply_measurement_corrections()` derives a `MeasuresAGo` view without modifying
-the raw input. Validate correction settings with the dedicated helpers before
-accepting them. Products decide which consumers receive raw or corrected data;
-see [Go's correction policy](../../products/go/docs/measurement_corrections.md).
+Correction transforms are pure functions that preserve their raw inputs. The
+field-level APIs work with the measurement groups in any product's container.
+Products own algorithm selection, settings persistence, and which consumers
+receive raw or corrected data. See the
+[correction interface](include/measurement_corrections.h) and
+[Go's consumer policy](../../products/go/docs/measurement_corrections.md#consumer-ownership).
+
+| API | Contract |
+|---|---|
+| `apply_pm25_correction()` | Returns corrected PM2.5 from `PMData`, raw ambient `TempHumData`, and a `Pm25Correction`. |
+| `apply_temp_hum_corrections()` | Returns a `TempHumData` with temperature and humidity corrected and validated independently. |
+| `apply_measurement_corrections()` | Wraps the field-level functions for `MeasuresAGo`; copies the input and replaces only PM2.5, temperature, and humidity. |
+
+PM corrections use mass concentration or PM0.3 count as their calculation
+input. Mass concentrations are in µg/m³; `pm_03_pc` is in particles per 0.1 L.
+
+| PM Algorithm | Calculation |
+|---|---|
+| `None` | Preserve valid raw `pm_25`; ignore `use_epa2021`. |
+| `Epa2021` | Apply the piecewise EPA formula to raw `pm_25`, using raw ambient humidity. |
+| `CustomViaPm25Raw`, `FactoryCalibration` | Apply scale × raw `pm_25` + intercept; an exact raw zero remains zero. |
+| `CustomViaPm03Count`, `FactoryCalibrationViaPm03Count` | Apply scale × raw `pm_03_pc` + intercept at every valid count, including zero and counts below 100. |
+| `Pms5003Batch` | Calculate scale × raw `pm_03_pc` + intercept. Use that result below 31 µg/m³; at or above 31, use raw `pm_25`. |
+
+`FactoryCalibration` retains its raw-PM2.5 meaning and persisted enum value.
+`FactoryCalibrationViaPm03Count` selects the count-based calculation explicitly.
+The two input units require different coefficients. Existing PM algorithm IDs
+must not be renumbered.
+
+The linear and batch PM algorithms can apply EPA after their first calculation
+when `use_epa2021` is true. Finite negative PM results are floored at zero before
+EPA and again after it. EPA preserves zero and uses raw humidity, independently
+of humidity presentation correction. If humidity is unavailable, the entire
+EPA-enabled correction falls back to the original raw PM2.5, rather than the
+intermediate linear or batch result.
+
+Temperature and humidity each support `None` and `Custom`. Custom uses
+scale × raw + intercept, with temperature in Celsius and humidity in percent.
+Unit conversion and presentation rounding belong to the caller.
+
+Validate settings with `is_pm25_correction_valid()`,
+`is_linear_correction_valid()`, or `are_measurement_corrections_valid()` before
+accepting them. These helpers require known algorithms and finite scale and
+intercept values, including for inactive coefficients. The transforms also
+check their settings and inputs:
+
+- Every PM algorithm requires finite, valid raw `pm_25`. Count algorithms also
+  require finite, valid `pm_03_pc`. Missing counts produce `MeasuresInvalid::PM`,
+  even when a batch or humidity fallback could otherwise return raw PM2.5.
+  SPS30 leaves this count unavailable; see the
+  [sensor field mapping](../airgradient-sensors/README.md#sps30-particle-count-mapping).
+- Nonfinite intermediate or final PM results become `MeasuresInvalid::PM`
+  before clamping or fallback can turn them into valid readings.
+- Temperature and humidity use their own field validators. Invalid raw values,
+  invalid settings, nonfinite results, or results outside the field's range
+  produce that field's invalid sentinel. Humidity is not clamped into range.
+- A failure in one corrected field does not invalidate the other fields.
+  Unrelated fields in the `MeasuresAGo` wrapper remain unchanged.
 
 The `air_quality` namespace provides pure, hardware-independent helpers:
 
@@ -151,3 +205,9 @@ cover [air quality](tests/air_quality.tests.cpp),
 [periodic callbacks](tests/periodic_timer.tests.cpp), and
 [RTOS/retained uptime](tests/rtos.tests.cpp). Hardware-dependent utilities and
 actual FreeRTOS scheduling require firmware or hardware verification.
+
+Correction tests check numerical reference values, EPA and batch boundaries,
+count units, missing-input fallbacks, independent field validity, nonfinite
+coefficients and arithmetic overflow, raw-data preservation, and agreement
+between the field-level APIs and the `MeasuresAGo` wrapper. They verify the
+transforms, not the physical accuracy of supplied calibration coefficients.

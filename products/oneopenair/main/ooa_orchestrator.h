@@ -16,6 +16,7 @@
 #include "ui/ooa_ui_manager.h"
 
 struct SensorData;
+class Settings;
 
 class DisplayService;
 class LedService;
@@ -25,7 +26,6 @@ class TouchService;
 
 class Orchestrator {
 public:
-  // The referenced services must outlive the orchestrator.
   struct Services {
     SensorProducer &sensor_producer;
     TouchService &touch_service;
@@ -34,20 +34,28 @@ public:
     PeriodicTimer &watchdog;
   };
 
-  Orchestrator(RtosQueueHandle events, Services services) : _events(events), _svc(services) {}
+  // The services and settings must outlive the orchestrator.
+  Orchestrator(RtosQueueHandle events, Services services, const Settings &settings);
+  Orchestrator(const Orchestrator &) = delete;
+  Orchestrator &operator=(const Orchestrator &) = delete;
 
+  // Shown on the System view.
+  void set_device_info(const DeviceInfo &device);
   bool start();
   [[noreturn]] void run();
   bool process_next_event();
 
 private:
   void record_sensor_reading(const SensorData &reading);
-  void update_display();
+  void handle_sensor_data(const SensorData &data);
+  void handle_touch(const TouchEvent &touch);
+  void update_display(ui_model::Redraw redraw = ui_model::Redraw::None);
 
-  Measures _readings{};
+  Measures _raw_readings{};
   UIManager _ui_manager;
   RtosQueueHandle _events;
   Services _svc;
+  const Settings &_settings;
 };
 
 #endif // OOA_ORCHESTRATOR_H

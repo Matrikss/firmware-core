@@ -2,8 +2,8 @@
 
 Product-specific power management for AirGradient Go. Handles BMS status
 polling, battery monitoring, sleep cycle management, RTC state persistence,
-and shutdown. Called synchronously by the orchestrator and GoApp boot paths —
-no independent task.
+and shutdown. The orchestrator, [SensorLifecycle](sensor_lifecycle.md),
+and `GoApp` boot paths call this service synchronously.
 
 [Orchestrator](orchestrator.md) owns application shutdown and service teardown.
 [Hardware Initialization](hardware_init.md) owns boot composition and wake-path
@@ -344,21 +344,17 @@ hold then connects the SPS30 bus without interrupting a retained LOW level.
 
 ## PM Sensor Sleep
 
-PM power cycling is independent of MCU sleep eligibility. The SPS30 PM sensor
-can otherwise run for long periods between measurements, drawing 45–65 mA
-of continuous fan current. When the
-time remaining until the next scheduled measurement is at or above
-`pm_sleep_threshold_ms` (default 20 s), the
-orchestrator puts the SPS30 into its native **Sleep** mode (`0x1001`)
-between measurements, then isolates it from the I2C bus via
-`set_pm_power(false)`. This also applies with Wi-Fi off and Auto Lock off:
-the MCU remains available for interaction while PM sleeps between readings.
+PM sleep is independent of MCU sleep eligibility. The SPS30 fan draws
+45–65 mA while running. When the time to the next reading reaches or exceeds
+`pm_sleep_threshold_ms` (default 20 s), `SensorLifecycle` can request native
+**Sleep** mode (`0x1001`) for an idle SPS30. This saves power even when Go
+stays awake for interaction with Wi-Fi and Auto Lock off.
 
 ### Cycle
 
 ```mermaid
 stateDiagram-v2
-    Ready --> Sleeping: Sleep eligible after result
+    Ready --> Sleeping: Sleep eligible after result or hold ends
     Sleeping --> Asleep: PmSensorAsleep, isolate bus
     Asleep --> Preparing: Pre-wake or refresh, connect bus and prepare
     Preparing --> Ready: PmPrepared after wake and warmup
@@ -368,26 +364,22 @@ stateDiagram-v2
 The producer reports `PmPreparationStarted` before `pm_wake()` and schedules
 PM-only discard reads in its task loop during warmup (about 10 s by default).
 Gas-index sampling continues during this preparation. `PmPrepared` reports
-completion; the orchestrator waits for it before requesting a refresh
+completion. `SensorLifecycle` waits for it before requesting a refresh
 measurement. Startup still uses blocking warmup to condition the gas sensor
 before enabling the sampler. Preparation completion does not guarantee a valid
 reading; normal field validation still applies.
 
 ### Eligibility
 
-The orchestrator checks PM sleep eligibility at each decision point. After a result,
-the argument is the remaining time to the regular deadline, clamped to zero
-when overdue:
-
-```cpp
-should_sleep_pm_sensor(remaining_ms)
-```
-
-A manual refresh does not move that deadline. When the next scheduled reading
-is close, PM stays ready rather than sleeping and needing another warmup.
-Interval-policy checks use the configured interval when deciding whether PM
-should sleep. PM must be ready, with no measurement or refresh pending and no
-Peripheral Test active. PM operation state prevents duplicate sleep or preparation
+After a result, `SensorLifecycle::sleep_pm_if_idle()` passes the time remaining
+until the earlier regular or Tracking deadline to
+`PowerService::should_sleep_pm_sensor()`.
+Overdue readings have zero time remaining. A manual refresh leaves the deadline
+unchanged, so PM stays ready when the next scheduled reading is close.
+Interval edits also reevaluate the time to the earliest reading. PM must be
+ready, with no measurement or refresh pending, no Peripheral Test active, and
+no [BLE refresh hold](#ble-refresh-hold).
+PM operation state prevents duplicate sleep or preparation
 requests. A completed sleep stays in force until preparation is needed; MCU
 sleep eligibility alone does not wake PM.
 
@@ -396,6 +388,34 @@ preparation before reading. Sleep resumes after exit when no read is pending
 and the remaining time permits it. A sweep already running at exit retains PM
 until `SensorTestDone`. The saved measurement interval is unchanged. See
 [Hardware Test](hardware_test.md#peripheral-test).
+
+### BLE Refresh Hold
+
+On V1 and V2, `SensorLifecycle` holds PM awake for repeated app readings
+after an accepted Idle BLE refresh. Each accepted command restarts the
+hold, so warmup consumes part of its duration. The hold and PM sleep
+threshold are independent.
+
+| Symbol | Default | Purpose |
+|---|---|---|
+| `BLE_REFRESH_PM_HOLD_MS` | `30000` | Hold PM awake from the latest accepted BLE refresh |
+
+Measurement completion, scheduled readings, and physical shakes do not change
+the hold deadline. Rejected commands leave it untouched. While the hold is
+active, neither measurement completion nor interval changes put PM to sleep.
+The regular measurement and pre-wake deadlines remain in force.
+
+Expiry disarms the hold and checks normal PM sleep eligibility. A pending
+refresh or in-flight read can finish; a nearby scheduled deadline can also
+keep PM awake. The hold is therefore not a promise to stop the fan exactly
+30 seconds after every request.
+
+Disconnect, BLE teardown, leaving Idle, or pausing sensing for provisioning or
+OTA clears the hold and cancels the BLE request. Scheduled and physical-shake
+work retain their normal lifecycle. If cancellation leaves PM warming without
+work to serve, preparation completion rechecks sleep eligibility. See
+[BLE Refresh](orchestrator.md#ble-refresh) for orchestration and the
+[client reference](../go_ble_client.md#refresh-live-readings) for app behavior.
 
 ### Pre-Wake Scheduling
 
@@ -418,7 +438,7 @@ at the start of each [event-loop iteration](orchestrator.md#event-loop).
 |---|---|
 | **Unlock** | Display shows cached data; PM wakes at the next pre-wake timer |
 | **Interval shortened below threshold** | Prepare an asleep sensor; a sleeping sensor is prepared after `PmSensorAsleep` |
-| **Interval lengthened above threshold** | Request sleep when PM is ready, no read or refresh is pending, and Peripheral Test is inactive |
+| **Interval lengthened above threshold** | Request sleep when PM is ready, no read or refresh is pending, Peripheral Test is inactive, and no BLE refresh hold is active |
 | **Tracking transition** | Runtime reconciliation prepares PM and requests a measurement at the new cadence |
 | **Shake while PM asleep or preparing** | Prepare if asleep, then request the refresh after `PmPrepared` |
 | **Shake while PM sleep is in progress** | Wait for `PmSensorAsleep`, then prepare and measure |
@@ -440,9 +460,9 @@ stops the fan; the GPIO does not switch sensor power.
 - `set_pm_power(true)` — drives LOW (`PM_POWER_ON_LEVEL`) to connect the bus
 - `set_pm_power(false)` — drives HIGH (`PM_POWER_OFF_LEVEL`) to isolate the bus
 
-PM sleep/wake themselves are owned by the sensor producer:
-`request_pm_sleep()` sleeps the SPS30 and posts `PmSensorAsleep` (the
-orchestrator then isolates the bus); `request_prepare()` wakes + warms.
+`SensorProducer` executes the sleep and wake commands. After the worker posts
+`PmSensorAsleep`, `SensorLifecycle` isolates the bus through `PowerService`.
+For preparation it reconnects the bus before calling `request_prepare()`.
 
 `EN_OTG` is **not** touched by `set_pm_power`. It is armed once during
 `BQ25629Bms::init()` and the chip handles buck↔boost transitions
@@ -473,21 +493,21 @@ isolation rather than toggling the boost supply.
 
 ### PMID and Sensor Recovery
 
-Recovery has two distinct triggers in
-[`go_power.cpp`](../main/go_power.cpp):
+[`PowerService`](../main/go_power.cpp) handles both measured rail collapse
+and persistent invalid PM2.5 readings.
 
-- **Measured rail collapse:** `poll_bms()` calls `rekick_pmid_if_collapsed()`
+- For **measured rail collapse**, `poll_bms()` calls `rekick_pmid_if_collapsed()`
   only after successful status and telemetry reads. With battery operation
   (`None` or `OtgMode`) and valid PMID below `PMID_HEALTHY_MIN_MV` (4500 mV), it
   disables boost, waits `PMID_REKICK_OFF_MS` (15 ms), and re-enables it.
   `ensure_pmid_healthy()` reads fresh status/telemetry for the same check when
   the orchestrator observes a charging or power-source transition.
-- **Persistent invalid PM2.5:** the orchestrator checks failure duration on
-  each sensor result. After `PM_RECOVERY_TIMEOUT_MS` (30 s), it calls
-  `recover_pm_sensor()`: isolate the bus, disable boost for `PM_RECOVER_OFF_MS`
-  (50 ms), re-enable boost, wait `PM_RECOVER_SETTLE_MS` (100 ms), and reconnect
-  the bus. The orchestrator then requests PM preparation again. A valid PM2.5
-  result resets the failure timer.
+- For **persistent invalid PM2.5**, `SensorLifecycle::check_pm_recovery()`
+  checks the failure duration on each interactive result. After `PM_RECOVERY_TIMEOUT_MS`
+  (30 s), it calls `PowerService::recover_pm_sensor()`. Recovery isolates
+  the bus, disables boost for `PM_RECOVER_OFF_MS` (50 ms), re-enables boost,
+  waits `PM_RECOVER_SETTLE_MS` (100 ms), and reconnects the bus. The lifecycle
+  then requests PM preparation. A valid PM2.5 result resets the failure timer.
 
 The measured-rail path skips external input and unavailable readings. The
 persistent-sensor path requires a configured PM pin and charger, but has no
@@ -913,6 +933,8 @@ See [`fg_learning.md`](fg_learning.md) for the full factory boot path.
   short intervals, sensitive-services pauses, and Wi-Fi being disabled while BLE
   keeps the MCU awake. Independent PM sleep cases cover hourly measurements with
   Auto Lock off, refreshes, interval edits, and cold/warm handoff into MCU sleep.
+  BLE refresh cases cover the acceptance-based hold, renewal, expiry during a
+  read or warmup, uptime rollover, and cancellation with shared scheduled work.
 
 Use the [host-test workflow](../../../tests/README.md). Host tests verify policy
 and mocked driver calls; real rail levels, charge termination, GPIO holds,

@@ -12,6 +12,7 @@
 #include "ag_log.h"
 #include "board/ooa_board.h"
 #include "ooa_events.h"
+#include "ooa_settings.h"
 #include "ooa_orchestrator.h"
 #include "sensor/ooa_sensor_producer.h"
 
@@ -32,10 +33,16 @@ extern "C" void app_main() {
     return;
   }
 
+  static Settings settings(board.settings_store());
+  if (settings.load() == ConfigStoreResult::ERROR) {
+    AG_LOGW(TAG, "Using defaults for unreadable settings");
+  }
+
   static SensorProducer sensor_producer(events, board.sensors());
   Orchestrator::Services services{sensor_producer, board.touch_service(), board.led_service(),
                                   board.display_service(), board.watchdog_timer()};
-  Orchestrator orchestrator(events, services);
+  static Orchestrator orchestrator(events, services, settings);
+  orchestrator.set_device_info(board.device_info());
   if (!orchestrator.start()) {
     AG_LOGE(TAG, "Failed to start sensor producer task");
   }

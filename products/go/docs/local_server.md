@@ -29,7 +29,7 @@ incomplete.
 | `HttpServer` | `airgradient-http-server` (`hal/http_server.h`) | Shared port 80 listener used by provisioning and the local API |
 | `WifiManager` | `airgradient-wifi` (`services/wifi_manager.h`) | Wi-Fi connectivity and `_airgradient._tcp` mDNS lifecycle |
 | `GoSettings`, `ConfigStore` | product (`go_settings.h`) | Authoritative configuration, validation, and persistence |
-| `SensorProducer` | product (`go_sensor_producer.h`) | Asynchronous CO2 calibration execution |
+| [SensorLifecycle](sensor_lifecycle.md#diagnostics-and-calibration) | product (`sensor/go_sensor_lifecycle.h`) | Request asynchronous CO2 calibration from SensorProducer |
 | `retained_uptime` | `airgradient-common` (`retained_uptime.h`) | Completed-minute uptime for system information |
 | `RTOS` | `airgradient-common` (`rtos.h`) | Snapshot mutex, event queue, lifecycle timers, and retained clock abstraction |
 
@@ -129,19 +129,18 @@ objects from the same subset. Device behavior fields are:
 | `temperatureUnit` | `c`, `f` | Select product display temperature unit |
 | `altitudeUnit` | `m`, `ft` | Select product display altitude unit; raw GPS and stored route altitude remain in meters |
 | `pinnedChart` | `none`, `pm25`, `co2`, `temperature`, `humidity`, `tvoc`, `nox`, `pressure`, `altitude` | Select the Home chart; default `pm25` |
-| `idleInterval` | Integer 300 .. 3600 | Measurement interval in seconds while Idle; default 300 |
+| `idleInterval` | Integer 300 .. 3600 | Interval in seconds for Idle readings and measurement logging, default 300 |
 | `trackingInterval` | Integer 1 .. 3600 | Measurement interval in seconds while Recording or Paused; default 10 |
-| `logMeasurements` | Boolean | Saved raw Idle measurement logging preference; default `false` |
+| `logMeasurements` | Boolean | Saved raw measurement logging preference; default `false` |
 | `gpsMode` | `off`, `tracking` | Disable GPS or acquire during Recording and Paused |
 | `backLedIndicator` | `aqi`, `co2` | Select the back LED indicator; default `aqi` |
 | `backLedBrightness` | Integer 0 .. 3 | Set back LED brightness: off, dim, mid, or bright |
 | `touchLedIntensity` | Integer 0 .. 2 | V1 only: set touch LED intensity to off, dim, or bright |
 | `buzzerEnabled` | Boolean | Enable or disable buzzer playback |
 
-PUT `{"logMeasurements":true}` enables logging for scheduled Idle measurements.
-Recording and Paused suspend it without changing the saved value. Disabling it
-preserves existing files. This is the same preference as the device's Log
-Measurement setting and BLE `log_m`; HTTP exposes configuration only, with
+PUT `{"logMeasurements":true}` enables logging at `idleInterval`, including
+during Recording and Paused. Disabling it preserves existing files. The device
+menu and BLE `log_m` control the same setting. HTTP exposes configuration only, with
 downloads through [BLE History](../go_ble_client.md#8-history-characteristic).
 Non-boolean values return `400 invalid_value` with field `logMeasurements`.
 The normal configuration authority and asynchronous persistence rules apply.
@@ -240,7 +239,7 @@ fields, and tracking action routes are not provided.
 
 `POST /api/v1/actions/calibrate-co2` admits an action into the same four-entry
 FIFO and returns empty `200` once the request is queued. The orchestrator later
-calls `SensorProducer::request_co2_calibration()`. The HTTP response does not
+calls `SensorLifecycle::request_calibration()`. The HTTP response does not
 mean that calibration started or succeeded.
 
 The implemented action path has no shared busy coordinator across HTTP, BLE,

@@ -36,6 +36,11 @@ DIS_SERIAL_NUMBER_UUID = "00002a25-0000-1000-8000-00805f9b34fb"
 DIS_FIRMWARE_REVISION_UUID = "00002a26-0000-1000-8000-00805f9b34fb"
 DIS_MANUFACTURER_NAME_UUID = "00002a29-0000-1000-8000-00805f9b34fb"
 
+BATTERY_SERVICE_UUID = "0000180f-0000-1000-8000-00805f9b34fb"
+BATTERY_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+BATTERY_LEVEL_STATUS_UUID = "00002bed-0000-1000-8000-00805f9b34fb"
+CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+
 # ---------------------------------------------------------------------------
 # Expected characteristic properties
 # ---------------------------------------------------------------------------
@@ -53,7 +58,7 @@ EXPECTED_PROPERTIES: dict[str, set[str]] = {
 
 MEASURES_ALL_KEYS = {
     "t", "h", "pm1", "pm25", "pm10",
-    "co2", "tvoc", "nox", "pres",
+    "co2", "tvoc", "nox", "tvocr", "noxr", "pres",
     "lat", "lon", "alt", "fix", "sat",
     "ts",
 }
@@ -76,6 +81,8 @@ MEASURES_FIELD_TYPES: dict[str, tuple[type, ...]] = {
     "co2": (int,),
     "tvoc": (int,),
     "nox": (int,),
+    "tvocr": (int,),
+    "noxr": (int,),
     "pres": (float,),
     "lat": (float,),          # float64, cbor2 decodes as Python float
     "lon": (float,),
@@ -216,13 +223,15 @@ ERR_UNSUPPORTED = "unsupported"
 HISTORY_TAG_CBOR = 0x00
 HISTORY_TAG_BINARY = 0x01
 
-ROUTE_POINT_WIRE_SIZE = 56
+ROUTE_POINT_WIRE_SIZE = 60
+ROUTE_WIRE_VERSION = 2
 
 # struct format for RoutePointWire: little-endian
 # uint32 timestamp | float64 lat | float64 lon | float32 alt | uint8 fix |
 # float32 temp | float32 hum | float32 pm1 | float32 pm25 | float32 pm10 |
-# int16 co2 | int16 tvoc | int16 nox | float32 pressure | uint8 battery_pct
-_ROUTE_POINT_FMT = "<I d d f B f f f f f h h h f B"
+# int16 co2 | int16 tvoc | int16 nox | float32 pressure | uint8 battery_pct |
+# uint16 tvoc_raw | uint16 nox_raw (zero means unavailable for either raw field)
+_ROUTE_POINT_FMT = "<I d d f B f f f f f h h h f B H H"
 _ROUTE_POINT_STRUCT = struct.Struct(_ROUTE_POINT_FMT)
 
 assert _ROUTE_POINT_STRUCT.size == ROUTE_POINT_WIRE_SIZE, (
@@ -234,18 +243,19 @@ ROUTE_POINT_FIELDS = (
     "timestamp", "latitude", "longitude", "altitude", "gps_fix",
     "temperature", "humidity", "pm_01", "pm_25", "pm_10",
     "co2", "tvoc_index", "nox_index", "pressure", "battery_percentage",
+    "tvoc_raw", "nox_raw",
 )
 
 # History session list entry keys
 ROUTE_SESSIONS_PER_PAGE = 3
 SESSION_ENTRY_KEYS = {"id", "pts", "ts"}
-MEASUREMENT_LOG_ENTRY_KEYS = {"session", "count", "first_ts", "last_ts", "version"}
-MEASUREMENT_RECORD_WIRE_SIZE = 39
-MEASUREMENT_LOG_VERSION = 1
+MEASUREMENT_LOG_ENTRY_KEYS = {"session", "count", "first_ts", "last_ts"}
+MEASUREMENT_RECORD_WIRE_SIZE = 43
+MEASUREMENT_LOG_VERSION = 2
 MEASUREMENT_LOG_RECORD_LIMIT = 1024
 MAX_FILL_POINTS = 50
 MEASUREMENT_RECORD_FIELDS = ("timestamp", *ROUTE_POINT_FIELDS[5:])
-_MEASUREMENT_RECORD_STRUCT = struct.Struct("<q5f3hfB")
+_MEASUREMENT_RECORD_STRUCT = struct.Struct("<q5f3hfB2H")
 assert _MEASUREMENT_RECORD_STRUCT.size == MEASUREMENT_RECORD_WIRE_SIZE
 
 
@@ -399,7 +409,7 @@ def encode_measurement_delete(sequence: int) -> bytes:
 # ---------------------------------------------------------------------------
 
 def parse_history_notification(
-    data: bytes, *, kind: str | None = None, version: int = 1,
+    data: bytes, *, kind: str | None = None, ver: int = ROUTE_WIRE_VERSION,
 ) -> tuple[int, Any]:
     """Parse a History characteristic notification.
 
@@ -407,7 +417,7 @@ def parse_history_notification(
       - tag == HISTORY_TAG_CBOR:   payload is the decoded CBOR dict
       - tag == HISTORY_TAG_BINARY: payload is (point_index, [record_dicts])
 
-    Omit kind for routes; use kind="measurements", version=1 for measurement logs.
+    Omit kind for routes; use kind="measurements" for measurement logs. Only ver=2 is supported.
     """
     if len(data) < 1:
         raise ValueError("Empty history notification")
@@ -419,24 +429,24 @@ def parse_history_notification(
         return tag, cbor2.loads(body)
 
     if tag == HISTORY_TAG_BINARY:
-        return tag, _parse_binary_chunk(body, kind=kind, version=version)
+        return tag, _parse_binary_chunk(body, kind=kind, ver=ver)
 
     raise ValueError(f"Unknown history tag: 0x{tag:02x}")
 
 
 def _parse_binary_chunk(
-    body: bytes, *, kind: str | None = None, version: int = 1,
+    body: bytes, *, kind: str | None = None, ver: int = ROUTE_WIRE_VERSION,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Parse the body of a binary history notification (after the tag byte).
 
     Returns (first_point_index, [record_dicts]).
     """
-    if kind is None:
+    if kind is None and ver == ROUTE_WIRE_VERSION:
         layout, fields = _ROUTE_POINT_STRUCT, ROUTE_POINT_FIELDS
-    elif kind == "measurements" and version == MEASUREMENT_LOG_VERSION:
+    elif kind == "measurements" and ver == MEASUREMENT_LOG_VERSION:
         layout, fields = _MEASUREMENT_RECORD_STRUCT, MEASUREMENT_RECORD_FIELDS
     else:
-        raise ValueError(f"Unsupported history format: {kind=}, {version=}")
+        raise ValueError(f"Unsupported history format: {kind=}, {ver=}")
     if len(body) < 2:
         raise ValueError(f"Binary chunk too short for header: {len(body)} bytes")
     point_index = struct.unpack_from("<H", body, 0)[0]
@@ -448,7 +458,7 @@ def _parse_binary_chunk(
 
 
 def parse_route_point_wire(data: bytes, offset: int = 0) -> dict[str, Any]:
-    """Decode a single 56-byte RoutePointWire from *data* at *offset*.
+    """Decode a single 60-byte RoutePointWire from *data* at *offset*.
 
     Returns a dict keyed by ROUTE_POINT_FIELDS.
     """

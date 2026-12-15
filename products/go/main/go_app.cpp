@@ -44,7 +44,7 @@ inline esp_reset_reason_t esp_reset_reason() { return ESP_RST_UNKNOWN; }
 #include "go_orchestrator.h"
 #include "go_ota.h"
 #include "go_power.h"
-#include "go_sensor_producer.h"
+#include "sensor/go_sensor_producer.h"
 #include "go_runtime_policy.h"
 #include "go_settings.h"
 #include "go_storage.h"
@@ -592,9 +592,6 @@ GoApp::FastPathResult GoApp::execute_fast_path(const RtcAppState &state,
   MeasuresAGo ago{};
   Measures measures = sm.start_measures(1, SensorGroup::PM | SensorGroup::Other);
   measures.tvoc_nox = gas;
-  // Preserve Offline's raw-tick placeholders for display and stored index fields.
-  measures.tvoc_nox.tvoc_index = measures.tvoc_nox.tvoc_raw;
-  measures.tvoc_nox.nox_index = measures.tvoc_nox.nox_raw;
   ago = measures_to_ago(measures);
   AG_LOGI(TAG,
           "fast-path: temp=%.1f hum=%.1f pm25=%.1f co2=%d tvoc=%d nox=%d "
@@ -996,9 +993,12 @@ void GoApp::run_button_wake_path(const RtcAppState &state) {
 
 void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff handoff,
                             const char *boot_message) {
+  // Timer promotion already distinguishes a background wake from a Power press.
+  if (cause != WakeCause::Timer) {
+    handoff.initial_lock_state = LockState::Unlocked;
+  }
   if (cause == WakeCause::PowerOn && pending_tracking_start(_board.config_store())) {
     handoff.tracking_restart = true;
-    handoff.initial_lock_state = LockState::Unlocked;
     handoff.suppress_wake_press = true;
   }
 
@@ -1023,7 +1023,7 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
       if (handoff.display_snapshot != nullptr) {
         initial_values = build_wake_values(*handoff.display_snapshot, true, time(nullptr));
       } else {
-        initial_values = build_boot_splash_values();
+        initial_values = build_boot_splash_values(handoff.initial_lock_state);
         initial_values.info_text = splash_text;
         boot_splash_requested = true;
       }
@@ -1273,6 +1273,12 @@ DisplayValues build_fast_path_display(const MeasuresAGo &measures, const PowerSn
   if (corrected.tvoc_nox.is_nox_index_valid()) {
     v.home.readings.nox_index = corrected.tvoc_nox.nox_index;
   }
+  if (corrected.tvoc_nox.is_tvoc_raw_valid()) {
+    v.home.readings.tvoc_raw = corrected.tvoc_nox.tvoc_raw;
+  }
+  if (corrected.tvoc_nox.is_nox_raw_valid()) {
+    v.home.readings.nox_raw = corrected.tvoc_nox.nox_raw;
+  }
   if (corrected.pressure.is_pressure_valid()) {
     v.home.readings.pressure_hpa = corrected.pressure.pressure;
   }
@@ -1302,11 +1308,11 @@ DisplayValues build_fast_path_display(const MeasuresAGo &measures, const PowerSn
   return v;
 }
 
-DisplayValues build_boot_splash_values() {
+DisplayValues build_boot_splash_values(LockState lock_state) {
   DisplayValues v{};
   v.screen = Screen::Info;
   v.info_text = BOOT_SPLASH_TEXT;
-  v.header.locked = true; // Info hides the status bar; kept for semantic correctness.
+  v.header.locked = lock_state == LockState::Locked;
   v.home.display_off = false;
   return v;
 }
@@ -1322,6 +1328,8 @@ DisplayValues build_wake_values(const RtcDisplaySnapshot &snapshot, bool snapsho
     v.home.readings.humidity_pct = snapshot.humidity_pct;
     v.home.readings.tvoc_index = snapshot.tvoc_index;
     v.home.readings.nox_index = snapshot.nox_index;
+    v.home.readings.tvoc_raw = snapshot.tvoc_raw;
+    v.home.readings.nox_raw = snapshot.nox_raw;
     v.home.readings.pressure_hpa = snapshot.pressure_hpa;
     v.home.readings.altitude_m = snapshot.altitude_m;
     v.header.battery.pct = snapshot.battery_pct;

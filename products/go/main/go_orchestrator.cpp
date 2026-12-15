@@ -216,16 +216,6 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
   _behavior = Behavior::Idle;
   _gps_enabled = _settings.gps_mode != GpsMode::AlwaysOff;
 
-  if (cause == WakeCause::PowerOn) {
-    _svc.storage_service.finish_measurements();
-  } else if (_settings.log_measurements) {
-    const auto retained = load_rtc_app_state();
-    const uint32_t sequence = retained.measurement_log_sequence;
-    if (sequence != 0 && !_svc.storage_service.resume_measurements(sequence)) {
-      AG_LOGE(TAG, "measurement log resume failed");
-    }
-  }
-
   // Interactive startup allows a fresh Wi-Fi window regardless of wake cause.
   _wifi_fallback = false;
   _wifi_setup_pending = cause == WakeCause::PowerOn && !handoff.tracking_restart &&
@@ -233,7 +223,8 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
 
   // --- Apply initial lock state ---
   if (handoff.initial_lock_state == LockState::Unlocked) {
-    if (handoff.tracking_restart) {
+    if (cause == WakeCause::PowerOn) {
+      // The boot splash and tracking restart frame do not show an unlock snackbar.
       _lock_state = LockState::Unlocked;
       _last_input_ms = static_cast<uint32_t>(RTOS::get_time_ms());
     } else if (handoff.display_painted) {
@@ -275,6 +266,8 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
     _corrected_measures.temp_hum_a.humidity = handoff.display_snapshot->humidity_pct;
     _corrected_measures.tvoc_nox.tvoc_index = handoff.display_snapshot->tvoc_index;
     _corrected_measures.tvoc_nox.nox_index = handoff.display_snapshot->nox_index;
+    _corrected_measures.tvoc_nox.tvoc_raw = handoff.display_snapshot->tvoc_raw;
+    _corrected_measures.tvoc_nox.nox_raw = handoff.display_snapshot->nox_raw;
     _corrected_measures.pressure.pressure = handoff.display_snapshot->pressure_hpa;
     _corrected_measures.pressure.altitude = handoff.display_snapshot->altitude_m;
   }
@@ -284,10 +277,22 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
     _first_measurement_done = true;
   }
 
+  TrackingStartSnapshot snapshot{};
+  const bool restart_snapshot =
+      handoff.tracking_restart && pending_tracking_snapshot(_config_store, snapshot);
+  if (cause == WakeCause::PowerOn && !restart_snapshot) {
+    _svc.storage_service.finish_measurements();
+  } else if (_settings.log_measurements) {
+    const uint32_t sequence = restart_snapshot ? snapshot.measurement_log_sequence
+                                               : load_rtc_app_state().measurement_log_sequence;
+    if (sequence != 0 && !_svc.storage_service.resume_measurements(sequence)) {
+      AG_LOGE(TAG, "measurement log resume failed");
+    }
+  }
+
   if (handoff.tracking_restart) {
     // Consume intent before starting: ordinary reboots must never resume a session.
-    TrackingStartSnapshot snapshot{};
-    if (pending_tracking_snapshot(_config_store, snapshot)) {
+    if (restart_snapshot) {
       // Saved presentation values are not fresh sensor data.
       _corrected_measures.co2.co2 = snapshot.co2_ppm;
       _corrected_measures.pm_a.pm_25 = snapshot.pm25_ugm3;
@@ -329,7 +334,9 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
 
   if (!handoff.measurement_completed) {
     // Boot warmup runs before the producer consumes this notification.
-    start_measurement(MeasurementOrigin::Scheduled);
+    _sensors.start_schedule(sensor_policy(), snapshot.log_remaining_ms);
+  } else {
+    _sensors.rebase(handoff.measurement_started_ms);
   }
 
   _latest_power =
@@ -341,7 +348,6 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
   }
 
   uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
-  _last_measurement_ms = handoff.measurement_completed ? handoff.measurement_started_ms : now;
   _last_bms_poll_ms = now;
   _last_bms_status_poll_ms = now;
   _last_ext_wdt_ms = now;
@@ -465,22 +471,9 @@ uint32_t Orchestrator::compute_queue_timeout_ms() const {
   };
 
   next = std::min(next, _tracking.time_until_expiry_ms());
+  next = std::min(next, _sensors.next_timeout_ms(now, sensor_policy()));
 
-  // Sensor measurement + BMS deadlines are paused while sensitive services
-  // are paused (Provisioning / ProvisioningConfirm).  Their _last_*_ms
-  // values stay frozen and are rebased to "now" on resume so the next
-  // deadline lands a full interval into the future, not back-to-back to
-  // catch up on missed cycles.
-  uint32_t interval_ms =
-      static_cast<uint32_t>(_settings.active_measure_interval_seconds(_tracking.state())) * 1000;
   if (!_provisioning_sensitive_services_paused) {
-    // Sensor timer deadline
-    if (!_measurement_pending && _pm_state == PmState::Ready) {
-      uint32_t deadline = _last_measurement_ms + interval_ms;
-      uint32_t remaining = until(deadline);
-      next = std::min(next, remaining);
-    }
-
     // BMS full-telemetry deadline
     uint32_t bms_remaining = until((_last_bms_poll_ms + BMS_POLL_INTERVAL_MS));
     next = std::min(next, bms_remaining);
@@ -495,15 +488,6 @@ uint32_t Orchestrator::compute_queue_timeout_ms() const {
     uint32_t inact_interval = static_cast<uint32_t>(_settings.auto_lock_seconds) * 1000;
     uint32_t inact_remaining = until((_last_input_ms + inact_interval));
     next = std::min(next, inact_remaining);
-  }
-
-  // While the MCU is awake, an asleep PM sensor keeps its preparation deadline
-  // even when policy permits MCU sleep. Deep sleep hands preparation to boot.
-  if (_pm_state == PmState::Asleep && !_provisioning_sensitive_services_paused) {
-    uint32_t measure_deadline = _last_measurement_ms + interval_ms;
-    uint32_t prepare_deadline = measure_deadline - CONFIG_SENSOR_WARMUP_DURATION_MS;
-    uint32_t pm_remaining = until(prepare_deadline);
-    next = std::min(next, pm_remaining);
   }
 
   // Snackbar refresh deadline — moot during a setup session because
@@ -582,10 +566,10 @@ uint32_t Orchestrator::compute_queue_timeout_ms() const {
 bool Orchestrator::ble_idle_timeout_allowed() const {
   return _svc.ble_service.is_initialized() && _svc.ble_service.is_connected() &&
          _lock_state == LockState::Locked && !_tracking.active() &&
-         !_svc.ble_service.export_active() && !_co2_calibration_pending && !_setup_session_active &&
-         !_svc.wifi.is_provisioning() && !_svc.ota.is_ble_active() && !_ota_committed &&
-         !_shutting_down && !_manufacturing_mode && !_provisioning_sensitive_services_paused &&
-         _connectivity == ConnectivityState::Ble;
+         !_svc.ble_service.export_active() && !_sensors.calibration_pending() &&
+         !_setup_session_active && !_svc.wifi.is_provisioning() && !_svc.ota.is_ble_active() &&
+         !_ota_committed && !_shutting_down && !_manufacturing_mode &&
+         !_provisioning_sensitive_services_paused && _connectivity == ConnectivityState::Ble;
 }
 
 void Orchestrator::reset_ble_idle_timer() {
@@ -624,32 +608,9 @@ void Orchestrator::check_ble_idle_timeout() {
 void Orchestrator::check_timers() {
   uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
 
-  uint32_t interval =
-      static_cast<uint32_t>(_settings.active_measure_interval_seconds(_tracking.state())) * 1000;
+  _sensors.check_timers(now, sensor_policy());
 
-  // The following timers are all skipped while sensitive services are
-  // paused (Provisioning / ProvisioningConfirm).  Skipping the firing
-  // branch — and not the read of _last_*_ms — means the deadline
-  // effectively freezes; rebase_periodic_clocks() rolls _last_*_ms
-  // forward on session leave so we don't fire back-to-back catch-up.
   if (!_provisioning_sensitive_services_paused) {
-    // --- PM pre-wake timer (fires warmup_duration before next measurement) ---
-    if (_pm_state == PmState::Asleep) {
-      uint32_t measure_deadline = _last_measurement_ms + interval;
-      uint32_t prepare_deadline = measure_deadline - CONFIG_SENSOR_WARMUP_DURATION_MS;
-      if ((now - prepare_deadline) < MAX_REASONABLE_TIMEOUT_MS) {
-        AG_LOGI(TAG, "PM pre-wake: powering on and requesting prepare");
-        prepare_pm();
-      }
-    }
-
-    // --- Sensor timer (single) ---
-    if ((now - _last_measurement_ms) >= interval && !_measurement_pending &&
-        _pm_state == PmState::Ready) {
-      start_measurement(MeasurementOrigin::Scheduled);
-      _last_measurement_ms = now;
-    }
-
     // --- BMS full telemetry timer ---
     if ((now - _last_bms_poll_ms) >= BMS_POLL_INTERVAL_MS) {
       on_bms_timer();
@@ -762,6 +723,10 @@ void Orchestrator::on_bms_timer() {
     return; // system is shutting down — skip further processing
   }
 
+  if (_svc.ble_service.is_initialized()) {
+    _svc.ble_service.update_battery(_latest_power);
+  }
+
   if (was_charging != is_bms_charging(_latest_power.charging_status) ||
       previous_power_source != _latest_power.charger_status.power_source) {
     // Full polling already checks PMID health. Publish the edge before a later
@@ -781,6 +746,9 @@ void Orchestrator::on_bms_status_timer() {
     const BmsPowerSource previous_power_source = _latest_power.charger_status.power_source;
     _latest_power.charging_status = status.charging_state;
     _latest_power.charger_status = status;
+    if (_svc.ble_service.is_initialized()) {
+      _svc.ble_service.update_battery(_latest_power);
+    }
     bool now_charging = is_bms_charging(status.charging_state);
     if (was_charging != now_charging || previous_power_source != status.power_source) {
       AG_LOGI(
@@ -815,26 +783,27 @@ void Orchestrator::on_inactivity_timeout() {
 }
 
 void Orchestrator::reschedule_sensor_timer(const GoSettings &previous_settings) {
-  if (previous_settings.active_measure_interval_seconds(_tracking.state()) ==
-      _settings.active_measure_interval_seconds(_tracking.state())) {
+  bool reschedule_regular =
+      previous_settings.idle_interval_seconds != _settings.idle_interval_seconds;
+  bool reschedule_tracking = false;
+
+  if (_tracking.active()) {
+    reschedule_tracking =
+        previous_settings.tracking_interval_seconds != _settings.tracking_interval_seconds;
+
+    // During Tracking, only measurement logging needs the regular timer.
+    if (previous_settings.log_measurements != _settings.log_measurements) {
+      reschedule_regular = true;
+    } else if (!_settings.log_measurements) {
+      reschedule_regular = false;
+    }
+  }
+
+  if (!reschedule_regular && !reschedule_tracking) {
     return;
   }
-  _last_measurement_ms = static_cast<uint32_t>(RTOS::get_time_ms());
-
-  // Reconcile PM state with the new interval.
-  uint32_t new_interval_ms =
-      static_cast<uint32_t>(_settings.active_measure_interval_seconds(_tracking.state())) * 1000;
-  if (_svc.power_service.should_sleep_pm_sensor(new_interval_ms)) {
-    if (!_measurement_pending && !_refresh_pending && !_periph.active &&
-        _pm_state == PmState::Ready) {
-      _svc.sensor_producer.request_pm_sleep();
-      _pm_state = PmState::Sleeping;
-    }
-  } else {
-    // Back to always-on: connect now, then wake + warm the (possibly asleep) sensor.
-    prepare_pm();
-  }
-  try_refresh();
+  _sensors.interval_changed(sensor_policy(), reschedule_regular, reschedule_tracking);
+  show_refresh_progress();
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,8 +980,7 @@ void Orchestrator::handle_cloud_action_requests(const FetchConfigEventPayload &p
   }
 
   if (payload.co2_calibration_requested) {
-    _co2_calibration_pending = true;
-    _svc.sensor_producer.request_co2_calibration();
+    _sensors.request_calibration();
   }
   if (payload.led_test_requested) {
     run_led_test();
@@ -1035,8 +1003,7 @@ void Orchestrator::on_local_api_request(uint32_t event_epoch) {
   case LocalApiRequestKind::Action:
     switch (request.action) {
     case ActionId::CalibrateCo2:
-      _co2_calibration_pending = true;
-      _svc.sensor_producer.request_co2_calibration();
+      _sensors.request_calibration();
       break;
     case ActionId::TestLeds:
       run_led_test();
@@ -1194,11 +1161,12 @@ void Orchestrator::update_back_led_indicator() {
 }
 
 void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin origin) {
-  _measurement_pending = false;
-  const bool refreshed = _refresh_pending;
-  clear_refresh();
+  const auto completed = _sensors.measurement_done();
+  if (completed.shake) {
+    clear_refresh_message();
+  }
 
-  // Always overwrite all fields — single interval, no group-based gating.
+  // All acquisitions update the live readings.
   _raw_measures.pm_a = data.pm_a;
   _raw_measures.co2 = data.co2;
   _raw_measures.temp_hum_a = data.temp_hum_a;
@@ -1230,22 +1198,7 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
     update_back_led_indicator();
   }
 
-  // PM sensor recovery: after persistent PM failure, power-cycle the
-  // SPS30 via boost kill then re-trigger measurement.
-  if (_raw_measures.pm_a.is_pm_25_valid()) {
-    _pm_first_fail_ms = 0;
-  } else if (_first_measurement_done) {
-    const uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
-    if (_pm_first_fail_ms == 0) {
-      _pm_first_fail_ms = now ? now : 1; // avoid 0 sentinel collision
-    } else if ((now - _pm_first_fail_ms) >= PM_RECOVERY_TIMEOUT_MS) {
-      _pm_first_fail_ms = 0;
-      AG_LOGW(TAG, "PM invalid for %" PRIu32 " ms -> power-cycle recovery", PM_RECOVERY_TIMEOUT_MS);
-      _svc.power_service.recover_pm_sensor();
-      _pm_state = PmState::Asleep;
-      prepare_pm();
-    }
-  }
+  _sensors.check_pm_recovery(_raw_measures.pm_a.is_pm_25_valid());
 
   // Onboarded devices keep the splash until readings arrive. Fresh devices
   // already left it for the guide in init(). Wi-Fi setup owns its Info -> Home
@@ -1263,17 +1216,24 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
   _svc.cloud.update_measures_snapshot(_raw_measures);
 
   if (origin == MeasurementOrigin::Scheduled) {
+    // Capture both clocks before a log sync or rotation can delay the route point.
+    const bool write_log = completed.log && _settings.log_measurements;
+    const time_t log_time_s = write_log ? time(nullptr) : 0;
+    const uint64_t route_time_ms = completed.route ? RTOS::get_retained_time_ms() : 0;
+
     _svc.storage_service.cache_measurement(_raw_measures);
-    if (_settings.log_measurements && _tracking.state() == TrackingState::Idle) {
+    if (write_log) {
       MeasurementLogRecord record{};
-      record.timestamp = time(nullptr);
+      record.timestamp = log_time_s;
       record.sensors = _raw_measures;
       record.battery_percentage = _latest_power.battery_percentage;
       if (!_svc.storage_service.append_measurement(record)) {
         AG_LOGE(TAG, "measurement log append failed");
       }
     }
-    _tracking.record(_raw_measures, _latest_gps, _latest_power.battery_percentage);
+    if (completed.route) {
+      _tracking.record(_raw_measures, _latest_gps, _latest_power.battery_percentage, route_time_ms);
+    }
   }
 
   // Update BLE measures characteristic (always for READ; notifies when connected)
@@ -1282,9 +1242,9 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
   _svc.ble_service.notify_measures(_raw_measures, _latest_gps, time(nullptr));
 
   try_start_peripheral_sensor_test();
-  sleep_pm_if_idle();
+  _sensors.sleep_pm_if_idle(sensor_policy());
 
-  if (refreshed) {
+  if (completed.shake) {
     AG_LOGI(TAG, "refresh complete");
     update_refresh_display();
   } else {
@@ -1292,25 +1252,8 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
   }
 }
 
-void Orchestrator::sleep_pm_if_idle() {
-  if (_periph.active || _measurement_pending || _refresh_pending) {
-    return;
-  }
-
-  // The producer sleeps PM before PmSensorAsleep lets us isolate the bus.
-  uint32_t interval_ms =
-      static_cast<uint32_t>(_settings.active_measure_interval_seconds(_tracking.state())) * 1000;
-  const uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
-  const int32_t until_regular = static_cast<int32_t>(_last_measurement_ms + interval_ms - now);
-  const uint32_t remaining_ms = until_regular > 0 ? static_cast<uint32_t>(until_regular) : 0;
-  if (_pm_state == PmState::Ready && _svc.power_service.should_sleep_pm_sensor(remaining_ms)) {
-    _svc.sensor_producer.request_pm_sleep();
-    _pm_state = PmState::Sleeping;
-  }
-}
-
 void Orchestrator::on_co2_calibration_done(Co2CalibrationResult result) {
-  _co2_calibration_pending = false;
+  _sensors.calibration_done();
   reset_ble_idle_timer();
   switch (result) {
   case Co2CalibrationResult::Success:
@@ -1395,53 +1338,44 @@ void Orchestrator::on_shake_detected(uint32_t detected_ms) {
   const uint32_t now_ms = static_cast<uint32_t>(RTOS::get_time_ms());
   // Unsigned subtraction keeps event age correct across uptime wraparound.
   const uint32_t age_ms = now_ms - detected_ms;
-  if (age_ms > MAX_SHAKE_EVENT_AGE_MS || _refresh_pending) {
+  if (age_ms > MAX_SHAKE_EVENT_AGE_MS || _sensors.shake_pending()) {
     return;
   }
   if (!_provisioning_sensitive_services_paused && !_ota_committed && !_periph.active &&
       _svc.ui_manager.current_screen() != Screen::AccelTest) {
     AG_LOGI(TAG, "shake accepted; buzzer=%s", _settings.buzzer_enabled ? "on" : "off");
-    _refresh_pending = true;
+    _sensors.request_shake();
     _svc.buzzer_service.acknowledge_refresh();
     try_refresh();
     update_refresh_display();
   }
 }
 
-void Orchestrator::prepare_pm() {
-  if (_pm_state != PmState::Asleep) {
-    return;
-  }
-  _svc.power_service.set_pm_power(true);
-  _pm_state = PmState::Preparing;
-  _svc.sensor_producer.request_prepare();
-}
-
-void Orchestrator::start_measurement(MeasurementOrigin origin) {
-  AG_LOGI(TAG, "measurement requested: %s",
-          origin == MeasurementOrigin::Refresh ? "refresh" : "scheduled");
-  _measurement_pending = true;
-  _svc.sensor_producer.request_measurement(1, SensorGroup::All, origin);
+SensorLifecycle::Policy Orchestrator::sensor_policy() const {
+  return {.idle_interval_ms = static_cast<uint32_t>(_settings.idle_interval_seconds) * 1000,
+          .peripheral_test = _periph.active,
+          .paused = _provisioning_sensitive_services_paused,
+          .tracking_interval_ms =
+              _tracking.active() ? static_cast<uint32_t>(_settings.tracking_interval_seconds) * 1000
+                                 : 0,
+          .log_measurements = _settings.log_measurements,
+          .recording = _tracking.state() == TrackingState::Recording};
 }
 
 void Orchestrator::try_refresh() {
-  if (!_refresh_pending) {
+  _sensors.try_refresh(sensor_policy());
+  show_refresh_progress();
+}
+
+void Orchestrator::show_refresh_progress() {
+  if (!_sensors.shake_pending()) {
     return;
   }
-  // Wait for an outstanding read. Normal measurements satisfy the refresh;
-  // a peripheral sweep leaves it pending until on_sensor_test_done().
-  if (!_measurement_pending) {
-    if (_pm_state == PmState::Ready) {
-      start_measurement(MeasurementOrigin::Refresh);
-    } else {
-      prepare_pm(); // Preparing/Sleeping wait for the producer's completion event.
-    }
-  }
-
+  const auto progress = _sensors.refresh_progress();
   const char *text = "Waiting...";
-  if (_pm_state == PmState::Preparing) {
+  if (progress == SensorLifecycle::Progress::Preparing) {
     text = "Preparing...";
-  } else if (_measurement_pending) {
+  } else if (progress == SensorLifecycle::Progress::Measuring) {
     text = "Measuring...";
   }
   _svc.ui_manager.show_snackbar(text, /*persistent=*/true);
@@ -1452,34 +1386,43 @@ void Orchestrator::on_pm_event(EventType type) {
   if (_provisioning_sensitive_services_paused) {
     return;
   }
-  if (type == EventType::PmPreparationStarted) {
-    _pm_state = PmState::Preparing;
-  } else if (type == EventType::PmPrepared) {
-    _pm_state = PmState::Ready;
-  } else {
-    _pm_state = PmState::Asleep;
-    _svc.power_service.set_pm_power(false);
-    const uint32_t interval =
-        static_cast<uint32_t>(_settings.active_measure_interval_seconds(_tracking.state())) * 1000;
-    if (_periph.active || !_svc.power_service.should_sleep_pm_sensor(interval)) {
-      prepare_pm();
-    }
-  }
-  try_refresh();
+  _sensors.on_pm_event(type, sensor_policy());
+  show_refresh_progress();
   try_start_peripheral_sensor_test();
-  if (_refresh_pending) {
+  if (_sensors.shake_pending()) {
     update_refresh_display();
   }
 }
 
 void Orchestrator::clear_refresh() {
-  if (!_refresh_pending) {
-    return;
+  if (_sensors.clear_shake()) {
+    clear_refresh_message();
   }
-  _refresh_pending = false;
+}
+
+void Orchestrator::clear_refresh_message() {
   if (_svc.ui_manager.snackbar_persistent()) {
     _svc.ui_manager.show_snackbar(nullptr, /*persistent=*/true);
   }
+}
+
+bool Orchestrator::request_ble_refresh() {
+  if (_tracking.active()) {
+    _svc.ble_service.notify_command_result(BleCommand::Refresh, false,
+                                           BLE_VAL_ERR_ALREADY_TRACKING);
+    return false;
+  }
+  if (_sensors.ble_refresh_busy() || _periph.active || _provisioning_sensitive_services_paused ||
+      _svc.wifi.is_provisioning() || _svc.ota.is_ble_active() || _ota_committed || _shutting_down ||
+      _svc.ui_manager.current_screen() == Screen::AccelTest) {
+    _svc.ble_service.notify_command_result(BleCommand::Refresh, false, BLE_VAL_ERR_BUSY);
+    return false;
+  }
+
+  _sensors.request_ble_refresh();
+  _svc.ble_service.notify_command_result(BleCommand::Refresh, true);
+  try_refresh();
+  return true;
 }
 
 void Orchestrator::update_refresh_display() {
@@ -1625,8 +1568,7 @@ void Orchestrator::on_input(const InputEventData &input) {
     clear_data();
     break;
   case UIAction::CalibrateCo2:
-    _co2_calibration_pending = true;
-    _svc.sensor_producer.request_co2_calibration();
+    _sensors.request_calibration();
     _svc.ui_manager.show_snackbar("Calibrating CO2...");
     break;
   case UIAction::SaveTag:
@@ -1751,7 +1693,9 @@ void Orchestrator::lock(bool automatic) {
     }
   }
   reconcile_connectivity();
-  _svc.ui_manager.reset_to_home();
+  if (!_boot_splash_active || _svc.ui_manager.current_screen() != Screen::Info) {
+    _svc.ui_manager.reset_to_home();
+  }
   update_display(/*wait=*/true);
 }
 
@@ -1794,6 +1738,9 @@ bool Orchestrator::restart_for_tracking_if_needed(uint16_t duration_minutes) {
       .pressure_hpa = _corrected_measures.pressure.pressure,
       .altitude_m = _corrected_measures.pressure.altitude,
       .duration_minutes = duration_minutes,
+      .measurement_log_sequence = _svc.storage_service.current_measurement_log(),
+      .log_remaining_ms =
+          _sensors.log_remaining_ms(static_cast<uint32_t>(RTOS::get_time_ms()), sensor_policy()),
   };
   if (!_svc.storage_service.close_measurements()) {
     AG_LOGE(TAG, "measurement log tracking-start sync failed");
@@ -1817,9 +1764,6 @@ bool Orchestrator::restart_for_tracking_if_needed(uint16_t duration_minutes) {
 }
 
 bool Orchestrator::begin_tracking_session(uint16_t duration_minutes) {
-  if (!_svc.storage_service.close_measurements()) {
-    AG_LOGE(TAG, "measurement log tracking-start sync failed");
-  }
   if (!_tracking.start(duration_minutes)) {
     _svc.ui_manager.show_snackbar("Storage error — can't track");
     update_display();
@@ -1834,6 +1778,7 @@ bool Orchestrator::begin_tracking_session(uint16_t duration_minutes) {
   }
   _svc.ble_service.set_tracking_stop_reason(TrackingStopReason::None);
   _behavior = Behavior::Tracking;
+  _sensors.clear_ble_refresh();
   char msg[48];
   (void)snprintf(msg, sizeof(msg), "Tracking start = %05" PRIu32, _tracking.id());
   _svc.ui_manager.show_snackbar(msg);
@@ -1895,6 +1840,7 @@ bool Orchestrator::pause_tracking() {
   if (previous == _tracking.state()) {
     return saved;
   }
+  _sensors.cancel_pending_route();
   _svc.ui_manager.show_snackbar(saved ? "Tracking paused" : "Paused - storage sync failed");
   update_display(/*wait=*/true);
   // Keep the legacy active-session fields while notifying the new state.
@@ -1933,7 +1879,6 @@ void Orchestrator::stop_tracking(TrackingStopReason reason) {
   _svc.ble_service.set_tracking_stop_reason(reason);
   const bool was_gps_active = is_gps_active();
   const uint32_t ended_session_id = _tracking.id();
-  _svc.storage_service.finish_measurements();
   _tracking.stop();
   _behavior = Behavior::Idle;
   reconcile_runtime(true);
@@ -2040,7 +1985,7 @@ void Orchestrator::start_peripheral_test() {
   _periph = PeripheralTestState{};
   _periph.active = true;
   _periph.step = PeripheralTestState::Step::BackLed;
-  prepare_pm();
+  _sensors.prepare_pm();
   drive_peripheral_actuator();
 }
 
@@ -2116,24 +2061,20 @@ void Orchestrator::peripheral_step_result(bool pass) {
 }
 
 void Orchestrator::try_start_peripheral_sensor_test() {
-  if (!_periph.active || _periph.step != PeripheralTestState::Step::WaitingForSensors ||
-      _pm_state != PmState::Ready || _measurement_pending) {
-    return;
+  if (_periph.active && _periph.step == PeripheralTestState::Step::WaitingForSensors &&
+      _sensors.try_start_test()) {
+    _periph.step = PeripheralTestState::Step::Testing;
   }
-
-  _periph.step = PeripheralTestState::Step::Testing;
-  _measurement_pending = true;
-  _svc.sensor_producer.request_self_test();
 }
 
 void Orchestrator::on_sensor_test_done(const SensorTestResults &results) {
-  _measurement_pending = false;
+  _sensors.test_done();
 
   // Only meaningful while the flow is waiting on the AQ sweep.
   if (!_periph.active || _periph.step != PeripheralTestState::Step::Testing) {
     try_start_peripheral_sensor_test();
     try_refresh();
-    sleep_pm_if_idle();
+    _sensors.sleep_pm_if_idle(sensor_policy());
     return;
   }
 
@@ -2178,7 +2119,7 @@ void Orchestrator::finish_peripheral_test() {
   AG_LOGI(TAG, "peripheral test: finish, restoring hardware");
   _periph.active = false;
   try_refresh();
-  sleep_pm_if_idle();
+  _sensors.sleep_pm_if_idle(sensor_policy());
 
   // Restore LED/buzzer to persisted settings and the selected indicator.
   _svc.led_service.touch_set_all(false); // clear any steady touch LEDs
@@ -2412,14 +2353,7 @@ void Orchestrator::apply_settings_runtime_delta(const GoSettings &previous_setti
     _svc.cloud.set_config_fetch_enabled(_settings.configuration_control !=
                                         ConfigurationControl::Local);
   }
-  if (previous_settings.co2_abc_days != _settings.co2_abc_days) {
-    _svc.sensor_producer.request_co2_abc_period(_settings.co2_abc_days);
-  }
-  if (previous_settings.tvoc_learning_offset != _settings.tvoc_learning_offset ||
-      previous_settings.nox_learning_offset != _settings.nox_learning_offset) {
-    _svc.sensor_producer.request_tvoc_nox_learning_offsets(_settings.tvoc_learning_offset,
-                                                           _settings.nox_learning_offset);
-  }
+  _sensors.apply_sensor_settings(previous_settings, _settings);
 
   if (previous_settings.log_measurements != _settings.log_measurements) {
     if (!_svc.storage_service.finish_measurements()) {
@@ -2525,6 +2459,7 @@ void Orchestrator::save_tag(uint8_t tag_index, const char *tag_label) {
 void Orchestrator::shutdown(ShipModeRequest reason) {
   AG_LOGI(TAG, "shutdown (reason=%d)", static_cast<int>(reason));
   _shutting_down = true;
+  _sensors.clear_ble_refresh();
   _svc.accel_service.stop();
 
   // Manufacturing units retain corrections but clear all other settings and
@@ -2567,12 +2502,12 @@ void Orchestrator::shutdown(ShipModeRequest reason) {
   }
   _svc.storage_service.backup_cache();
 
-  if (!_svc.storage_service.close_measurements()) {
+  if (!_svc.storage_service.finish_measurements()) {
     AG_LOGE(TAG, "measurement log shutdown sync failed");
   }
 
   // 3. Disable peripherals to reduce power draw before final shutdown.
-  _svc.power_service.set_pm_power(false);
+  _sensors.isolate_pm_bus();
   _svc.gps_service.stop();
   if (_settings.back_led_brightness != LedBrightness::Off) {
     _svc.led_service.back_off();
@@ -2610,6 +2545,7 @@ void Orchestrator::on_ble_connected() {
   _svc.ui_manager.dismiss_pairing_passkey();
 
   // Seed characteristics for the new client (Read is authoritative on connect).
+  _svc.ble_service.update_battery(_latest_power);
   _svc.ble_service.notify_measures(_raw_measures, _latest_gps, time(nullptr));
   _svc.ble_service.update_status(_latest_power, _latest_gps, _tracking.id(), _tracking.state(),
                                  _tracking.remaining_minutes());
@@ -2624,6 +2560,8 @@ void Orchestrator::on_ble_disconnected() {
     return;
   }
   AG_LOGI(TAG, "BLE client disconnected");
+  _sensors.clear_ble_refresh();
+  _sensors.sleep_pm_if_idle(sensor_policy());
   _ble_idle_since_ms = 0;
   _svc.ble_service.handle_history_end();
   _svc.ui_manager.dismiss_pairing_passkey();
@@ -2743,12 +2681,14 @@ void Orchestrator::on_ble_config_write() {
     AG_LOGI(TAG, "BLE command: %d", static_cast<int>(result.cmd));
 
     switch (result.cmd) {
+    case BleCommand::Refresh:
+      accepted = request_ble_refresh();
+      break;
     case BleCommand::Co2Calibration:
       // Runs asynchronously on the SensorProducer task.
       // Result arrives via Co2CalibrationDone event.
       _svc.ble_service.notify_command_progress(result.cmd);
-      _co2_calibration_pending = true;
-      _svc.sensor_producer.request_co2_calibration();
+      _sensors.request_calibration();
       accepted = true;
       break;
     case BleCommand::ClearData: {
@@ -2986,6 +2926,7 @@ void Orchestrator::init_ble_if_available() {
         [this](uint16_t, int) { _svc.ota.handle_disconnect(); });
   }
 
+  _svc.ble_service.update_battery(_latest_power);
   if (!_svc.ble_service.start_advertising()) {
     AG_LOGE(TAG, "BLE start_advertising failed");
     if (ota_ready) {
@@ -3117,7 +3058,7 @@ void Orchestrator::enter_provisioning_page(ProvisioningTransport transport) {
 
 void Orchestrator::rebase_periodic_clocks() {
   const uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
-  _last_measurement_ms = now;
+  _sensors.rebase(now);
   _last_bms_poll_ms = now;
   _last_bms_status_poll_ms = now;
   // _last_ext_wdt_ms is deliberately not rebased — ext WDT was not paused.
@@ -3479,13 +3420,10 @@ void Orchestrator::pause_provisioning_sensitive_services() {
   }
   AG_LOGI(TAG, "pausing network-sensitive services");
   clear_refresh();
-  _svc.sensor_producer.stop(/*sleep_pm=*/true);
-  _co2_calibration_pending = false; // Stopping the worker also cancels calibration work.
-  _measurement_pending = false;
-  _pm_state = PmState::Asleep;
+  _sensors.pause();
   finish_peripheral_test();
   _svc.gps_service.stop(); // Leave receiver state unchanged during provisioning.
-  _svc.power_service.set_pm_power(false);
+  _sensors.isolate_pm_bus();
   _provisioning_sensitive_services_paused = true;
   log_heap(TAG, "prov.pause-sensitive:exit");
 }
@@ -3495,9 +3433,7 @@ void Orchestrator::resume_provisioning_sensitive_services() {
     return;
   }
   AG_LOGI(TAG, "resuming network-sensitive services");
-  _svc.power_service.set_pm_power(true);
-  _svc.sensor_producer.start();
-  _pm_state = PmState::Preparing;
+  _sensors.resume();
   const bool gps_active = is_gps_active() || (_manufacturing_mode &&
                                               _svc.ui_manager.current_screen() == Screen::GpsTest);
   if (!_manufacturing_mode || gps_active) {
@@ -3509,7 +3445,7 @@ void Orchestrator::resume_provisioning_sensitive_services() {
   _provisioning_sensitive_services_paused = false;
   // One immediate measurement so the display refreshes promptly after
   // the resume rather than waiting for the next scheduled tick.
-  start_measurement(MeasurementOrigin::Scheduled);
+  _sensors.start_schedule(sensor_policy());
   log_heap(TAG, "prov.resume-sensitive:exit");
 }
 
@@ -3809,13 +3745,12 @@ BuildContext Orchestrator::build_context() const {
 
 void Orchestrator::try_enter_sleep() {
   uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
-  uint32_t awake_ms = now - _last_measurement_ms;
+  uint32_t awake_ms = _sensors.elapsed_ms(now);
 
   if (wifi_cleanup_pending() || connectivity_timer_active() || ble_needed() || wifi_active() ||
-      _measurement_pending || _pm_state == PmState::Sleeping || _pm_state == PmState::Preparing ||
-      _setup_session_active || _boot_splash_active || _manufacturing_mode ||
-      _svc.ble_service.is_connected() || _svc.ota.is_ble_active() || _ota_committed ||
-      _svc.ui_manager.is_hardware_test_screen()) {
+      _sensors.blocks_sleep() || _setup_session_active || _boot_splash_active ||
+      _manufacturing_mode || _svc.ble_service.is_connected() || _svc.ota.is_ble_active() ||
+      _ota_committed || _svc.ui_manager.is_hardware_test_screen()) {
     return;
   }
   auto decision = _svc.power_service.decide_sleep(_settings, _lock_state, _tracking.state(),
@@ -3856,12 +3791,9 @@ void Orchestrator::prepare_for_sleep(uint32_t sleep_duration_ms) {
   // without NVS or sensor reads.
   save_rtc_display_snapshot(values);
 
-  const bool hold_pm_sensor =
-      _pm_state == PmState::Ready && _svc.power_service.should_hold_pm_sensor(sleep_duration_ms);
-
+  const bool hold_pm_sensor = _sensors.should_hold_pm(sleep_duration_ms);
   stop_ble();
-  // Already-asleep PM has an isolated bus and must not receive another command.
-  _svc.sensor_producer.stop(/*sleep_pm=*/!hold_pm_sensor && _pm_state != PmState::Asleep);
+  _sensors.stop_for_sleep(hold_pm_sensor);
 
   // Stop UART ownership first. Active receivers stay powered through MCU sleep.
   _svc.gps_service.stop();
@@ -3956,6 +3888,9 @@ uint32_t Orchestrator::gps_sleep_interval_ms() const {
 }
 
 void Orchestrator::stop_ble() {
+  if (_sensors.clear_ble_refresh()) {
+    _sensors.sleep_pm_if_idle(sensor_policy());
+  }
   _ble_idle_since_ms = 0;
   _svc.ble_service.set_disconnect_observer(nullptr);
   _svc.ota.teardown_ble();
@@ -3963,15 +3898,13 @@ void Orchestrator::stop_ble() {
   _svc.ble_service.deinit();
 }
 
-void Orchestrator::reconcile_runtime(bool reset_cadence) {
+void Orchestrator::reconcile_runtime(bool tracking_transition) {
   _svc.ui_manager.sync_tracking_state(_tracking.state());
-  if (reset_cadence) {
+  if (tracking_transition) {
     _corrected_measures = apply_measurement_corrections(
         _raw_measures,
         effective_measurement_corrections(_settings, _tracking.state(), _wifi_fallback));
-    _last_measurement_ms = static_cast<uint32_t>(RTOS::get_time_ms());
-    prepare_pm();
-    start_measurement(MeasurementOrigin::Scheduled);
+    _sensors.tracking_changed(sensor_policy());
   }
 
   if (_manufacturing_mode && !wifi_active()) {
@@ -4146,7 +4079,7 @@ void Orchestrator::reconcile_connectivity(const char *saved_ssid) {
   if (_wifi_setup_pending && !_tracking.active() &&
       (_connectivity == ConnectivityState::Off || ble_needed()) && !wifi_cleanup_pending() &&
       !releasing_ble() && !_svc.ble_service.export_active()) {
-    prepare_pm();
+    _sensors.prepare_pm();
     enter_wifi();
     return;
   }
@@ -4253,7 +4186,7 @@ void Orchestrator::reconcile_connectivity(const char *saved_ssid) {
   if (!_settings.wifi_enabled || (_wifi_fallback && saved_ssid == nullptr)) {
     return;
   }
-  prepare_pm();
+  _sensors.prepare_pm();
   if (_wifi_setup_pending) {
     enter_wifi();
     return;

@@ -10,13 +10,14 @@ and the orchestrator coordinates how services respond.
 
 | Owner | What It Owns | Responsibility |
 |---|---|---|
-| [Application entry point](main/main.cpp) | Board, application event queue, sensor producer, orchestrator | Composes the application and runs the event loop. |
-| [Board](docs/board.md) | Buses, peripheral drivers, display, touch and LED service instances, watchdog timer | Identifies the model, configures its wiring, and lends initialized drivers to services. |
-| [SensorProducer](main/sensor/ooa_sensor_producer.cpp) | Sampling task, per-sensor timers, averaging windows, and optional gas sampler | Reads the sensors, collects queued gas samples, and publishes each sensor’s averaged measurements. [Sensor acquisition](docs/sensor_producer.md) |
-| [TouchService](main/touch/ooa_touch_service.cpp) | Touch task, interrupt handler, wake queue, last reported pad states | Reads the CAP1133 and publishes pad transitions. [Touch](docs/touch.md) |
-| [Orchestrator](docs/orchestrator.md) | Latest readings and UI manager | Dispatches events, logs readings and touch transitions, submits display snapshots, requests LED indications, and services the watchdog. |
-| [UIManager](main/ui/ooa_ui_manager.cpp) | Active screen selection | Builds a snapshot of the selected screen and its values on the orchestrator task. [Display and UI](docs/display.md) |
-| [DisplayService](main/display/ooa_display_service.cpp) | Display task, pending snapshot, u8g2 renderer, framebuffer and refresh timing | Calls the selected screen’s drawing function, drives the borrowed panel, and applies frontlight brightness. [Display and UI](docs/display.md) |
+| [Application entry point](main/main.cpp) | Board, application event queue, settings, sensor producer, orchestrator | Composes the application and runs the event loop. |
+| [Board](docs/board.md) | Buses, peripheral drivers, NVS settings store, display, touch and LED service instances, watchdog timer | Identifies the model, configures its wiring, and lends initialized drivers to services. |
+| [Settings](docs/settings.md) | Active settings and defaults | Restores and logs settings at boot, checks write ownership, and persists accepted changes through the board’s store. |
+| [SensorProducer](main/sensor/ooa_sensor_producer.cpp) | Sampling task, command queue, per-sensor timers, averaging windows, and optional gas sampler | Applies startup sensor settings, handles queued runtime requests through the sensor interfaces, and publishes averaged measurements. [Sensor acquisition and commands](docs/sensor_producer.md) |
+| [TouchService](main/touch/ooa_touch_service.cpp) | Touch task, interrupt handler, wake queue, last reported pad states and press times | Reads the CAP1133 and publishes each pad's press, short press on release, and long press once held 1 s. [Touch](docs/touch.md) |
+| [Orchestrator](docs/orchestrator.md) | Latest raw readings and UI manager | Passes startup sensor configuration, dispatches events, logs readings and command results, submits display updates, requests LED indications, and services the watchdog. |
+| [UIManager](main/ui/ooa_ui_manager.cpp) | UI state: current Home view, one-hour raw trend history and device details | Handles touch navigation and builds display snapshots, deriving corrected readings and trend points on demand from the supplied settings. [Display and UI](docs/display.md) |
+| [DisplayService](main/display/ooa_display_service.cpp) | Display task, pending snapshot, u8g2 renderer, framebuffer and refresh policy | Calls the selected screen’s drawing function, drives the borrowed panel with the refresh `RefreshPolicy` chooses, and applies frontlight brightness. [Display and UI](docs/display.md) |
 | [LedService](main/led/ooa_led_service.cpp) | RGB bar task and indication handling | Translates an indication into a color and writes it through the borrowed LED bar driver. [RGB bar](docs/led.md) |
 
 ## Boot and Lifecycle
@@ -25,12 +26,20 @@ and the orchestrator coordinates how services respond.
    checks the model identity before configuring any product pins. A supported
    board initializes its hardware and exposes the available services.
    [Board identification and initialization](docs/board.md)
-2. The entry point creates the application event queue, constructs the sensor
-   producer with the available sensor interfaces, and passes the queue and
-   service references to the orchestrator. If queue creation fails, startup
-   ends here. [Application entry point](main/main.cpp)
-3. The orchestrator starts the workers and submits the initial screen.
-   It then runs the event loop on the ESP-IDF main task.
+2. The entry point creates the application event queue. If allocation fails,
+   startup ends here. Otherwise it constructs `Settings` with the board’s
+   store and loads the effective configuration before starting any workers.
+   [Persistent settings](docs/settings.md)
+3. The entry point constructs the sensor producer and passes the queue,
+   services, and a read-only settings reference to the orchestrator, together
+   with the board's device details for the System view.
+   [Application entry point](main/main.cpp)
+4. The orchestrator applies the restored frontlight brightness, starts the
+   workers, and submits the initial screen using the active correction settings.
+   It passes the saved ABC period and both gas learning offsets together to
+   the sensor producer. That worker applies them before sampling and logs
+   startup results without emitting command completion events. The orchestrator
+   runs the event loop on the ESP-IDF main task.
    [Orchestrator startup](docs/orchestrator.md#startup)
 
 ## Runtime Interactions and Data Flow
@@ -39,18 +48,29 @@ and the orchestrator coordinates how services respond.
 flowchart LR
     Gas[SGP41 gas sampler] -->|Timestamped raw signals and indices| Sensor[SensorProducer]
     Sensor -->|SensorDataReady| Queue[Event queue]
+    Sensor -->|Runtime command results| Queue
     Touch[TouchService] -->|TouchChanged| Queue
     Queue --> Main[Orchestrator]
-    Main -->|Readings and touch transitions| Log[Serial log]
-    Main -->|Latest readings| UI[UIManager]
-    UI -->|DisplayValues| Main
+    Main -->|Readings, touch actions, and command results| Log[Serial log]
+    Main -->|Raw readings, correction settings, and touch actions| UI[UIManager]
+    UI -->|DisplayUpdate| Main
     Main -->|Submit snapshot| Display[Display worker]
     Main -->|Show indication| LED[RGB bar worker]
 ```
 
 Each sensor event carries one sensor’s averaged fields by value.
-The orchestrator merges them into the latest readings so the
-UI can build a screen from sensors sampled at different times. The display
+The orchestrator merges them into the latest raw readings so the UI can build
+a screen from sensors sampled at different times. Correction functions derive
+separate values for the display, leaving raw readings and history available
+when settings change. The display
 worker refreshes the panel asynchronously, leaving the orchestrator free to
 handle touch events and feed the watchdog. [Sensor producer](docs/sensor_producer.md)
 · [Event handling](docs/orchestrator.md#event-handling) · [Display and UI](docs/display.md)
+
+Runtime CO₂ calibration, ABC, and gas learning requests enter the sensor
+producer's FIFO command queue. The producer performs them on its task and
+reports completion through the application event queue. Saved settings and
+command execution are separate operations; the UI, local-server, and cloud
+integration that connects them is not implemented.
+[Runtime requests](docs/sensor_producer.md#runtime-requests-and-results) ·
+[Settings ownership](docs/settings.md#updating-settings)

@@ -31,6 +31,7 @@
 #include "go_settings.h"
 #include "go_types.h"
 #include "hal/ble_server.h"
+#include "services/ble_battery_service.h"
 #include "measures_types.h"
 #include "rtos.h"
 #include "gps/gps_types.h"
@@ -78,6 +79,7 @@ enum class BleConfigOp : uint8_t {
 /// BLE command identifiers (decoded from the "cmd" CBOR string).
 enum class BleCommand : uint8_t {
   Co2Calibration,      ///< "co2_cal"  — trigger CO2 background calibration
+  Refresh,             ///< "refresh" — request a live Idle reading
   ClearData,           ///< "clear_data" — erase all stored route data
   FactoryReset,        ///< "factory_rst" — reset settings to defaults
   StartTracking,       ///< "start_tracking" — begin GPS + sensor route logging
@@ -192,6 +194,10 @@ public:
   /// when a client is connected. Call on every SensorDataReady regardless of
   /// connection state so the characteristic always holds the latest raw data.
   void notify_measures(const MeasuresAGo &measures, const GpsData &gps, time_t timestamp);
+
+  /// Refresh standard BAS values from the latest power snapshot. Notify changes
+  /// on a usable connection. Call before advertising and from both BMS polls.
+  void update_battery(const PowerSnapshot &power);
 
   /// Set the Status characteristic value (no notify). Use for steady-state
   /// refreshes (BMS poll, GPS fix, history delete) — clients see it on
@@ -353,6 +359,7 @@ private:
   AgBleCharacteristic *_status_char = nullptr;
   AgBleCharacteristic *_config_char = nullptr;
   AgBleCharacteristic *_history_char = nullptr;
+  BleBatteryService _battery;
 
   // Advertised name; set in phase 1, used in phase 3 (start_advertising()).
   char _adv_name[BLE_ADV_NAME_BUF_SIZE] = {};
@@ -430,7 +437,7 @@ private:
   /// Retries with backpressure until accepted or the authenticated link is lost.
   bool send_history_binary(uint16_t first_point_index, const uint8_t *data, size_t data_len);
 
-  /// Convert a RoutePoint to the 56-byte RoutePointWire binary format.
+  /// Convert a RoutePoint to the 60-byte RoutePointWire binary format.
   static void route_point_to_wire(const struct RoutePoint &point, uint8_t *out);
   static void measurement_to_wire(const struct MeasurementLogRecord &record, uint8_t *out);
   static void history_sensors_to_wire(const MeasuresAGo &sensors, float battery_percentage,

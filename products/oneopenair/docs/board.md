@@ -22,8 +22,13 @@ affects the hardware that depends on it. [Identity selection](../main/board/ooa_
 ## ONE Gen 10
 
 The `one_gen10` namespace holds the pin assignments and touch channel map.
-The board initializes the watchdog and RGB bar first, followed by I²C and
-touch, the display, the CO₂ UART, and the fitted sensors. [Board implementation](../main/board/ooa_board.cpp)
+After starting the watchdog, the board initializes NVS for its `oneopenair`
+settings store. If NVS has no free pages or uses a newer storage format, the
+board logs the error and erases the default NVS partition, clearing every
+namespace in it. After a successful erase, the board retries initialization
+once. If storage is still unavailable, startup continues with default settings.
+The board then initializes the RGB bar, I²C and touch, the display, the CO₂ UART,
+and the fitted sensors. [Persistent settings](settings.md) · [Board implementation](../main/board/ooa_board.cpp)
 
 - **I²C and touch.** The CAP1133 shares I²C with the sensors. The board
   passes the channel map and interrupt pin to the touch service and enables
@@ -31,6 +36,8 @@ touch, the display, the CO₂ UART, and the fitted sensors. [Board implementatio
 - **Display.** The board deselects the panel before enabling SPI2, then
   supplies the SSD1680 and optional PWM frontlight to the display service.
   The panel can operate if the frontlight fails to initialize. [Display and UI](display.md)
+- **Device details.** `Board::device_info()` returns the serial number,
+  firmware version, model and last reset reason for the System view.
 - **Sensors.** The S8/S88 uses the low-power UART. On I²C, the board
   initializes the SHT40 and SGP41 and tries the SPL07-003 at `0x76`, then
   `0x77`. Unavailable sensors leave empty slots that the producer skips.

@@ -2,8 +2,10 @@
 
 This overview is for Go users, product and support teams, and other
 non-engineering readers. Describe available features, what users observe, and
-how they use the device in plain language. Keep firmware internals, protocol
-details, and developer terminology in the linked technical documentation.
+how they use the device in plain language. Avoid second-person pronouns.
+Use direct instructions for actions, such as “Press Power to unlock Go.”
+Exclude firmware internals, protocol details, developer terminology, links to
+other documents, and third-party integration behavior.
 
 AirGradient Go is a portable air quality monitor for measuring personal air
 quality while moving or while placed in one location. It combines environmental
@@ -36,15 +38,15 @@ from a portable monitor.
 |---|---|---|
 | Particulate Matter | PM1.0, PM2.5, PM10 | Fine particles in the air, including smoke, dust, and pollution |
 | CO2 | Carbon dioxide in ppm | Ventilation and indoor air freshness indicator |
-| Gases | TVOC index, NOx index | General indicators for volatile organic compounds and nitrogen oxides |
+| Gases | TVOC and NOx indices or raw sensor readings | General indicators for volatile organic compounds and nitrogen oxides |
 | Climate | Temperature, humidity | Ambient comfort and sensor context |
 | Pressure | Barometric pressure, altitude estimate | Environmental context and altitude support |
 | Location | GPS latitude, longitude, altitude, fix quality, satellites | Route tracking and map-based context |
 | Power | Battery percentage, voltage, charging state | Device power and charging status |
 
-If a sensor is warming up or temporarily unavailable, the device does not treat
-that value as zero. The device display uses unavailable indicators, such as
-dashes.
+If a reading is unavailable, Go does not treat it as zero. The display uses
+dashes when no reading is available. TVOC and NOx can show raw readings while
+their indices are unavailable; see [Display and Navigation](#display-and-navigation).
 
 ## Connectivity and Measurement Intervals
 
@@ -52,8 +54,8 @@ Go adapts to the Wi-Fi preference, tracking state and phone connection.
 Wi-Fi defaults to Off. Turn it on or off from the menu or app, and use the app
 to set up or change networks.
 
-Idle Interval controls measurements without a tracking session; Tracking
-Interval controls measurements during Recording and Paused. When locked,
+Idle Interval controls regular readings and [measurement logging](#measurement-logging).
+Tracking Interval controls sampling during Recording and Paused. When locked,
 without tracking or a phone connection, Go can save power between measurements
 if Wi-Fi is off or unavailable. With Wi-Fi enabled it checks for saved networks
 on later measurement wakes and reconnects when one becomes available.
@@ -97,17 +99,13 @@ This chart data is separate from the persistent route log.
 
 ## Measurement Logging
 
-Turn on **Settings → Operations → Log Measurement** to save regular readings
-on the device while not tracking. It defaults to Off and can also be changed
-through Bluetooth or the local API. Logs contain sensor readings before
-corrections, time, and battery percentage, without GPS data.
+Enable **Settings → Operations → Log Measurement** to save readings at the
+Idle Interval, even when a route is active or paused. Logging defaults to
+Off. You can also change it over Bluetooth or the local API.
 
-Logging pauses while tracking is active or paused, and resumes after tracking
-stops. Turning logging off preserves saved files. Each file holds up to 1024
-measurements. When storage is low, the oldest measurement-log files are
-automatically deleted; a file being downloaded is temporarily protected.
-This automatic deletion leaves saved routes untouched. Logs can be downloaded
-over Bluetooth.
+Each file holds up to 1,024 raw readings with timestamps and battery
+percentages, without GPS data. When storage runs low, Go deletes the oldest
+logs first, protecting saved routes and any log being downloaded.
 
 ## Display and Navigation
 
@@ -125,6 +123,11 @@ The display can show:
 - Setup and provisioning screens.
 - Warning and shutdown messages.
 - Small charts based on recent measurements.
+
+For TVOC and NOx, Go shows the index when available and otherwise shows the raw
+sensor reading. Raw readings use a different scale and cannot be compared
+directly with index values. This also applies to the current value when
+browsing a gas chart; the chart history and Min/Max use indices only.
 
 A hollow ring near the battery icon means measurement logging is on while no
 route is being tracked. It stays visible between measurements. When tracking
@@ -162,9 +165,10 @@ progress until the result arrives. Progress remains visible when opening menus,
 and ordinary snackbar messages cannot replace it. Further shakes while refresh
 is pending do not queue more measurements or beep again.
 
-Manual refresh updates current readings without adding chart-history samples,
-measurement-log records, or route points, changing the regular measurement
-timer, or triggering an extra cloud upload. PM warmup can delay the result.
+Extra shake readings update current values without adding chart-history samples,
+measurement-log records, or route points, changing the regular reading schedule,
+or triggering an extra cloud upload. A regular reading shared with a shake
+keeps its usual chart and logging behavior. PM warmup can delay the result.
 Shake-to-wake from deep sleep is
 not implemented. V2 has no shake feature; its accelerometer is used only by
 the Accelerometer Test.
@@ -185,7 +189,8 @@ it is being carried.
 
 ## Phone App and BLE Features
 
-Connect the phone app while Go is unlocked or tracking. After automatic lock,
+Go starts unlocked, so the phone app can connect while the sensors warm up.
+The app can connect whenever Go is unlocked or tracking. After automatic lock,
 Go allows one minute for a connection. An existing connection remains active
 when Go locks.
 
@@ -194,9 +199,12 @@ Main BLE features:
 - Device discovery as `AirGradient Go` with a short serial suffix.
 - Secure pairing using a six-digit passkey shown on the e-paper display.
 - Bonding, so future connections do not need the passkey again.
-- Live sensor readings.
+- Live sensor readings, with on-demand refresh while tracking is stopped.
+- Separate TVOC/NOx indices and raw sensor values in live readings and
+  downloaded routes and measurement logs, when available.
 - GPS data while tracking or when GPS is enabled.
-- Battery, charging, tracking, GPS, and storage status.
+- Standard Bluetooth battery reporting for remaining percentage and charging status.
+- Tracking, GPS, and storage status.
 - Reading and changing device settings.
 - Starting, pausing, resuming, and stopping tracking.
 - Clearing data.

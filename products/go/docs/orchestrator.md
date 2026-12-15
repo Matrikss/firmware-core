@@ -20,9 +20,9 @@ For system composition and the producer-to-consumer overview, start with
 
 | Dependency | Source | Usage |
 |---|---|---|
-| `SensorProducer` | product (`go_sensor_producer.h`) | Request measurement cycles |
+| [SensorLifecycle](sensor_lifecycle.md) | product ([`sensor/go_sensor_lifecycle.h`](../main/sensor/go_sensor_lifecycle.h)) | Coordinate interactive measurements, refreshes, diagnostics, and PM transitions through SensorProducer and PowerService |
 | `AccelService` | product (`accel/accel_service.h`) | Deliver shake events; serialize Hardware Test sensor access |
-| `BuzzerService` | product (`buzzer/go_buzzer.h`) | Acknowledge accepted refreshes, respecting sound settings |
+| `BuzzerService` | product (`buzzer/go_buzzer.h`) | Acknowledge accepted physical shakes, respecting sound settings |
 | `GpsService` | product ([`gps/gps_service.h`](../main/gps/gps_service.h)) | Read latest GPS fix |
 | `InputService` | product (`go_input.h`) | Started/stopped by orchestrator; posts `InputPress` events |
 | `DisplayService` | product (`go_display.h`) | Render display frames |
@@ -103,31 +103,21 @@ fresh connection window once BLE releases ownership. A scan-selected SSID in
 the handoff supplies the first target; selection is not required for a timer
 wake that has already promoted to the orchestrator.
 
-Measurement logs have a separate resume sequence: cold boot clears the selected
-log, while a sleep wake resumes the retained sequence when logging is enabled.
+Ordinary power-on starts a new log. Sleep wake and a silent GPS restart can
+resume a retained log sequence when logging is enabled.
 See [Measurement Logging](#measurement-logging).
 
 ### Lock State and Display
 
-The orchestrator's initial lock state and display behavior are driven by
-`BootHandoff` fields, not by wake-cause-specific branches:
+GoApp selects the initial lock state in the [boot handoff](hardware_init.md#interactive-boot-goapprun_interactive).
+On interactive power-on, `init()` starts the inactivity timer and silently
+applies the unlocked state. BLE can advertise while sensors warm up.
+The boot splash and silent tracking restart both skip the “Unlocked” snackbar.
 
-**`initial_lock_state == Unlocked` + `display_painted == true`:**
-
-The display already shows the correct unlocked UI. `init()` sets
-`_lock_state = Unlocked` directly (bypasses `unlock()` to avoid a redundant
-`update_display()`), arms the "Unlocked" snackbar timer, and sets
-`_last_input_ms`.
-
-**`initial_lock_state == Unlocked` + `display_painted == false`:**
-
-The display hasn't been painted yet or shows stale content. `init()` calls
-`unlock()` which triggers `update_display()` to paint the unlocked frame.
-
-**`initial_lock_state == Locked` (default):**
-
-The initial state is locked. Opening the first-use guide or a Wi-Fi setup
-session later in `init()` silently unlocks the device.
+On a button wake, the early frame already shows “Unlocked”, so `init()`
+arms its snackbar timer. A Power press during a timer measurement also
+arrives unlocked. If its frame still needs painting, `unlock()` submits it.
+An unattended timer handoff starts locked.
 
 **Cold-boot splash:**
 
@@ -139,7 +129,8 @@ silently unlocked session. Sensor warmup continues independently, and Menu
 can open Home before readings are available; Home shows dashes until they arrive.
 `_first_measurement_done` remains false until actual sensor data is received.
 
-Onboarded devices retain the splash until the first `SensorDataReady` event.
+Onboarded devices retain the splash until the first `SensorDataReady` event,
+even if the inactivity timer locks the controls during warmup.
 An active Wi-Fi setup session keeps its connection screen. Sensor events update
 cached data without dismissing the guide, menus, or pairing screen.
 
@@ -159,7 +150,7 @@ complete; normal acquisition still runs. If the cache is empty, the saved
 display snapshot seeds presentation only, never `_raw_measures`.
 
 Current readings and chart samples use
-`effective_measurement_corrections(_settings, _tracking_state, _wifi_fallback)`.
+`effective_measurement_corrections(_settings, _tracking.state(), _wifi_fallback)`.
 Temperature and humidity corrections are bypassed only when the runtime policy
 allows sleep and the Idle interval is at least five minutes. PM2.5 correction
 remains active. Policy changes recompute the current view without changing raw
@@ -175,8 +166,9 @@ the current corrected snapshot without rewriting raw storage.
 
 When `handoff.measurement_completed == true`, the orchestrator sets
 `_first_measurement_done = true` and skips the initial measurement request.
-This allows the sleep-too-short promotion case to immediately attempt sleep
-on the next event loop iteration.
+It passes `handoff.measurement_started_ms` to `SensorLifecycle::rebase()`
+so promotion preserves the measurement interval. The next event loop
+iteration can immediately reconsider sleep.
 
 ### Route Continuity
 
@@ -191,10 +183,11 @@ creates a new route from its one-shot start intent.
 `init()` reconciles connectivity after sensor and power baselines are ready.
 Wi-Fi initializes lazily. A `NetworkFound` boot handoff supplies the SSID selected
 by the fast-path scan and starts a fresh connection window in the orchestrator.
-Button wake uses BLE for interaction first. Manual lock, expiry of the auto-lock
-BLE window, or client disconnect while locked leads through the existing
-[BLE return delay](#connectivity-ownership) before Wi-Fi can start. Wi-Fi disabled
-remains off; a wake without saved credentials does not automatically open setup.
+On a configured Go, interactive power-on and button wake give BLE priority.
+Manual lock, expiry of the auto-lock BLE window, or a client disconnect while
+locked starts the [BLE return delay](#connectivity-ownership) before Wi-Fi can
+resume. With Wi-Fi enabled and no saved networks, cold boot opens Wi-Fi setup.
+Button and timer wakes skip automatic setup.
 
 ## Application State
 
@@ -204,12 +197,9 @@ The orchestrator owns the authoritative application state:
 |---|---|---|---|
 | `_behavior` | `Behavior` | `Idle` | Tracking / Idle / Shutdown |
 | `_lock_state` | `LockState` | `Locked` | Locked / Unlocked |
-| `_pm_state` | `PmState` | `Preparing` | PM preparation, ready, sleep-in-progress, or asleep |
-| `_measurement_pending` | `bool` | `false` | A normal measurement or peripheral-test sweep is outstanding |
-| `_refresh_pending` | `bool` | `false` | An accepted shake is waiting for a measurement result |
+| `_sensors` | `SensorLifecycle` | PM preparing, operation idle | Owns the [interactive sensor schedule and pending requests](sensor_lifecycle.md) |
 | `_gps_enabled` | `bool` | `true` | Whether GPS data is used (derived from `GpsMode` setting) |
-| `_tracking_state` | `TrackingState` | `Idle` | Idle (0), Recording (1), or Paused (2); Paused retains the session |
-| `_tracking_session_id` | `uint32_t` | `0` | 5-digit session ID; 0 = no active session |
+| `_tracking` | `TrackingSession` | Idle, ID 0 | Owns session state, ID, and timing across Recording and Paused |
 | `_provisioning_sensitive_services_paused` | `bool` | `false` | True while sensor producer and GPS workers are stopped and the PM bus is isolated for provisioning or OTA; gates sensor / BMS / PM / snackbar-refresh deadlines |
 | `_local_api_activation_retry_deadline_ms` | `uint32_t` | `0` | Absolute 5 s retry deadline for local HTTP or mDNS activation; 0 when inactive |
 | `_setup_session_active` | `bool` | `false` | True between first-use guide or Wi-Fi setup entry (`Screen::Info` or pre-online `Screen::Provisioning`) and the return-to-Home boundary; gates power-button short-press, auto-lock, and background-render suppression |
@@ -237,12 +227,15 @@ The `run()` method is an infinite loop using queue-timeout polling for timers:
 
 No dedicated timer tasks or callbacks. The orchestrator tracks deadlines
 using `RTOS::get_time_ms()` and computes the queue-receive timeout from
-the nearest deadline.
+the nearest deadline. `SensorLifecycle::next_timeout_ms()` contributes the
+earliest of the first three timers below. `Orchestrator::check_timers()`
+runs `SensorLifecycle::check_timers()` before BMS polling.
 
 | Timer | Interval | Active When |
 |---|---|---|
-| PM pre-wake | `measure_interval - CONFIG_SENSOR_WARMUP_DURATION_MS` | PM asleep, sensitive services not paused; independent of MCU sleep eligibility |
-| Sensor (all groups) | `active_measure_interval_seconds(_tracking_state) * 1000` | PM ready, no measurement pending, sensitive services not paused |
+| PM pre-wake | One warmup period before the earliest measurement | PM asleep, sensitive services not paused; independent of MCU sleep eligibility |
+| BLE refresh PM hold | `BLE_REFRESH_PM_HOLD_MS` (30000 ms) from command acceptance | Armed by an accepted BLE refresh; expiry and lifecycle cancellation clear it |
+| Sensor (all groups) | Earliest regular or Tracking deadline | PM ready, no measurement or sweep pending, sensitive services running |
 | BMS full poll | `BMS_POLL_INTERVAL_MS` (30000 ms) | Sensitive services not paused |
 | BMS status poll | `BMS_STATUS_POLL_INTERVAL_MS` (5000 ms) | Sensitive services not paused |
 | External watchdog | `EXT_WDT_INTERVAL_MS` (60000 ms) | Always — never suppressed during a setup session |
@@ -270,6 +263,18 @@ Safety shutdown takes precedence over charging feedback, and normal background
 screen suppression applies. Full polling retains its own PMID recovery check;
 the fast path requests a health check on a transition. Tracking transitions have
 their own Status notifications.
+
+Both BMS polling paths also call `BleService::update_battery()` while the data
+BLE server is initialized. The full poll supplies the current percentage and
+power state; the fast poll supplies charging/source updates with the last
+full-poll percentage. This runs even when the coarse charging state is unchanged,
+so the Battery Service can compare its encoded values independently of the
+custom Status delta. The orchestrator seeds battery values before advertising
+and on connection without adding another timer or extending BLE availability.
+See [Battery Service](../go_ble_client.md#10-battery-service) for the client contract
+and the [shared service](../../../components/airgradient-ble/README.md#battery-service)
+for caller and lifetime requirements.
+
 GPS fix events update the internal GPS cache. Gaining or losing a valid fix
 requests a background display update; coordinate, satellite-count, and 2D/3D
 changes alone do not repaint Home. Rejected submissions use the Home retry path,
@@ -297,9 +302,9 @@ Events are dispatched by type:
 | EventType | Handler |
 |---|---|
 | `SensorDataReady` | `on_sensor_data(measures, origin)` — complete pending measurement/refresh, update current readings and consumers, and start a waiting peripheral sweep when ready; cache and record only scheduled results |
-| `PmPreparationStarted`, `PmPrepared`, `PmSensorAsleep` | `on_pm_event()` — advance PM state, manage bus isolation, and continue a pending refresh or peripheral test |
+| `PmPreparationStarted`, `PmPrepared`, `PmSensorAsleep` | `on_pm_event()` — forward to SensorLifecycle, update shake progress, and try a waiting peripheral sweep |
 | `ShakeDetected` | `on_shake_detected()` — check eligibility and event age, acknowledge once, request or reuse a measurement |
-| `SensorTestDone` | `on_sensor_test_done()` — clear the pending-measurement flag, show the peripheral-test result if still relevant, or release an exited sweep |
+| `SensorTestDone` | `on_sensor_test_done()` — release the sweep via `SensorLifecycle::test_done()` and show results only if still relevant |
 | `GpsFixUpdate` | `on_gps_fix()` — cache GPS if `is_gps_active()` |
 | `InputPress` | `on_input()` — touch flash on touch events, shutdown, lock/unlock, forward to UIManager |
 | `UserStartTracking` | `start_tracking()` |
@@ -319,7 +324,7 @@ Events are dispatched by type:
 | `BleHistoryWrite` | Decode history export or route naming request and delegate to BLE service |
 | `BlePairingRequest` | Show passkey overlay |
 | `BleAuthComplete` | On success (encrypted): mark onboarding done, dismiss overlay / leave setup session to Home. On failure: leave onboarding untouched; setup session returns to `Screen::GettingStarted` (stays active for retry), else dismiss to Home |
-| `Co2CalibrationDone` | Show result snackbar, notify BLE command result, update display |
+| `Co2CalibrationDone` | Clear pending calibration in SensorLifecycle, show the result, and notify BLE |
 | `Co2AbcPeriodDone`, `TvocNoxLearningOffsetDone` | Report asynchronous sensor-setting outcomes |
 | `WifiConnected` | `on_wifi_connected()` — outside provisioning, show bring-up success or reconnect feedback, activate local HTTP, and start/arm cloud |
 | `WifiDisconnected` | `on_wifi_disconnected()` — disarm cloud and apply [disconnect policy](#disconnect-policy): automatic connection failures retry within the armed window; explicit setup and manufacturing have separate handling. |
@@ -329,7 +334,7 @@ Events are dispatched by type:
 | `ProvisioningStateChanged` | `on_provisioning_state_changed()` — update Provisioning page state, persist connectivity metadata (coercing `Cloud` control to `Local` when cloud is disabled), finish setup or the attached operation, reconcile ownership, and cancel failed setup without prior online |
 | `PostMeasuresResult` | Log-only (result code) |
 | `WifiOtaAvailable` | `on_wifi_ota_available()` — recheck eligibility, run the blocking Wi-Fi download, then reboot or resume |
-| `FetchConfigResult` | Recheck cloud authority, merge supported scalar/correction fields, commit and activate the candidate, then asynchronously request changed CO2 ABC periods or TVOC/NOx learning offsets through `SensorProducer` |
+| `FetchConfigResult` | Recheck cloud authority, merge supported scalar/correction fields, commit and activate the candidate, then forward changed CO2 ABC periods or TVOC/NOx learning offsets through `SensorLifecycle::apply_sensor_settings()` |
 | `LocalApiRequestReady` | Pop one epoch-matched local FIFO entry; apply config or dispatch CO2 calibration, LED Test, or GPS Test |
 | `SerialCommandRequest` | Handle the USB production command through the orchestrator; see [Serial Command Service](serial_command_service.md) |
 
@@ -382,8 +387,9 @@ calls `_svc.wifi.switch_provisioning_transport()`.
 
 ### lock()
 
-Sets Locked, returns Home, and calls `update_display(true)` so a busy worker
-cannot drop the frame. This waits for the previous operation, not completion of
+Sets Locked and returns Home unless the boot splash is still visible.
+It calls `update_display(true)` so a busy worker cannot drop the frame.
+This waits for the previous operation, not completion of
 the new frame. Manual locking bypasses auto-lock eligibility; sleep eligibility
 is checked on the next loop iteration. Auto-lock opens a pending 60-second BLE
 connection window; manual lock does not. A connected client keeps BLE available
@@ -394,7 +400,7 @@ until disconnect or [idle release](#idle-ble-release).
 Sets `LockState::Unlocked`, resets the inactivity timer, shows the Unlocked
 snackbar, and submits the current display values. Unlock itself does not request
 a measurement or wake PM; boot acquisition, the scheduled timer, and accepted
-shake refreshes control measurement requests. Rejected display feedback is
+shake or BLE refreshes control measurement requests. Rejected display feedback is
 retained for retry on Home. Unlock closes any auto-lock connection window and
 reconciles BLE ownership.
 
@@ -442,23 +448,13 @@ clears the session ID, deactivates GPS if no longer needed, and shows
 the stop reason; see the [Status contract](../go_ble_client.md#6-status-characteristic).
 The stop path remains best-effort and does not propagate close errors.
 
-The "actually recording" state is derived, not stored:
-
-```cpp
-bool Orchestrator::is_recording() const {
-    return _tracking_state == TrackingState::Recording && _svc.storage_service.is_route_active();
-}
-```
-
-`on_sensor_data()` uses `is_recording()` to gate route writes. BLE Status APIs
-receive the enum and session ID, and derive the legacy `tracking` flag as true
-for Recording or Paused. Clients use `trk` to distinguish the three states;
-`tracking` remains a compatibility field.
-
-`on_sensor_data()` calls `storage.append_route_point()` but discards the
-return — the storage layer logs the underlying error, and the session
-keeps running so subsequent appends can retry against a recovered NAND.
-A failed explicit Resume keeps the session Paused so the user can retry or Stop. Active sessions prevent deep sleep.
+For a reading requested while Recording at the Tracking deadline,
+`on_sensor_data()` hands the raw reading, GPS fix, and
+battery percentage to [`TrackingSession::record()`](../main/tracking/go_tracking_session.cpp).
+It appends a point only while Recording with an open route. A write error
+leaves the session running so later appends can retry. BLE Status distinguishes
+the three states with `trk` and keeps the legacy `tracking` flag true for
+Recording and Paused. Both active states prevent deep sleep.
 
 #### Tracking Auto-Stop
 
@@ -492,7 +488,7 @@ Helper users include the `.hpp` explicitly; data-only users need only the `.h`.
 There is no compiled helper source or support library. Focused tests live in
 [`go_types.tests.cpp`](../tests/go_types.tests.cpp).
 
-The orchestrator owns `_tracking_timing` and includes it in
+`TrackingSession` owns the timing state. The orchestrator saves it in
 `RtcAppState::tracking_timing` for active sessions. Derived durations are exposed
 on the Tracking Status screen through a by-value snapshot; BLE and the local
 HTTP API do not expose them. The timing hooks do not change tracking commands,
@@ -523,12 +519,12 @@ only after the existing reopen succeeds. Failed Start/Resume and repeated
 Pause/Resume leave timing unchanged. Stop, Clear Data, and successful factory
 reset clear the timing value with the existing session lifecycle.
 
-For scheduled route writes, the orchestrator samples retained time and compares
-the existing writer count immediately before and after append. Count advancement
-timestamps an accepted record even when append subsequently reports a sync
-failure. Rejected writes, manual Refresh measurements, and paused measurements
-do not update the timestamp. These counts are temporary observations, not a
-second persistent counter. The timer-wake fast path writes no route points.
+Before writing a shared reading, the orchestrator captures wall time for the
+measurement log and retained time for the route. `TrackingSession` uses that
+retained time for the point timestamp and last-record age, so a slow log sync
+cannot shift either. It updates `last_record_s` only if the route point count
+increases, even if the subsequent sync fails. Rejected writes, manual refreshes
+and paused measurements leave it unchanged. Timer wakes write no route points.
 
 Boot clears session timing. A silent tracking restart starts new timing only
 after a new route opens; existing route files do not restore these live anchors.
@@ -579,11 +575,11 @@ Outside Status, its handlers are skipped once exit cleanup is complete.
 
 `GoRuntimePolicy` derives interval, GPS, Wi-Fi, and sleep eligibility from saved
 settings, `TrackingState`, and runtime Wi-Fi fallback. `reconcile_runtime()`
-synchronizes tracking UI and connectivity; when cadence must reset, it
-recomputes corrected readings, resets the measurement baseline, prepares PM,
-and requests a scheduled measurement.
+synchronizes the tracking UI and connectivity. On Start or Stop it recomputes
+corrected readings and calls `SensorLifecycle::tracking_changed()` for a fresh
+reading. The [logging schedule](#measurement-logging) survives both transitions.
 
-Idle uses the Idle interval; Recording and Paused use the Tracking interval.
+Recording and Paused use the Tracking Interval for live tracking readings.
 Wi-Fi is allowed when enabled and Idle. Sleep policy allows Idle with Wi-Fi off
 or in fallback, subject to the additional activity gates in [Sleep Cycle](#sleep-cycle).
 The policy has no dependence on sensor completion for Wi-Fi recovery.
@@ -688,10 +684,17 @@ See [Local Server](local_server.md).
 
 ### Measurement Logging
 
-The saved `log_measurements` preference controls raw logging only while tracking
-is Idle. `on_sensor_data()` appends scheduled samples with UTC and the latest
-battery percentage; Refresh, Recording, and Paused samples are excluded. GPS
-and display corrections are not included. The chart cache remains independent.
+When `log_measurements` is enabled, Go saves one raw sample at each Idle
+Interval during Idle, Recording and Paused. Each entry includes UTC and
+battery percentage and excludes GPS and display corrections. Tracking has
+its own interval. When both [schedules](sensor_lifecycle.md#scheduling) are
+due together, one acquisition supplies both records and one chart entry.
+A manual refresh alone adds no history.
+
+For example, with a five-minute Idle Interval and a fifteen-minute Tracking
+Interval, a shared reading at 09:02 produces both records. Readings at 09:07
+and 09:12 update the log, live values and charts. At 09:17 both files receive
+the same fresh reading if the session is still recording.
 
 `build_context()` sets `logging_active` when the saved preference is enabled
 and tracking is Idle. The display uses it for the
@@ -703,10 +706,10 @@ which remains active between samples and does not acknowledge storage writes.
 | Cold boot | Finish the selected log; next append creates a new file |
 | Sleep wake with logging enabled | Resume the sequence from RTC when nonzero |
 | Logging preference changes | Finish the current log after successful settings persistence |
-| Tracking starts | Close before an optional GPS power reset and before opening the route writer |
-| Tracking stops | Clear the selected measurement sequence; next Idle append starts a new file |
+| Tracking starts, pauses, resumes, stops or expires | Keep the same file and regular deadline |
+| Automatic GPS restart | Close and save the sequence and remaining wait in the [one-shot snapshot](settings.md#pending-tracking-start), then resume both after boot |
 | Deep sleep | Close, then retain the sequence in `snapshot_state()` |
-| Shutdown | Close before power-off or charging-only reboot |
+| Shutdown | Finish the file before power-off or charging-only reboot and keep the preference |
 
 Closing retains the selected sequence; finishing clears it. Neither deletes
 the file. File creation, rotation, resume recovery, and automatic deletion belong
@@ -739,7 +742,7 @@ Each cleanup is attempted even if an earlier one failed. Successful deletions
 are not rolled back. The result and snackbar indicate success only when both
 file groups were cleared. BLE status is refreshed when connected.
 
-The logging preference is unchanged, so subsequent scheduled Idle samples can
+The logging preference is unchanged, so subsequent regular readings can
 create logs again. Sequence allocation is preserved across Clear Data.
 
 ### factory_reset()
@@ -891,17 +894,17 @@ Started page uses the same session gate, but does not pause sensors for provisio
 
 `pause_provisioning_sensitive_services()` is called inside
 `enter_provisioning_page()` immediately before
-`WifiService::start_provisioning()`. It stops the sensor producer,
-stops the GPS worker while leaving an active receiver running, puts PM to sleep,
-and isolates its I2C bus. Stopping workers releases memory needed by the
-provisioning transport; bus isolation does not cut the PMID supply.
-It also cancels pending refresh UI and clears the pending-measurement flag;
-PM state becomes `Asleep` after stopping the producer with PM sleep enabled.
-`resume_provisioning_sensitive_services()` reconnects the PM bus, restarts the
-sensor producer and GPS, sets PM state to `Preparing`, and requests one
-immediate scheduled measurement so the post-resume display refreshes promptly.
-The pause is idempotent — the
-STA-only `Screen::Info` bring-up phase never triggers it.
+`WifiService::start_provisioning()`. The orchestrator clears shake feedback
+and calls `SensorLifecycle::pause()` to stop sensor work and put PM to sleep.
+It finishes the peripheral test, stops the GPS worker while leaving an active
+receiver running, and asks the lifecycle to isolate the PM bus. Stopping
+workers releases memory for provisioning. Bus isolation keeps PMID powered.
+
+`resume_provisioning_sensitive_services()` calls `SensorLifecycle::resume()`,
+restores GPS activity, and requests an immediate scheduled reading. After
+resume, `rebase_periodic_clocks()` restarts the sensor and BMS intervals.
+The pause is idempotent. STA-only bring-up on `Screen::Info` keeps sensing
+active. See [Power and Service Handoffs](sensor_lifecycle.md#power-and-service-handoffs).
 
 Sensor-measurement, BMS full poll, BMS status poll, PM pre-wake, and
 snackbar-refresh deadlines are all gated on
@@ -1152,8 +1155,9 @@ Shake-refresh start, PM progress changes, and completion use
 `update_refresh_display()`. This helper calls `update_display(wait=true)` on
 Home and menus, skipping active setup sessions and the pairing focus screen.
 It keeps refresh progress current and clears it even while a menu is open.
-`try_refresh()` owns the progress text; `update_display()` only builds and
-submits the current UI snapshot.
+`show_refresh_progress()` maps the lifecycle's progress to the physical
+shake message. BLE-only refreshes leave the message untouched.
+`update_display()` only builds and submits the current UI snapshot.
 
 ### Drop-Free Renders for Critical Transitions
 
@@ -1179,9 +1183,10 @@ That decision belongs to `DisplayService::update()`, including the
 `try_enter_sleep()` requires a completed first measurement, Idle, locked state,
 and Wi-Fi off or runtime fallback. BLE need, an open connection window, handoff
 or cleanup, pending measurements, PM sleep/preparation transitions, setup/splash,
-manufacturing, hardware tests, and OTA block entry. The producer finishes PM
-transitions before teardown takes sensor ownership. `PowerService::decide_sleep()` subtracts awake time from
-the Idle interval and returns Deep only when enough time remains.
+manufacturing, hardware tests, and OTA block entry. `SensorLifecycle::blocks_sleep()`
+covers the sensor operation and PM transitions. `PowerService::decide_sleep()`
+subtracts the elapsed time supplied by `SensorLifecycle::elapsed_ms()` from the
+Idle Interval and returns Deep only when enough time remains.
 
 The orchestrator records the planned wake deadline before teardown, then subtracts
 teardown time before entering sleep. If teardown passes that deadline, the
@@ -1192,6 +1197,7 @@ remaining sleep is clamped to one millisecond. See [Power Management](power_mana
 ```mermaid
 sequenceDiagram
     participant O as Orchestrator
+    participant L as SensorLifecycle
     participant W as Services
     participant D as DisplayService
     participant S as StorageService
@@ -1201,8 +1207,10 @@ sequenceDiagram
     O->>O: Clear pending refresh and snackbar timers
     O->>D: Submit final frame without snackbars, wait=true
     O->>O: Save RTC display snapshot from submitted values
-    O->>P: Decide PM warm hold from readiness and remaining sleep
-    O->>W: Stop BLE, sensors, GPS, and input
+    O->>L: Check PM readiness and warm hold with PowerService
+    O->>W: Stop BLE
+    O->>L: Stop producer with the selected hold policy
+    O->>W: Stop GPS and input
     Note over O,W: Keep ready PM warm for short sleeps, leave already-asleep PM alone
     O->>D: Stop worker, then put panel to sleep
     O->>S: Close measurement log and route, back up chart cache
@@ -1230,7 +1238,7 @@ after `stop()` to ensure the worker task is no longer using the SPI bus.
 | GpsMode | Result |
 |---|---|
 | `AlwaysOff` | `false` |
-| `OnWhenTracking` | `tracking_session_active(_tracking_state)` — Recording or Paused |
+| `OnWhenTracking` | Recording or Paused, as selected by `GoRuntimePolicy::gps_active()` |
 
 This method gates cached GPS updates and the start/stop decisions for the
 receiver. Pause and Resume leave the receiver and cached fix intact. Inactive
@@ -1242,126 +1250,73 @@ sleep deadline remains in force. See [GPS Service](gps_service.md#sleep-policy).
 
 ## Sensor Scheduling
 
-The orchestrator maintains a single regular timer (`_last_measurement_ms`).
-It uses `GoSettings::active_measure_interval_seconds(_tracking_state)`: Idle uses the
-Idle preference; Recording and Paused use the Tracking preference.
-When that interval elapses, `check_timers()` requests a scheduled
-measurement only if PM is ready and no measurement is pending. The common
-`start_measurement(origin)` helper marks the request pending and requests one
-iteration of `SensorGroup::All`. A scheduled request advances the regular
-timer baseline; a manual refresh does not.
+`sensor_policy()` supplies both intervals, recording and logging eligibility,
+Peripheral Test activity and service pause state to
+[SensorLifecycle](sensor_lifecycle.md). The lifecycle coordinates both
+schedules with PM readiness. See
+[Scheduling](sensor_lifecycle.md#scheduling) for boot, interval edits, and
+Tracking transitions.
 
-When the active interval changes, including a tracking transition,
-`reschedule_sensor_timer()` resets the baseline to `now` and reconciles PM sensor
-power with the new interval:
-requests sleep when eligible and PM is ready with no measurement or refresh
-pending, or prepares an asleep sensor when the interval requires it to stay
-awake. If the interval is unchanged, the baseline and PM power are not touched.
+### Measurement Results
 
-Iterations are always 1 — AGo sensors perform internal averaging, and the
-per-iteration 2 s delay is skipped for single iterations.
+`on_sensor_data()` first calls `SensorLifecycle::measurement_done()` to
+retrieve the write destinations and complete pending refreshes.
+It updates the [raw and corrected views](#raw-and-corrected-measures) using
+the latest power snapshot, then passes raw PM2.5 validity to the lifecycle
+for [recovery](power_management.md#pmid-and-sensor-recovery).
 
-`on_sensor_data()` always overwrites all fields in `_raw_measures`, then derives
-`_corrected_measures` with the effective corrections for the current runtime
-policy. Sensor readings come from the `SensorDataReady` payload; `MeasuresPower`
-is refreshed from `_latest_power` (`PowerSnapshot`) because Go battery and
-charger telemetry is owned by `PowerService`, not `SensorProducer`.
-The event wraps readings and `MeasurementOrigin` in `SensorEventData`.
-Both origins update the current display values, raw BLE readings, corrected
-local API snapshot, back LED indicator, and raw cloud snapshot. Only `Scheduled`
-results enter chart cache and, according to tracking state and the logging
-preference, route or measurement-log storage. A refresh does not trigger a
-cloud upload or change its timer.
-Sensor failures are immediately visible (display shows dashes) rather
-than masked by stale cached data.
-
-Every `SensorDataReady` event logs one multi-line raw `MeasuresAGo` snapshot
-with the full AGo sensor set: temperature, humidity, PM mass, PM particle
-counts, CO2, TVOC / NOx, BMS-derived power, pressure, and altitude. Invalid
-sentinels pass through unchanged for sensor payload fields; power fields match
-the latest BMS snapshot used by the cache and cloud snapshot.
+Both `Scheduled` and `Refresh` results update live display values, BLE
+Measures, the local API, and the cloud snapshot. The orchestrator logs the
+raw sample, including invalid field sentinels, and updates the back LED
+indicator unless diagnostics own it. Only scheduled results enter the chart cache.
+[Measurement logs](#measurement-logging) receive regular readings when enabled.
+[Route recording](#tracking-lifecycle) accepts Tracking readings while Recording
+with an open route. A live-only `Refresh` leaves both schedules intact.
+See [Measurement Views and Consumers](../ARCHITECTURE.md#measurement-views-and-consumers).
 
 ### PM Sensor Sleep
 
-PM uses `Preparing`, `Ready`, `Sleeping`, and `Asleep` states. Preparation
-requests move an asleep sensor to `Preparing`; `PmPrepared` marks completion.
-Sleep requests move it to `Sleeping`; `PmSensorAsleep` marks completion and
-allows the orchestrator to isolate the bus. Boot preparation also reports
-`PmPreparationStarted`. A measurement result clears `_measurement_pending`
-without changing PM state.
-
-After each result, the orchestrator computes the time remaining until the
-next regular measurement, clamping overdue deadlines to zero. Ready PM sleeps
-when no read, refresh, or Peripheral Test needs it and
-`PowerService::should_sleep_pm_sensor(remaining_ms)` permits it, independently of
-Wi-Fi, tracking, or lock state. The existing
-threshold is 20 s by default. Thus a manual refresh near the next regular
-measurement leaves PM awake instead of requiring another warmup. While the MCU
-is awake, the regular pre-wake timer prepares an asleep sensor one warmup
-duration before the measurement deadline, regardless of Wi-Fi policy or the
-PM sleep threshold. See [PM wake scheduling](power_management.md#pre-wake-scheduling)
-for the handoff to the boot path when the MCU enters deep sleep.
-
-Peripheral Test wakes PM on entry and holds it awake through the summary.
-Its sweep waits for PM readiness and any outstanding normal measurement, then
-sets the shared `_measurement_pending` flag until `SensorTestDone`. The
-`try_start_peripheral_sensor_test()` call in `on_sensor_data()` starts a sweep
-that was waiting for that normal measurement to finish. `sleep_pm_if_idle()`
-preserves the regular sleep policy while preventing sleep during the test or
-an outstanding read. The measurement interval stays unchanged. See
-[Hardware Test](hardware_test.md#peripheral-test) for the complete flow.
-
-See [Power Management — PM Sensor Sleep](power_management.md#pm-sensor-sleep)
-for the full cycle, edge cases, and method documentation.
-
-Persistent invalid PM2.5 readings also trigger a separate recovery path:
-`on_sensor_data()` tracks elapsed failure time and requests a sensor power cycle
-after `PM_RECOVERY_TIMEOUT_MS` (30 s), then prepares PM again. This is checked on
-measurement results rather than by an independent timer. See
-[PMID and Sensor Recovery](power_management.md#pmid-and-sensor-recovery).
+The orchestrator forwards PM events to `SensorLifecycle::on_pm_event()`
+while sensing is active. After a measurement, it tries a waiting
+[Peripheral Test](hardware_test.md#peripheral-test) sweep before asking the
+lifecycle to reconsider PM sleep. The [PM sleep policy](power_management.md#pm-sensor-sleep)
+applies even while the MCU must stay awake.
 
 ### Shake-To-Refresh
 
-`AccelService` starts in the application wiring alongside the other workers.
-On V1 it detects motion without application policy; the orchestrator handles the
-timestamped `ShakeDetected` event. See [Accelerometer Service](accel_service.md)
-for the gesture, interrupt capture, and one-second cooldown. V2 keeps the
-worker for Hardware Test commands only and does not generate shake events.
+[AccelService](accel_service.md) reports shakes on V1. V2 uses the worker
+only for Hardware Test. `on_shake_detected()` ignores events older than
+500 ms, repeat shakes while a shake is pending, and shakes during paused
+services, committed OTA, Peripheral Test, or the Accelerometer Test screen.
 
-`on_shake_detected()` ignores events older than 500 ms, further shakes while a
-refresh is pending, and shakes during paused provisioning services, committed
-OTA, an active Peripheral Test, or the Accelerometer Test screen. An accepted
-shake sets `_refresh_pending` and calls `BuzzerService::acknowledge_refresh()`
-(2700 Hz, 100 ms, subject to the buzzer setting).
+The orchestrator registers an accepted shake with `SensorLifecycle` and calls
+`BuzzerService::acknowledge_refresh()` (2700 Hz for 100 ms, subject to the
+buzzer setting). It shows `Preparing...`, `Measuring...`, or `Waiting...`
+as the lifecycle progresses. A result clears the message even if fields are
+invalid. Service pause and sleep preparation cancel the request. There is
+no refresh timeout. See
+[Measurements and Refreshes](sensor_lifecycle.md#measurements-and-refreshes)
+for overlap with scheduled readings, BLE, and peripheral sweeps.
 
-`try_refresh()` follows the current measurement and PM state:
+### BLE Refresh
 
-| State | Action |
-|---|---|
-| Normal measurement already requested | Reuse its result; keep the original measurement origin |
-| Peripheral sweep still running after test exit | Wait for `SensorTestDone`, then request the refresh |
-| No measurement pending, PM ready | Request `MeasurementOrigin::Refresh` immediately |
-| PM asleep | Connect PM and request preparation; measure after `PmPrepared` |
-| PM preparing | Wait for `PmPrepared`, then request the refresh |
-| PM sleeping | Wait for `PmSensorAsleep`, then prepare and measure |
+V1 and V2 accept the Config `refresh` command only while Idle.
+`SensorLifecycle::ble_refresh_busy()` reports a pending BLE refresh, an
+outstanding sweep (including after test exit), or pending calibration.
+The orchestrator also blocks requests during Peripheral or Accelerometer
+Test, paused sensing, provisioning, OTA, shutdown, or BLE release. See the
+[client reference](../go_ble_client.md#refresh-live-readings) for errors.
 
-A nearby regular deadline is not a reason to defer a manual refresh. If the
-refresh starts first, a regular measurement that becomes due waits for that
-result and PM readiness, then proceeds through the regular timer. If a regular
-measurement was already requested, its result serves both purposes and is
-recorded normally.
+On acceptance the lifecycle arms the [BLE PM hold](power_management.md#ble-refresh-hold).
+The orchestrator acknowledges the command before attempting the read. BLE
+alone triggers neither a buzzer nor a progress message. The same reading can
+satisfy a shake and BLE, with one Measures update. The original measurement
+origin determines storage eligibility. See
+[Measurements and Refreshes](sensor_lifecycle.md#measurements-and-refreshes).
 
-The orchestrator chooses persistent snackbar text: `Preparing...` during
-warmup, `Measuring...` for an outstanding measurement, otherwise `Waiting...`.
-`on_pm_event()` retries the refresh at PM boundaries. `on_sensor_data()` clears
-the pending refresh and its persistent message, including when sensor fields
-are invalid. `clear_refresh()` also handles cancellation during provisioning
-pause and sleep preparation. There is no refresh timeout.
-
-Ordinary snackbars cannot overwrite or clear persistent progress. Progress
-remains visible on Home and menus while the display is on; setup and pairing
-screens keep their existing suppression. See
-[Snackbar Lifecycle](ui_manager.md#snackbar-lifecycle).
+Disconnect, BLE teardown, successful Tracking start, shutdown, and service
+pause clear the BLE request and hold. Clearing BLE alone leaves pending
+shake and scheduled work intact.
 
 ## Session ID Generation
 
@@ -1415,10 +1370,15 @@ measurement completes.
 
 ## Verification
 
+- [Sensor lifecycle tests](sensor_lifecycle.md#verification) cover scheduling,
+  shared refreshes, sweep ownership, and service pauses.
 - [Orchestrator tests](../tests/go_orchestrator.tests.cpp) cover boot handoff,
   lock/unlock, tracking transitions, countdown expiry while Recording or Paused,
   silent restart snapshots, storage failures, settings persistence,
   provisioning, local API admission, OTA resume, display retries, and PM timing.
+  BLE refresh cases cover both board variants, duplicate and busy requests,
+  scheduled and shake overlap, cold and warm reads, hold renewal and expiry,
+  uptime rollover, interval edits, and cancellation during warmup.
 - [Application tests](../tests/go_app.tests.cpp) cover boot-path selection and
   promotion into the orchestrator.
 - [Tracking helper tests](../tests/go_types.tests.cpp) cover retained timing and

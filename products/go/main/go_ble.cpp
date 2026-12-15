@@ -2,8 +2,8 @@
  * AirGradient Go — BLE Service implementation
  *
  * GATT setup, CBOR encoding/decoding, NimBLE callbacks, and binary
- * history streaming. GATT registration is excluded under TEST_HOST; advertising,
- * encoding and event handlers use the abstract BLE server interface.
+ * history streaming. Registration, encoding and event handlers use the
+ * abstract BLE server interface.
  *
  * AirGradient
  * https://airgradient.com
@@ -19,9 +19,6 @@
 #include "go_storage.h"
 #include "go_type_helpers.hpp"
 
-#ifndef TEST_HOST
-#include "sdkconfig.h"
-#endif
 #include "rtos.h"
 #include "services/ble_device_information.h"
 
@@ -47,6 +44,7 @@ static const char *ble_command_to_str(BleCommand cmd);
 static constexpr const char *DIS_MANUFACTURER = "AirGradient";
 
 static constexpr const char *SERVICE_UUID = "d1c0c0a0-6b48-4b2a-9b1d-59f9f2b0a1e1";
+static constexpr const char *BATTERY_SERVICE_UUID = "180F";
 static constexpr const char *MEASURES_CHAR_UUID = "d1c0c0a1-6b48-4b2a-9b1d-59f9f2b0a1e1";
 static constexpr const char *STATUS_CHAR_UUID = "d1c0c0a2-6b48-4b2a-9b1d-59f9f2b0a1e1";
 static constexpr const char *CONFIG_CHAR_UUID = "d1c0c0a3-6b48-4b2a-9b1d-59f9f2b0a1e1";
@@ -68,6 +66,9 @@ static constexpr size_t MIN_USEFUL_MTU = 128;
 /// CBOR encoding buffer size — Status, Measures, History, and Config deltas.
 static constexpr size_t CBOR_BUF_SIZE = 256;
 
+/// Route list pages with three maximum-length names and top-level ver need 257 bytes.
+static constexpr size_t HISTORY_CBOR_BUF_SIZE = 272;
+
 /// Full Config snapshot (READ) buffer — sized to the 512-byte ATT attribute
 /// ceiling that Read-Long can serve, giving the snapshot room to grow.
 static constexpr size_t CONFIG_SNAPSHOT_BUF_SIZE = 512;
@@ -85,9 +86,12 @@ static constexpr size_t STATUS_DELTA_BUF_SIZE = 64;
 // real negotiated MTU, NimBLE truncates the single PDU; the client detects the
 // CBOR decode failure and re-READs the authoritative full snapshot.
 
-/// RoutePointWire: packed binary format, 56 bytes per point.
-static constexpr size_t ROUTE_POINT_WIRE_SIZE = 56;
-static constexpr size_t MEASUREMENT_WIRE_SIZE = 39;
+/// Packed History record formats, independent of the storage format.
+static constexpr uint8_t ROUTE_WIRE_VERSION = 2;
+static constexpr uint8_t MEASUREMENT_WIRE_VERSION = 2;
+static constexpr size_t ROUTE_POINT_WIRE_SIZE = 60;
+static constexpr size_t MEASUREMENT_WIRE_SIZE = 43;
+static constexpr uint16_t HISTORY_RAW_INVALID = 0;
 
 /// History notification tag bytes.
 static constexpr uint8_t HISTORY_TAG_CBOR = 0x00;
@@ -105,7 +109,7 @@ static constexpr uint16_t HISTORY_READ_BATCH = 4;
 static constexpr uint32_t NOTIFY_RETRY_DELAY_MS = 1;
 
 /// Maximum number of tracking sessions per BLE History list notification.
-/// Three named sessions can use 252 CBOR bytes plus the one-byte History tag.
+/// Three named sessions can use 257 CBOR bytes plus the one-byte History tag.
 static constexpr uint16_t SESSIONS_PER_PAGE = 3;
 
 namespace {
@@ -532,8 +536,6 @@ BleService::BleService(RtosQueueHandle event_queue, StorageService &storage,
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-#ifndef TEST_HOST
-
 bool BleService::init(const char *serial, const char *model, const char *firmware_version) {
   if (!init_stack_and_register(serial, model, firmware_version)) {
     return false;
@@ -635,6 +637,12 @@ bool BleService::init_stack_and_register(const char *serial, const char *model,
     return false;
   }
 
+  if (!_battery.init(*_server, AgBleProperty::READ_AUTHEN)) {
+    AG_LOGE(TAG, "Battery Service registration failed");
+    deinit();
+    return false;
+  }
+
   // --- Callbacks ---
   _server->set_connect_callback([this](uint16_t conn_handle) { on_connect(conn_handle); });
   _server->set_disconnect_callback(
@@ -654,8 +662,6 @@ bool BleService::init_stack_and_register(const char *serial, const char *model,
   return true;
 }
 
-#endif // TEST_HOST
-
 bool BleService::start_advertising() {
   if (_initialized) {
     return true;
@@ -667,7 +673,9 @@ bool BleService::start_advertising() {
     return false;
   }
 
-  if (!_server->add_advertised_service_uuid(SERVICE_UUID)) {
+  // Expose battery capability to clients that discover by advertised service.
+  if (!_server->add_advertised_service_uuid(SERVICE_UUID) ||
+      !_server->add_advertised_service_uuid(BATTERY_SERVICE_UUID)) {
     AG_LOGE(TAG, "add_advertised_service_uuid failed");
     return false;
   }
@@ -711,6 +719,7 @@ void BleService::deinit() {
   _status_char = nullptr;
   _config_char = nullptr;
   _history_char = nullptr;
+  _battery.reset();
 
   AG_LOGI(TAG, "deinitialized");
 }
@@ -908,6 +917,30 @@ void BleService::notify_measures(const MeasuresAGo &measures, const GpsData &gps
 // ---------------------------------------------------------------------------
 // Data output: Status
 // ---------------------------------------------------------------------------
+
+void BleService::update_battery(const PowerSnapshot &power) {
+  BleBatteryState state{};
+  state.percentage = power.battery_percentage;
+  // Go has one installed battery and no wireless power input.
+  state.wireless_power = BleBatteryExternalPower::No;
+  if (power.charger_status.is_power_source_valid()) {
+    state.wired_power = bms_power_source_has_external_input(power.charger_status.power_source)
+                            ? BleBatteryExternalPower::Yes
+                            : BleBatteryExternalPower::No;
+  }
+  if (is_bms_charging(power.charging_status)) {
+    state.charge_state = BleBatteryChargeState::Charging;
+  } else if (power.charging_status == BmsChargingState::NotCharging ||
+             power.charging_status == BmsChargingState::ChargeTerminationDone) {
+    if (state.wired_power == BleBatteryExternalPower::No) {
+      state.charge_state = BleBatteryChargeState::DischargingActive;
+    } else if (state.wired_power == BleBatteryExternalPower::Yes) {
+      state.charge_state = BleBatteryChargeState::DischargingInactive;
+    }
+  }
+
+  _battery.update(state, is_authenticated());
+}
 
 void BleService::update_status(const PowerSnapshot &power, const GpsData &gps, uint32_t session_id,
                                TrackingState tracking_state, uint32_t remaining_minutes) {
@@ -1116,16 +1149,19 @@ void BleService::handle_history_list() {
     uint16_t page_count = std::min(static_cast<uint16_t>(SESSIONS_PER_PAGE),
                                    static_cast<uint16_t>(session_count - start));
 
-    // Encode: {"type":"sessions","sessions":[...],"pg":N,"tpg":N,"cnt":N}
-    uint8_t buf[CBOR_BUF_SIZE];
+    // Encode: {"type":"sessions","ver":2,"sessions":[...],"pg":N,"tpg":N,"cnt":N}
+    uint8_t buf[HISTORY_CBOR_BUF_SIZE];
     CborEncoder encoder;
     cbor_encoder_init(&encoder, buf, sizeof(buf), 0);
 
     CborEncoder map;
-    cbor_encoder_create_map(&encoder, &map, 5);
+    cbor_encoder_create_map(&encoder, &map, 6);
 
     cbor_encode_text_stringz(&map, BLE_KEY_TYPE);
     cbor_encode_text_stringz(&map, BLE_VAL_TYPE_SESSIONS);
+
+    cbor_encode_text_stringz(&map, BLE_KEY_VER);
+    cbor_encode_uint(&map, ROUTE_WIRE_VERSION);
 
     cbor_encode_text_stringz(&map, BLE_KEY_SESSIONS);
     CborEncoder arr;
@@ -1354,7 +1390,7 @@ bool BleService::send_history_cbor(const uint8_t *cbor_data, size_t cbor_len) {
   }
 
   // Prepend tag byte 0x00
-  uint8_t tagged[CBOR_BUF_SIZE + 1];
+  uint8_t tagged[HISTORY_CBOR_BUF_SIZE + 1];
   tagged[0] = HISTORY_TAG_CBOR;
   size_t total = 1 + cbor_len;
   if (total > sizeof(tagged)) {
@@ -1414,7 +1450,7 @@ bool BleService::send_history_binary(uint16_t first_point_index, const uint8_t *
 // ---------------------------------------------------------------------------
 
 void BleService::route_point_to_wire(const RoutePoint &point, uint8_t *out) {
-  // 56 bytes, packed little-endian.
+  // 60 bytes, packed little-endian.
   // Use memcpy for type-punning safety (platform is little-endian on ESP32).
 
   size_t offset = 0;
@@ -1474,6 +1510,10 @@ void BleService::history_sensors_to_wire(const MeasuresAGo &sensors, float batte
     offset += sizeof(v);
   };
   auto write_u8 = [&](uint8_t v) { out[offset++] = v; };
+  auto write_u16 = [&](uint16_t v) {
+    out[offset++] = static_cast<uint8_t>(v);
+    out[offset++] = static_cast<uint8_t>(v >> 8);
+  };
 
   // Sensor data — use sentinel values for invalid fields
   const auto &th = sensors.temp_hum_a;
@@ -1501,6 +1541,14 @@ void BleService::history_sensors_to_wire(const MeasuresAGo &sensors, float batte
   // battery_percentage (1) — 0–100 valid, 255 = invalid
   write_u8(battery_percentage >= 0.0f ? static_cast<uint8_t>(battery_percentage)
                                       : static_cast<uint8_t>(255));
+
+  // Export reserves zero for unavailable raw gas readings, including a literal raw zero.
+  write_u16(tvoc_nox.is_tvoc_raw_valid() && tvoc_nox.tvoc_raw <= UINT16_MAX
+                ? static_cast<uint16_t>(tvoc_nox.tvoc_raw)
+                : HISTORY_RAW_INVALID);
+  write_u16(tvoc_nox.is_nox_raw_valid() && tvoc_nox.nox_raw <= UINT16_MAX
+                ? static_cast<uint16_t>(tvoc_nox.nox_raw)
+                : HISTORY_RAW_INVALID);
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,6 +1582,10 @@ size_t BleService::encode_measures(uint8_t *buf, size_t buf_size, const Measures
   if (m.tvoc_nox.is_tvoc_index_valid())
     field_count++;
   if (m.tvoc_nox.is_nox_index_valid())
+    field_count++;
+  if (m.tvoc_nox.is_tvoc_raw_valid())
+    field_count++;
+  if (m.tvoc_nox.is_nox_raw_valid())
     field_count++;
 
   if (m.pressure.is_pressure_valid())
@@ -1594,6 +1646,14 @@ size_t BleService::encode_measures(uint8_t *buf, size_t buf_size, const Measures
   if (m.tvoc_nox.is_nox_index_valid()) {
     cbor_encode_text_stringz(&map, BLE_KEY_NOX);
     cbor_encode_uint(&map, static_cast<uint64_t>(m.tvoc_nox.nox_index));
+  }
+  if (m.tvoc_nox.is_tvoc_raw_valid()) {
+    cbor_encode_text_stringz(&map, BLE_KEY_TVOC_RAW);
+    cbor_encode_uint(&map, static_cast<uint64_t>(m.tvoc_nox.tvoc_raw));
+  }
+  if (m.tvoc_nox.is_nox_raw_valid()) {
+    cbor_encode_text_stringz(&map, BLE_KEY_NOX_RAW);
+    cbor_encode_uint(&map, static_cast<uint64_t>(m.tvoc_nox.nox_raw));
   }
 
   if (m.pressure.is_pressure_valid()) {
@@ -2083,6 +2143,9 @@ static bool str_to_gps_mode(const char *s, GpsMode &mode) {
 
 /// Reverse mapping: CBOR "cmd" string -> BleCommand enum.
 static BleCommand str_to_ble_command(const char *s) {
+  if (strcmp(s, BLE_VAL_CMD_REFRESH) == 0) {
+    return BleCommand::Refresh;
+  }
   if (strcmp(s, BLE_VAL_CMD_CO2_CAL) == 0) {
     return BleCommand::Co2Calibration;
   }
@@ -2119,6 +2182,8 @@ static BleCommand str_to_ble_command(const char *s) {
 /// Forward mapping: BleCommand enum -> wire string for CBOR responses.
 static const char *ble_command_to_str(BleCommand cmd) {
   switch (cmd) {
+  case BleCommand::Refresh:
+    return BLE_VAL_CMD_REFRESH;
   case BleCommand::Co2Calibration:
     return BLE_VAL_CMD_CO2_CAL;
   case BleCommand::ClearData:
@@ -2716,7 +2781,7 @@ void BleService::begin_export(uint32_t id, uint32_t count, bool measurements) {
   uint8_t buf[CBOR_BUF_SIZE];
   CborEncoder encoder, map;
   cbor_encoder_init(&encoder, buf, sizeof(buf), 0);
-  cbor_encoder_create_map(&encoder, &map, measurements ? 6 : 4);
+  cbor_encoder_create_map(&encoder, &map, measurements ? 6 : 5);
   cbor_encode_text_stringz(&map, "type");
   cbor_encode_text_stringz(&map, "started");
   cbor_encode_text_stringz(&map, "session");
@@ -2725,11 +2790,11 @@ void BleService::begin_export(uint32_t id, uint32_t count, bool measurements) {
   cbor_encode_uint(&map, count);
   cbor_encode_text_stringz(&map, "pt_size");
   cbor_encode_uint(&map, measurements ? MEASUREMENT_WIRE_SIZE : ROUTE_POINT_WIRE_SIZE);
+  cbor_encode_text_stringz(&map, BLE_KEY_VER);
+  cbor_encode_uint(&map, measurements ? MEASUREMENT_WIRE_VERSION : ROUTE_WIRE_VERSION);
   if (measurements) {
     cbor_encode_text_stringz(&map, "kind");
     cbor_encode_text_stringz(&map, "measurements");
-    cbor_encode_text_stringz(&map, "version");
-    cbor_encode_uint(&map, 1);
   }
   cbor_encoder_close_container(&encoder, &map);
   if (!send_history_cbor(buf, cbor_encoder_get_buffer_size(&encoder, buf))) {
@@ -2797,7 +2862,7 @@ void BleService::send_history_done(uint32_t sent) {
 }
 
 void BleService::measurement_to_wire(const MeasurementLogRecord &record, uint8_t *out) {
-  // Version 1: LE int64 UTC (0 unknown), followed by the shared sensor payload.
+  // LE int64 UTC (0 unknown), followed by the shared sensor payload.
   const uint64_t utc = static_cast<uint64_t>(record.timestamp);
   for (size_t i = 0; i < sizeof(utc); ++i) {
     out[i] = static_cast<uint8_t>(utc >> (8 * i));
@@ -2827,17 +2892,19 @@ void BleService::handle_measurement_list(uint32_t after) {
   uint8_t buf[CBOR_BUF_SIZE];
   CborEncoder encoder, map, list, entry;
   cbor_encoder_init(&encoder, buf, sizeof(buf), 0);
-  cbor_encoder_create_map(&encoder, &map, 4);
+  cbor_encoder_create_map(&encoder, &map, 5);
   cbor_encode_text_stringz(&map, "type");
   cbor_encode_text_stringz(&map, "list");
   cbor_encode_text_stringz(&map, "kind");
   cbor_encode_text_stringz(&map, "measurements");
+  cbor_encode_text_stringz(&map, BLE_KEY_VER);
+  cbor_encode_uint(&map, MEASUREMENT_WIRE_VERSION);
   cbor_encode_text_stringz(&map, "next");
   cbor_encode_uint(&map, found ? info.sequence : 0);
   cbor_encode_text_stringz(&map, "logs");
   cbor_encoder_create_array(&map, &list, found ? 1 : 0);
   if (found) {
-    cbor_encoder_create_map(&list, &entry, 5);
+    cbor_encoder_create_map(&list, &entry, 4);
     cbor_encode_text_stringz(&entry, "session");
     cbor_encode_uint(&entry, info.sequence);
     cbor_encode_text_stringz(&entry, "count");
@@ -2846,8 +2913,6 @@ void BleService::handle_measurement_list(uint32_t after) {
     cbor_encode_int(&entry, info.first_timestamp);
     cbor_encode_text_stringz(&entry, "last_ts");
     cbor_encode_int(&entry, info.last_timestamp);
-    cbor_encode_text_stringz(&entry, "version");
-    cbor_encode_uint(&entry, 1);
     cbor_encoder_close_container(&list, &entry);
   }
   cbor_encoder_close_container(&map, &list);
