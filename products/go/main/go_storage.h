@@ -11,8 +11,8 @@
  *   by NandStorage. Survives power-off. One binary file per tracking session;
  *   route files are stored at <mount_path>/routes/route_NNNNN.bin, where
  *   NNNNN is the 5-digit session ID (10000–99999).
- *   Idle measurement logs use numbered files under <mount_path>/measures/.
- *   Routes and measurement logs share one active writer.
+ *   Measurement logs use numbered files under <mount_path>/measures/.
+ *   Routes and measurement logs use independent writers.
  *
  * No independent task — all methods are called synchronously by the
  * orchestrator.
@@ -174,7 +174,7 @@ public:
 
   /// Open a fresh route file. Refuses if the file already exists (no
   /// truncating-open), if NAND is unmounted, if the session ID is zero,
-  /// or if a writer is already active. On success the empty file is fsync'd
+  /// or if a route is already active. On success the empty file is fsync'd
   /// so its directory entry is durable before this returns. On failure no state leaks: ids and
   /// counts stay 0, no half-open handle.
   /// Stale companion/temporary metadata is removed before creating a new file;
@@ -298,8 +298,7 @@ public:
 
   /// Append one raw measurement, reopening or creating a log as needed.
   /// Rotates at LOG_RECORD_LIMIT or low space and reclaims oldest eligible logs.
-  /// Syncs the first post-open append, then on appends when the sync interval
-  /// has elapsed. Returns false if a route is active or storage work fails.
+  /// Syncs each append. Returns false if storage work fails.
   /// A sync failure may occur after the record has already been written.
   bool append_measurement(const MeasurementLogRecord &record);
 
@@ -320,8 +319,7 @@ public:
   /// Reopen a log for append, removing any incomplete trailing record.
   /// Missing or invalid files clear the selected sequence and return true so
   /// the next append can create a new log. I/O failures return false and retain
-  /// the requested sequence for retry. Refuses while a route is active or a
-  /// different measurement log is open.
+  /// the requested sequence for retry. Refuses while a different log is open.
   bool resume_measurements(uint32_t sequence);
 
   /// Find the readable log with the lowest sequence greater than @p after.
@@ -380,11 +378,11 @@ private:
   mutable MetadataMutex _metadata_mutex;
   std::unique_lock<MetadataMutex> lock_route_metadata() const;
 
-  // One active writer. A nonzero session ID identifies a route; zero identifies a log.
-  FILE *_write_file = nullptr;
+  FILE *_route_file = nullptr;
   uint32_t _current_session_id = 0;
   uint32_t _current_point_count = 0;
 
+  FILE *_log_file = nullptr;
   uint32_t _log_sequence = 0;
   uint32_t _log_count = 0;
   uint32_t _protected_log = 0;
@@ -397,7 +395,7 @@ private:
   // One filesystem query; outputs are valid only on success.
   bool query_space(uint64_t &total_bytes, uint64_t &free_bytes) const;
 
-  /// Timestamp (ms) of the last successful fsync. `FSYNC_ANCHOR_NONE` =
+  /// Timestamp (ms) of the last successful route fsync. `FSYNC_ANCHOR_NONE` =
   /// no anchor yet, forces the next append to sync unconditionally.
   static constexpr uint32_t FSYNC_ANCHOR_NONE = UINT32_MAX;
   uint32_t _last_fsync_ms = FSYNC_ANCHOR_NONE;
@@ -407,8 +405,8 @@ private:
 #endif
 
   /// Shared writer lifecycle for routes and measurement logs.
-  bool flush_and_sync_writer();
-  bool close_writer();
+  bool flush_and_sync_writer(FILE *file);
+  bool close_writer(FILE *&file);
 
   /// Ensure `<mount_path>/routes/` exists; false on mount or mkdir failure.
   bool ensure_route_dir() const;

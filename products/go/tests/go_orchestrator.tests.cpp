@@ -78,6 +78,10 @@ extern bool sensor_stopped;
 extern bool sensor_stop_sleep_pm;
 extern bool measurement_requested;
 extern uint32_t measurement_request_count;
+extern int measurement_appends;
+extern int measurement_closes;
+extern bool measurements_cleared;
+extern MeasurementLogRecord last_measurement;
 extern MeasurementOrigin last_measurement_origin;
 extern uint8_t last_iterations;
 extern SensorGroup last_groups;
@@ -622,7 +626,11 @@ class OrchestratorTestAccess {
 public:
   static bool wifi_fallback(const Orchestrator &o) { return o._wifi_fallback; }
   static void start_measurement(Orchestrator &o, MeasurementOrigin origin) {
-    o._sensors.start_measurement(origin);
+    if (origin == MeasurementOrigin::Scheduled) {
+      o._sensors.start_schedule(o.sensor_policy());
+    } else {
+      o._sensors.start_measurement(origin);
+    }
   }
   static void ready(Orchestrator &o) {
     o._connectivity = o._settings.wifi_enabled ? Orchestrator::ConnectivityState::Wifi
@@ -705,15 +713,13 @@ public:
     return o._tracking_status_refresh_deadline_ms;
   }
   static uint32_t last_measurement_ms(const Orchestrator &o) {
-    return o._sensors._last_measurement_ms;
+    return o._tracking.active() ? o._sensors._last_tracking_ms : o._sensors._last_regular_ms;
   }
   static uint32_t snackbar_refresh_deadline_ms(const Orchestrator &o) {
     return o._snackbar_refresh_deadline_ms;
   }
   static GoSettings &settings(Orchestrator &o) { return o._settings; }
-  static void set_last_measurement_ms(Orchestrator &o, uint32_t v) {
-    o._sensors._last_measurement_ms = v;
-  }
+  static void set_last_measurement_ms(Orchestrator &o, uint32_t v) { o._sensors.rebase(v); }
 
   // Direct method access
   static bool is_gps_active(const Orchestrator &o) { return o.is_gps_active(); }
@@ -3116,6 +3122,7 @@ TEST_CASE("tracking timing: invalid transition time changes timing validity not 
     CHECK(tracking_elapsed_s(A::tracking_timing(orch), 160) == 60);
     CHECK(tracking_recording_s(A::tracking_timing(orch), 160) == TRACKING_TIME_INVALID_S);
     f.mock_rtos.retained_time_ms = 160000;
+    A::start_measurement(orch, MeasurementOrigin::Scheduled);
     A::on_sensor_data(orch, MeasuresAGo{});
     CHECK(A::tracking_timing(orch).last_record_s == 160);
     CHECK(tracking_last_record_age_s(A::tracking_timing(orch), 170) == 10);
@@ -3149,6 +3156,7 @@ TEST_CASE("tracking timing: only accepted scheduled route points advance last-re
 
   SECTION("Rejected write") {
     test_spy::append_route_point_result = false;
+    A::start_measurement(orch, MeasurementOrigin::Scheduled);
     A::on_sensor_data(orch, MeasuresAGo{});
     CHECK(A::tracking_timing(orch).last_record_s == 110);
     CHECK(f.storage_service.current_route_point_count() == 1);
@@ -3156,17 +3164,20 @@ TEST_CASE("tracking timing: only accepted scheduled route points advance last-re
   SECTION("Accepted write followed by sync failure") {
     test_spy::append_route_point_result = false;
     test_spy::append_accepts_before_error = true;
+    A::start_measurement(orch, MeasurementOrigin::Scheduled);
     A::on_sensor_data(orch, MeasuresAGo{});
     CHECK(A::tracking_timing(orch).last_record_s == 120);
     CHECK(f.storage_service.current_route_point_count() == 2);
   }
   SECTION("Accepted write with invalid time invalidates the previous age") {
     f.mock_rtos.retained_time_ms = UINT64_MAX;
+    A::start_measurement(orch, MeasurementOrigin::Scheduled);
     A::on_sensor_data(orch, MeasuresAGo{});
     CHECK(A::tracking_timing(orch).last_record_s == TRACKING_TIME_INVALID_S);
     CHECK(f.storage_service.current_route_point_count() == 2);
     CHECK(A::tracking_timing(orch).session_started_s == 100);
     f.mock_rtos.retained_time_ms = 130000;
+    A::start_measurement(orch, MeasurementOrigin::Scheduled);
     A::on_sensor_data(orch, MeasuresAGo{});
     CHECK(A::tracking_timing(orch).last_record_s == 130);
   }
@@ -3182,6 +3193,7 @@ TEST_CASE("tracking timing: only accepted scheduled route points advance last-re
     REQUIRE(A::pause_tracking(orch));
     const auto paused = A::tracking_timing(orch);
     f.mock_rtos.retained_time_ms = 130000;
+    A::start_measurement(orch, MeasurementOrigin::Scheduled);
     A::on_sensor_data(orch, MeasuresAGo{});
     check_tracking_timing(A::tracking_timing(orch), paused);
     CHECK(A::tracking_state(orch) == TrackingState::Paused);
@@ -3218,6 +3230,9 @@ TEST_CASE("Tracking adopts a delayed GPS sample at the complete-record boundary"
   const auto session = A::tracking_session_id(orch);
   auto record_at = [&](uint64_t ms) {
     f.mock_rtos.retained_time_ms = ms;
+    if (test_spy::cache_measurement_count != 0) {
+      A::start_measurement(orch, MeasurementOrigin::Scheduled);
+    }
     A::on_sensor_data(orch, MeasuresAGo{});
     return test_spy::last_route_point.timestamp;
   };
@@ -3259,6 +3274,8 @@ TEST_CASE("Tracking adopts BLE time while paused and ignores earlier GPS samples
   test_wall_time = start_s;
   f.mock_rtos.retained_time_ms = 5000;
   REQUIRE(A::start_tracking(orch));
+  MeasuresAGo sample{};
+  sample.pm_a.pm_25 = 10;
   Event sync{};
   sync.type = EventType::GpsTimeSynced;
   sync.clock_sync = {1800000000, 4999}; // accepted before this session
@@ -3266,7 +3283,7 @@ TEST_CASE("Tracking adopts BLE time while paused and ignores earlier GPS samples
   sync.clock_sync = {100, 5000}; // invalid UTC
   A::dispatch(orch, sync);
   CHECK(test_spy::metadata_attempts == 0);
-  A::on_sensor_data(orch, MeasuresAGo{});
+  A::on_sensor_data(orch, sample);
   REQUIRE(A::pause_tracking(orch));
   f.mock_rtos.retained_time_ms = 15000;
   test_spy::ble_pending_config_len = 1;
@@ -3282,16 +3299,18 @@ TEST_CASE("Tracking adopts BLE time while paused and ignores earlier GPS samples
   CHECK(test_spy::route_metadata.prefix_count == 1);
   REQUIRE(A::resume_tracking(orch));
   f.mock_rtos.retained_time_ms = 25000;
-  A::on_sensor_data(orch, MeasuresAGo{});
+  A::start_measurement(orch, MeasurementOrigin::Scheduled);
+  A::on_sensor_data(orch, sample);
   CHECK(test_spy::last_route_point.timestamp == 1800000020);
   A::stop_tracking(orch);
+  A::on_sensor_data(orch, sample); // Complete the return-to-Idle read.
   test_wall_time = start_s;
   REQUIRE(A::start_tracking(orch));
   sync.clock_sync = {1800000010, 15000}; // delayed event from the stopped session
   A::dispatch(orch, sync);
   test_wall_time = 1800099999;
   f.mock_rtos.retained_time_ms += 10000;
-  A::on_sensor_data(orch, MeasuresAGo{});
+  A::on_sensor_data(orch, sample);
   CHECK(test_spy::last_route_point.timestamp == start_s + 10);
   A::stop_tracking(orch);
   CHECK(test_spy::metadata_attempts == 1);
@@ -3452,7 +3471,8 @@ TEST_CASE("pause/resume: keep session, GPS and live data; record results only wh
   REQUIRE(A::resume_tracking(orch));
   CHECK(test_spy::ble_notify_tracking_status_count == 2);
 
-  // The first result processed after Resume is eligible for route recording.
+  // A new tracking request after Resume can append to the route.
+  A::start_measurement(orch, MeasurementOrigin::Scheduled);
   A::dispatch(orch, reading);
   CHECK(test_spy::route_point_appended);
   CHECK(test_spy::last_route_point.sensors.co2.co2 == 555);
@@ -9188,7 +9208,7 @@ TEST_CASE("SensorLifecycle shares the scheduled read when BLE warmup reaches the
   constexpr SensorLifecycle::Policy policy{300000, false};
   uint32_t now = UINT32_MAX - 10000;
   ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
-  sensors.rebase(now - policy.interval_ms + 5000);
+  sensors.rebase(now - policy.idle_interval_ms + 5000);
   sensors.request_ble_refresh();
   sensors.try_refresh(policy);
   CHECK_FALSE(test_spy::measurement_requested);
@@ -9212,7 +9232,42 @@ TEST_CASE("SensorLifecycle shares the scheduled read when BLE warmup reaches the
   sensors.on_pm_event(EventType::PmSensorAsleep, policy);
   CHECK_FALSE(sensors.blocks_sleep());
   CHECK(sensors.next_timeout_ms(now, policy) ==
-        policy.interval_ms - 25000 - CONFIG_SENSOR_WARMUP_DURATION_MS);
+        policy.idle_interval_ms - 25000 - CONFIG_SENSOR_WARMUP_DURATION_MS);
+}
+
+TEST_CASE("PM pre-wake follows the earlier of two schedules across uptime rollover",
+          "[SensorLifecycle][logs]") {
+  PmSleepFixture f;
+  SensorLifecycle sensors{f.sensor_producer, f.power_service};
+  SensorLifecycle::Policy policy{.idle_interval_ms = 300000,
+                                 .peripheral_test = false,
+                                 .tracking_interval_ms = 900000,
+                                 .log_measurements = true,
+                                 .recording = true};
+  uint32_t now = UINT32_MAX - 10000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  sensors.on_pm_event(EventType::PmPrepared, policy);
+  sensors.start_schedule(policy);
+  auto result = sensors.measurement_done();
+  REQUIRE(result.log);
+  REQUIRE(result.route);
+  sensors.sleep_pm_if_idle(policy);
+  REQUIRE(test_spy::pm_sleep_requested);
+  sensors.on_pm_event(EventType::PmSensorAsleep, policy);
+  CHECK(sensors.next_timeout_ms(now, policy) == 300000 - CONFIG_SENSOR_WARMUP_DURATION_MS);
+  now += 300000 - CONFIG_SENSOR_WARMUP_DURATION_MS;
+  sensors.check_timers(now, policy);
+  REQUIRE(test_spy::prepare_requested);
+  now += CONFIG_SENSOR_WARMUP_DURATION_MS;
+  sensors.on_pm_event(EventType::PmPrepared, policy);
+  sensors.check_timers(now, policy);
+  result = sensors.measurement_done();
+  CHECK(result.log);
+  CHECK_FALSE(result.route);
+  now += 60000;
+  policy.tracking_interval_ms = 60000;
+  sensors.interval_changed(policy, false, true);
+  CHECK(sensors.log_remaining_ms(now, policy) == 240000);
 }
 
 TEST_CASE("SensorLifecycle keeps a running sweep exclusive after the test screen closes",
@@ -9220,7 +9275,7 @@ TEST_CASE("SensorLifecycle keeps a running sweep exclusive after the test screen
   PmSleepFixture f;
   SensorLifecycle sensors{f.sensor_producer, f.power_service};
   SensorLifecycle::Policy policy{60000, true};
-  uint32_t now = policy.interval_ms;
+  uint32_t now = policy.idle_interval_ms;
   ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
   sensors.on_pm_event(EventType::PmPrepared, policy);
   REQUIRE(sensors.try_start_test());
@@ -9237,7 +9292,7 @@ TEST_CASE("SensorLifecycle keeps a running sweep exclusive after the test screen
   CHECK(test_spy::measurement_request_count == 1);
   CHECK(test_spy::last_measurement_origin == MeasurementOrigin::Refresh);
   CHECK_FALSE(sensors.ble_refresh_busy());
-  CHECK(sensors.measurement_done());
+  CHECK(sensors.measurement_done().shake);
   CHECK_FALSE(sensors.shake_pending());
   CHECK(sensors.next_timeout_ms(now, policy) == 0);
   sensors.check_timers(now, policy);
@@ -9263,7 +9318,7 @@ TEST_CASE("SensorLifecycle cancels refresh ownership and timers across a produce
   CHECK(test_spy::sensor_stop_sleep_pm);
   CHECK_FALSE(sensors.shake_pending());
   CHECK_FALSE(sensors.ble_refresh_busy());
-  now += policy.interval_ms;
+  now += policy.idle_interval_ms;
   CHECK(sensors.next_timeout_ms(now, policy) == UINT32_MAX);
   sensors.check_timers(now, policy);
   CHECK_FALSE(test_spy::prepare_requested);
@@ -9272,11 +9327,11 @@ TEST_CASE("SensorLifecycle cancels refresh ownership and timers across a produce
   sensors.resume();
   policy.paused = false;
   sensors.rebase(now);
-  sensors.request_scheduled();
+  sensors.start_schedule(policy);
   sensors.on_pm_event(EventType::PmPrepared, policy);
   CHECK(test_spy::measurement_request_count == 1);
-  CHECK_FALSE(sensors.measurement_done());
-  CHECK(sensors.next_timeout_ms(now, policy) == policy.interval_ms);
+  CHECK_FALSE(sensors.measurement_done().shake);
+  CHECK(sensors.next_timeout_ms(now, policy) == policy.idle_interval_ms);
   sensors.sleep_pm_if_idle(policy);
   CHECK(test_spy::pm_sleep_requested);
 }
@@ -14311,6 +14366,7 @@ TEST_CASE(
   ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
   REQUIRE(A::start_tracking(orch));
   CHECK(A::settings(orch).active_measure_interval_seconds(A::tracking_state(orch)) == 17);
+  A::on_sensor_data(orch, MeasuresAGo{});
   const auto id = A::tracking_session_id(orch);
   REQUIRE(A::pause_tracking(orch));
   CHECK(A::settings(orch).active_measure_interval_seconds(A::tracking_state(orch)) == 17);
@@ -16033,10 +16089,14 @@ TEST_CASE("Silent tracking boot consumes intent before starting one new session"
 TEST_CASE("Silent tracking restart restores displayed readings before the first measurement",
           "[Orchestrator][gps_restart][display]") {
   TrackingStartSnapshot saved{};
+  uint32_t now = 0;
   bool snapshot_saved = false;
   bool snapshot_erased = false;
   {
     TestFixture f;
+    f.settings.log_measurements = true;
+    f.settings.idle_interval_seconds = 300;
+    ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
     auto orch = f.make_orchestrator();
     MeasuresAGo sample{};
     sample.co2.co2 = 654;
@@ -16047,7 +16107,10 @@ TEST_CASE("Silent tracking restart restores displayed readings before the first 
     sample.tvoc_nox.nox_index = 3;
     sample.pressure.pressure = 1005.0f;
     sample.pressure.altitude = 80.0f;
+    REQUIRE(f.storage_service.resume_measurements(42));
+    A::start_measurement(orch, MeasurementOrigin::Scheduled);
     A::on_sensor_data(orch, sample);
+    now = 240000;
     test_spy::gps_remaining_ms = 300000;
     REQUIRE_CALL(f.mock_config, set_blob(trompeloeil::_, trompeloeil::_, sizeof(saved)))
         .WITH(std::strcmp(_1, "trk_snap") == 0)
@@ -16064,10 +16127,17 @@ TEST_CASE("Silent tracking restart restores displayed readings before the first 
     CHECK(saved.co2_ppm == sample.co2.co2);
     CHECK(saved.pm25_ugm3 == sample.pm_a.pm_25);
     CHECK(saved.duration_minutes == 30);
+    CHECK(saved.measurement_log_sequence == 42);
+    CHECK(saved.log_remaining_ms == 60000);
   }
 
   TestFixture f;
   f.settings.onboarding_done = true;
+  f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = 300;
+  f.settings.tracking_interval_seconds = 900;
+  now = 1000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
   auto orch = f.make_orchestrator();
   REQUIRE_CALL(f.mock_config, get_blob(trompeloeil::_, trompeloeil::_, sizeof(saved)))
       .WITH(std::strcmp(_1, "trk_snap") == 0)
@@ -16114,9 +16184,22 @@ TEST_CASE("Silent tracking restart restores displayed readings before the first 
 
   MeasuresAGo fresh{};
   fresh.co2.co2 = 800;
+  fresh.pm_a.pm_25 = 10;
   A::on_sensor_data(orch, fresh);
   CHECK(A::first_measurement_done(orch));
   CHECK(A::corrected_measures(orch).co2.co2 == 800);
+  CHECK(test_spy::route_point_counts[A::tracking_session_id(orch)] == 1);
+  CHECK(f.storage_service.current_measurement_log() == 42);
+  CHECK(test_spy::measurement_appends == 0);
+  now += 59999;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 1);
+  ++now;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 2);
+  A::on_sensor_data(orch, fresh);
+  CHECK(test_spy::measurement_appends == 1);
+  CHECK(f.storage_service.current_measurement_log() == 42);
   CHECK(test_spy::route_point_counts[A::tracking_session_id(orch)] == 1);
 }
 
@@ -16412,43 +16495,213 @@ TEST_CASE("Automatic saved-network connections retry every failure until timeout
   CHECK(f.ui_manager.current_screen() != Screen::Provisioning);
 }
 
-namespace test_spy {
-extern int measurement_appends;
-extern int measurement_closes;
-extern bool measurements_cleared;
-extern MeasurementLogRecord last_measurement;
-} // namespace test_spy
-
-TEST_CASE("Measurement logging records raw Idle samples and suspends throughout tracking",
+TEST_CASE("Five-minute logging survives faster tracking, pause, resume and stop",
           "[Orchestrator][logs]") {
   TestFixture f;
   f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = 300;
+  f.settings.tracking_interval_seconds = 10;
+  f.settings.gps_mode = GpsMode::AlwaysOff;
   auto orch = f.make_orchestrator();
-  CHECK(f.ui_manager.build_values(A::build_context(orch)).header.logging_active);
+  const bool timed = GENERATE(false, true);
+  uint32_t now = 0; // 09:02
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
   MeasuresAGo raw{};
   raw.pm_a.pm_25 = 12.5f;
   raw.temp_hum_a.temperature = 23;
+  A::start_measurement(orch, MeasurementOrigin::Scheduled);
   A::on_sensor_data(orch, raw);
-  CHECK(test_spy::measurement_appends == 1);
+  REQUIRE(test_spy::measurement_appends == 1);
   CHECK(test_spy::last_measurement.sensors.pm_a.pm_25 == raw.pm_a.pm_25);
   CHECK(test_spy::last_measurement.sensors.temp_hum_a.humidity == MeasuresInvalid::HUMIDITY);
-  REQUIRE(A::start_tracking(orch));
-  CHECK_FALSE(f.ui_manager.build_values(A::build_context(orch)).header.logging_active);
-  CHECK(test_spy::measurement_closes > 0);
-  A::on_sensor_data(orch, raw);
-  CHECK(test_spy::measurement_appends == 1);
-  A::pause_tracking(orch);
-  CHECK_FALSE(f.ui_manager.build_values(A::build_context(orch)).header.logging_active);
-  A::on_sensor_data(orch, raw);
-  CHECK(test_spy::measurement_appends == 1);
-  CHECK(A::settings(orch).log_measurements);
-  A::stop_tracking(orch);
+  const auto sequence = f.storage_service.current_measurement_log();
+  REQUIRE(sequence != 0);
   CHECK(f.ui_manager.build_values(A::build_context(orch)).header.logging_active);
-  A::on_sensor_data(orch, raw);
-  CHECK(test_spy::measurement_appends == 2);
-  CHECK(test_spy::cache_measurement_called);
+  uint32_t session = 0;
+  for (now = 10000; now <= 1200000; now += 10000) {
+    CAPTURE(now);
+    f.mock_rtos.retained_time_ms = now;
+    const auto requests = test_spy::measurement_request_count;
+    if (now == 120000) { // 09:04
+      REQUIRE(A::start_tracking(orch, timed ? 15 : 0));
+      session = A::tracking_session_id(orch);
+    } else if (now == 420000) { // 09:09
+      REQUIRE(A::pause_tracking(orch));
+    } else if (now == 660000) { // 09:13
+      REQUIRE(A::resume_tracking(orch));
+    } else if (now == 1020000 && !timed) { // 09:19
+      A::stop_tracking(orch);
+    }
+    A::check_timers(orch);
+    const bool active = now >= 120000 && now < 1020000;
+    CHECK(A::tracking_active(orch) == active);
+    CHECK(f.ui_manager.build_values(A::build_context(orch)).header.logging_active == !active);
+    const bool reading = active || now == 1020000 || now == 1200000;
+    REQUIRE(test_spy::measurement_request_count == requests + reading);
+    if (reading) {
+      const auto points = test_spy::route_point_counts[session];
+      A::on_sensor_data(orch, raw);
+      CHECK(test_spy::route_point_counts[session] ==
+            points + (active && (now < 420000 || now >= 660000)));
+    }
+    CHECK(test_spy::measurement_appends == 1 + static_cast<int>(now / 300000));
+    CHECK(f.storage_service.current_measurement_log() == sequence);
+    CHECK(test_spy::measurement_closes == 0);
+  }
+  CHECK(test_spy::measurement_appends == 5);
   REQUIRE(A::clear_data(orch));
   CHECK(test_spy::measurements_cleared);
+}
+
+TEST_CASE("Log-only readings update live data and charts between slower tracking points",
+          "[Orchestrator][logs]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = 300;
+  f.settings.tracking_interval_seconds = 900;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 300000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  REQUIRE(A::start_tracking(orch));
+  for (int sample = 1; sample <= 4; ++sample) {
+    A::check_timers(orch);
+    REQUIRE(test_spy::measurement_request_count == sample);
+    MeasuresAGo data{};
+    data.co2.co2 = 500 + sample;
+    data.pm_a.pm_25 = 10;
+    A::on_sensor_data(orch, data);
+    CHECK(test_spy::measurement_appends == sample);
+    CHECK(test_spy::cache_measurement_count == sample);
+    CHECK(test_spy::last_cached_measurement.co2.co2 == data.co2.co2);
+    CHECK(test_spy::ble_last_measures.co2.co2 == data.co2.co2);
+    CHECK(test_spy::cloud_last_snapshot.co2.co2 == data.co2.co2);
+    CHECK(test_spy::last_measurement.sensors.co2.co2 == data.co2.co2);
+    CHECK(f.storage_service.current_route_point_count() == (sample == 4 ? 2 : 1));
+    CHECK(test_spy::last_route_point.sensors.co2.co2 == (sample == 4 ? 504 : 501));
+    now += 300000;
+  }
+}
+
+TEST_CASE("Offset schedules and interval edits only move the affected deadline",
+          "[Orchestrator][logs]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = 300;
+  f.settings.tracking_interval_seconds = 420;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 0;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  MeasuresAGo data{};
+  data.pm_a.pm_25 = 12;
+  A::start_measurement(orch, MeasurementOrigin::Scheduled);
+  A::on_sensor_data(orch, data);
+  now = 60000;
+  REQUIRE(A::start_tracking(orch));
+  A::on_sensor_data(orch, data);
+  auto check_reading = [&](uint32_t deadline, int logs, uint32_t points) {
+    CAPTURE(deadline);
+    const auto before = test_spy::measurement_request_count;
+    now = deadline - 1;
+    A::check_timers(orch);
+    CHECK(test_spy::measurement_request_count == before);
+    now = deadline;
+    A::check_timers(orch);
+    REQUIRE(test_spy::measurement_request_count == before + 1);
+    A::on_sensor_data(orch, data);
+    CHECK(test_spy::measurement_appends == logs);
+    CHECK(f.storage_service.current_route_point_count() == points);
+  };
+  check_reading(300000, 2, 1);
+  check_reading(480000, 2, 2);
+  check_reading(600000, 3, 2);
+  now = 650000;
+  const auto previous = A::settings(orch);
+  A::settings(orch).idle_interval_seconds = 360;
+  A::reschedule_sensor_timer(orch, previous);
+  check_reading(900000, 3, 3);
+  check_reading(1010000, 4, 3);
+}
+
+TEST_CASE("A read in flight retains its logging destination across session changes",
+          "[Orchestrator][logs]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = 300;
+  f.settings.tracking_interval_seconds = 300;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 300000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  A::check_timers(orch);
+  REQUIRE(A::start_tracking(orch));
+  REQUIRE(test_spy::measurement_request_count == 1);
+  A::on_sensor_data(orch, {});
+  CHECK(test_spy::measurement_appends == 1);
+  CHECK(f.storage_service.current_route_point_count() == 0);
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 2);
+  A::on_sensor_data(orch, {});
+  CHECK(f.storage_service.current_route_point_count() == 1);
+  now += 300000;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 3);
+  SECTION("pause and resume") {
+    REQUIRE(A::pause_tracking(orch));
+    REQUIRE(A::resume_tracking(orch));
+    A::on_sensor_data(orch, {});
+    CHECK(f.storage_service.current_route_point_count() == 1);
+  }
+  SECTION("stop and start another session") {
+    A::stop_tracking(orch);
+    REQUIRE(A::start_tracking(orch));
+    A::on_sensor_data(orch, {});
+    CHECK(f.storage_service.current_route_point_count() == 0);
+  }
+  CHECK(test_spy::measurement_appends == 2);
+}
+
+TEST_CASE("Re-enabling logging mid-route waits one Idle Interval and drops the old log request",
+          "[Orchestrator][logs]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = 300;
+  f.settings.tracking_interval_seconds = 900;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 0;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  MeasuresAGo sample{};
+  sample.pm_a.pm_25 = 10;
+  A::start_measurement(orch, MeasurementOrigin::Scheduled);
+  A::on_sensor_data(orch, sample);
+  REQUIRE(f.storage_service.current_measurement_log() != 0);
+  REQUIRE(A::start_tracking(orch));
+  A::on_sensor_data(orch, sample);
+  now = 300000;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 3);
+  auto settings = f.settings;
+  settings.log_measurements = false;
+  REQUIRE(A::activate_settings_candidate(orch, settings, false));
+  CHECK(f.storage_service.current_measurement_log() == 0);
+  settings.log_measurements = true;
+  REQUIRE(A::activate_settings_candidate(orch, settings, false));
+  A::on_sensor_data(orch, sample);
+  CHECK(test_spy::measurement_appends == 1);
+  CHECK(f.storage_service.current_measurement_log() == 0);
+  now = 599999;
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 3);
+  ++now;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 4);
+  A::on_sensor_data(orch, sample);
+  CHECK(test_spy::measurement_appends == 2);
+  CHECK(f.storage_service.current_route_point_count() == 1);
+  now = 900000;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 5);
+  A::on_sensor_data(orch, sample);
+  CHECK(test_spy::measurement_appends == 3);
+  CHECK(f.storage_service.current_route_point_count() == 2);
 }
 
 TEST_CASE("Logging setting activates only after persistence and disable preserves files",
@@ -16456,6 +16709,7 @@ TEST_CASE("Logging setting activates only after persistence and disable preserve
   TestFixture f;
   f.settings.log_measurements = true;
   auto orch = f.make_orchestrator();
+  A::start_measurement(orch, MeasurementOrigin::Scheduled);
   GoSettings candidate = f.settings;
   candidate.log_measurements = false;
   f.ui_manager.sync_settings(candidate);
@@ -16523,8 +16777,12 @@ TEST_CASE("HTTP logging activates one preference after persistence across tracki
   CHECK(ui.log_measurements == saved);
   CHECK(ui.idle_interval_seconds == f.settings.idle_interval_seconds);
   CHECK(ui.tracking_interval_seconds == f.settings.tracking_interval_seconds);
+  const auto now = static_cast<uint32_t>(f.settings.idle_interval_seconds) * 1000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).RETURN(now);
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_requested);
   A::on_sensor_data(orch, MeasuresAGo{});
-  CHECK(test_spy::measurement_appends == (saved && tracking == TrackingState::Idle ? 1 : 0));
+  CHECK(test_spy::measurement_appends == (saved ? 1 : 0));
 }
 
 namespace test_spy {
@@ -16625,7 +16883,7 @@ TEST_CASE("Measurement log sync failures do not block tracking or its GPS restar
       .RETURN(ConfigStoreResult::OK);
   ALLOW_CALL(f.mock_config, commit()).RETURN(ConfigStoreResult::OK);
   REQUIRE(A::start_tracking(orch));
-  CHECK(test_spy::measurement_closes > 0);
+  CHECK(test_spy::measurement_closes == (restart ? 1 : 0));
   CHECK(f.stub_bms.reset_requests == (restart ? 1 : 0));
   CHECK(test_spy::route_started);
   CHECK(A::tracking_state(orch) == TrackingState::Recording);

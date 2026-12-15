@@ -16,20 +16,33 @@ public:
 
   // Product policy stays with the caller. Take a fresh snapshot for each event.
   struct Policy {
-    uint32_t interval_ms;
+    uint32_t idle_interval_ms;
     bool peripheral_test;
     bool paused = false;
+    uint32_t tracking_interval_ms = 0; // Zero outside a session.
+    bool log_measurements = false;
+    bool recording = false;
+  };
+
+  /// Write destinations belong to the acquisition. Shake feedback can join it later.
+  struct Completion {
+    bool log = false;
+    bool route = false;
+    bool shake = false;
   };
 
   uint32_t next_timeout_ms(uint32_t now, Policy policy) const;
   void check_timers(uint32_t now, Policy policy);
   void rebase(uint32_t now);
   uint32_t elapsed_ms(uint32_t now) const;
-  void interval_changed(Policy policy);
-  void restart_schedule();
-  void request_scheduled();
-  /// Any normal result also completes pending refreshes. Returns true for shake feedback.
-  bool measurement_done();
+  uint32_t log_remaining_ms(uint32_t now, Policy policy) const;
+  void interval_changed(Policy policy, bool regular_changed, bool tracking_changed);
+  /// Request an immediate reading on Start or Stop, preserving the log deadline.
+  void tracking_changed(Policy policy);
+  void cancel_pending_route();
+  /// Queue the initial read at producer startup or resume.
+  void start_schedule(Policy policy, uint32_t log_remaining_ms = 0);
+  Completion measurement_done();
   void check_pm_recovery(bool valid);
 
   void prepare_pm();
@@ -70,7 +83,10 @@ private:
   enum class Operation : uint8_t { Idle, Measurement, SelfTest };
   PmState _pm_state = PmState::Preparing;
   Operation _operation = Operation::Idle;
-  uint32_t _last_measurement_ms = 0;
+  uint32_t _last_regular_ms = 0;
+  uint32_t _last_tracking_ms = 0;
+  bool _transition_pending = false;
+  Completion _pending;
   uint32_t _pm_first_fail_ms = 0;
   bool _co2_calibration_pending = false;
 
@@ -82,8 +98,9 @@ private:
 
   bool can_measure() const;
   bool refresh_pending() const;
-  uint32_t measurement_deadline_ms(Policy policy) const;
-  uint32_t prepare_deadline_ms(Policy policy) const;
+  uint32_t regular_remaining_ms(uint32_t now, Policy policy) const;
+  uint32_t tracking_remaining_ms(uint32_t now, Policy policy) const;
+  uint32_t next_measurement_ms(uint32_t now, Policy policy) const;
   bool request_if_due(uint32_t now, Policy policy);
   bool can_sleep_pm(Policy policy) const;
   void request_pm_sleep();

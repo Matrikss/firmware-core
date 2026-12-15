@@ -508,7 +508,7 @@ private:
   void enter_wifi_fallback();
   void request_ble_release();
   void stop_ble();
-  void reconcile_runtime(bool reset_cadence);
+  void reconcile_runtime(bool tracking_transition);
   void activate_gps();
   void deactivate_gps();
 
