@@ -78,6 +78,7 @@ extern bool sensor_stopped;
 extern bool sensor_stop_sleep_pm;
 extern bool measurement_requested;
 extern uint32_t measurement_request_count;
+extern std::function<void()> during_measurement_append;
 extern int measurement_appends;
 extern int measurement_closes;
 extern bool measurements_cleared;
@@ -16551,6 +16552,33 @@ TEST_CASE("Five-minute logging survives faster tracking, pause, resume and stop"
   CHECK(test_spy::measurement_appends == 5);
   REQUIRE(A::clear_data(orch));
   CHECK(test_spy::measurements_cleared);
+}
+
+TEST_CASE("A slow measurement log write cannot shift the shared route point timestamp",
+          "[Orchestrator][logs][tracking][timing]") {
+  TestFixture f;
+  f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = 300;
+  auto orch = f.make_orchestrator();
+  constexpr time_t start_s = 1800000000;
+  test_wall_time = start_s;
+  f.mock_rtos.retained_time_ms = 300000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(f.mock_rtos.retained_time_ms);
+  REQUIRE(A::start_tracking(orch)); // The first route point and regular reading are both due.
+
+  // The sample arrives just before a second boundary. The log sync crosses it.
+  f.mock_rtos.retained_time_ms += 980;
+  test_spy::during_measurement_append = [&] {
+    f.mock_rtos.retained_time_ms += 50;
+    test_wall_time = start_s + 1;
+  };
+  A::on_sensor_data(orch, {});
+
+  REQUIRE(test_spy::measurement_appends == 1);
+  REQUIRE(f.storage_service.current_route_point_count() == 1);
+  CHECK(test_spy::last_measurement.timestamp == start_s);
+  CHECK(test_spy::last_route_point.timestamp == start_s);
+  CHECK(A::tracking_timing(orch).last_record_s == 300);
 }
 
 TEST_CASE("Log-only readings update live data and charts between slower tracking points",

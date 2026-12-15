@@ -1216,10 +1216,15 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
   _svc.cloud.update_measures_snapshot(_raw_measures);
 
   if (origin == MeasurementOrigin::Scheduled) {
+    // Capture both clocks before a log sync or rotation can delay the route point.
+    const bool write_log = completed.log && _settings.log_measurements;
+    const time_t log_time_s = write_log ? time(nullptr) : 0;
+    const uint64_t route_time_ms = completed.route ? RTOS::get_retained_time_ms() : 0;
+
     _svc.storage_service.cache_measurement(_raw_measures);
-    if (completed.log && _settings.log_measurements) {
+    if (write_log) {
       MeasurementLogRecord record{};
-      record.timestamp = time(nullptr);
+      record.timestamp = log_time_s;
       record.sensors = _raw_measures;
       record.battery_percentage = _latest_power.battery_percentage;
       if (!_svc.storage_service.append_measurement(record)) {
@@ -1227,7 +1232,7 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
       }
     }
     if (completed.route) {
-      _tracking.record(_raw_measures, _latest_gps, _latest_power.battery_percentage);
+      _tracking.record(_raw_measures, _latest_gps, _latest_power.battery_percentage, route_time_ms);
     }
   }
 

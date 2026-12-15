@@ -519,12 +519,12 @@ only after the existing reopen succeeds. Failed Start/Resume and repeated
 Pause/Resume leave timing unchanged. Stop, Clear Data, and successful factory
 reset clear the timing value with the existing session lifecycle.
 
-For scheduled route writes, the orchestrator samples retained time and compares
-the existing writer count immediately before and after append. Count advancement
-timestamps an accepted record even when append subsequently reports a sync
-failure. Rejected writes, manual Refresh measurements, and paused measurements
-do not update the timestamp. These counts are temporary observations, not a
-second persistent counter. The timer-wake fast path writes no route points.
+Before writing a shared reading, the orchestrator captures wall time for the
+measurement log and retained time for the route. `TrackingSession` uses that
+retained time for the point timestamp and last-record age, so a slow log sync
+cannot shift either. It updates `last_record_s` only if the route point count
+increases, even if the subsequent sync fails. Rejected writes, manual refreshes
+and paused measurements leave it unchanged. Timer wakes write no route points.
 
 Boot clears session timing. A silent tracking restart starts new timing only
 after a new route opens; existing route files do not restore these live anchors.

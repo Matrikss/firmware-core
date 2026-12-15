@@ -106,6 +106,7 @@ TouchLedIntensity led_last_touch_intensity = TouchLedIntensity::Off;
 bool led_touch_bright_seen = false;
 
 // --- StorageService ---
+std::function<void()> during_measurement_append;
 int measurement_appends = 0;
 int measurement_closes = 0;
 int measurement_resumes = 0;
@@ -308,6 +309,7 @@ bool ble_connectable = true;
 std::vector<std::string> connectivity_calls;
 
 void reset() {
+  during_measurement_append = nullptr;
   measurement_appends = measurement_closes = measurement_resumes = 0;
   measurement_sync_ok = true;
   measurements_cleared = false;
@@ -1682,6 +1684,9 @@ bool WifiService::resume_station(const WifiStaticIpConfig *ip, const char *saved
 bool StorageService::append_measurement(const MeasurementLogRecord &record) {
   ++test_spy::measurement_appends;
   test_spy::last_measurement = record;
+  if (test_spy::during_measurement_append) {
+    test_spy::during_measurement_append();
+  }
   if (_log_sequence == 0) {
     _log_sequence = 1;
   }
