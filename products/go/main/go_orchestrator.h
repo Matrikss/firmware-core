@@ -290,6 +290,7 @@ private:
   void show_refresh_progress();
   void try_refresh();
   void clear_refresh();
+  void clear_refresh_message();
   bool request_ble_refresh();
   void update_refresh_display();
   void on_gps_fix(const GpsData &data);

@@ -468,8 +468,7 @@ uint32_t Orchestrator::compute_queue_timeout_ms() const {
   };
 
   next = std::min(next, _tracking.time_until_expiry_ms());
-  next = std::min(next, _sensors.next_timeout_ms(now, sensor_policy(),
-                                                 _provisioning_sensitive_services_paused));
+  next = std::min(next, _sensors.next_timeout_ms(now, sensor_policy()));
 
   if (!_provisioning_sensitive_services_paused) {
     // BMS full-telemetry deadline
@@ -606,7 +605,7 @@ void Orchestrator::check_ble_idle_timeout() {
 void Orchestrator::check_timers() {
   uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
 
-  _sensors.check_timers(now, sensor_policy(), _provisioning_sensitive_services_paused);
+  _sensors.check_timers(now, sensor_policy());
 
   if (!_provisioning_sensitive_services_paused) {
     // --- BMS full telemetry timer ---
@@ -1144,9 +1143,10 @@ void Orchestrator::update_back_led_indicator() {
 }
 
 void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin origin) {
-  _sensors.measurement_done();
-  const bool refreshed = _sensors.shake_pending();
-  clear_refresh();
+  const bool refreshed = _sensors.measurement_done();
+  if (refreshed) {
+    clear_refresh_message();
+  }
 
   // Always overwrite all fields — single interval, no group-based gating.
   _raw_measures.pm_a = data.pm_a;
@@ -1327,7 +1327,9 @@ void Orchestrator::on_shake_detected(uint32_t detected_ms) {
 }
 
 SensorLifecycle::Policy Orchestrator::sensor_policy() const {
-  return {static_cast<uint32_t>(runtime_policy().interval_seconds()) * 1000, _periph.active};
+  return {.interval_ms = static_cast<uint32_t>(runtime_policy().interval_seconds()) * 1000,
+          .peripheral_test = _periph.active,
+          .paused = _provisioning_sensitive_services_paused};
 }
 
 void Orchestrator::try_refresh() {
@@ -1363,10 +1365,12 @@ void Orchestrator::on_pm_event(EventType type) {
 }
 
 void Orchestrator::clear_refresh() {
-  if (!_sensors.shake_pending()) {
-    return;
+  if (_sensors.clear_shake()) {
+    clear_refresh_message();
   }
-  _sensors.clear_shake();
+}
+
+void Orchestrator::clear_refresh_message() {
   if (_svc.ui_manager.snackbar_persistent()) {
     _svc.ui_manager.show_snackbar(nullptr, /*persistent=*/true);
   }
@@ -2319,14 +2323,7 @@ void Orchestrator::apply_settings_runtime_delta(const GoSettings &previous_setti
     _svc.cloud.set_config_fetch_enabled(_settings.configuration_control !=
                                         ConfigurationControl::Local);
   }
-  if (previous_settings.co2_abc_days != _settings.co2_abc_days) {
-    _svc.sensor_producer.request_co2_abc_period(_settings.co2_abc_days);
-  }
-  if (previous_settings.tvoc_learning_offset != _settings.tvoc_learning_offset ||
-      previous_settings.nox_learning_offset != _settings.nox_learning_offset) {
-    _svc.sensor_producer.request_tvoc_nox_learning_offsets(_settings.tvoc_learning_offset,
-                                                           _settings.nox_learning_offset);
-  }
+  _sensors.apply_sensor_settings(previous_settings, _settings);
 
   if (previous_settings.log_measurements != _settings.log_measurements) {
     if (!_svc.storage_service.finish_measurements()) {
@@ -2480,7 +2477,7 @@ void Orchestrator::shutdown(ShipModeRequest reason) {
   }
 
   // 3. Disable peripherals to reduce power draw before final shutdown.
-  _svc.power_service.set_pm_power(false);
+  _sensors.isolate_pm_bus();
   _svc.gps_service.stop();
   if (_settings.back_led_brightness != LedBrightness::Off) {
     _svc.led_service.back_off();
@@ -3396,7 +3393,7 @@ void Orchestrator::pause_provisioning_sensitive_services() {
   _sensors.pause();
   finish_peripheral_test();
   _svc.gps_service.stop(); // Leave receiver state unchanged during provisioning.
-  _svc.power_service.set_pm_power(false);
+  _sensors.isolate_pm_bus();
   _provisioning_sensitive_services_paused = true;
   log_heap(TAG, "prov.pause-sensitive:exit");
 }

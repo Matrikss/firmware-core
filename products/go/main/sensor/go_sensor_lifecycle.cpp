@@ -3,64 +3,73 @@
 #include "ag_log.h"
 #include "go_power.h"
 #include "go_sensor_producer.h"
+#include "go_settings.h"
 #include "rtos.h"
 
 #include <algorithm>
 #include <cinttypes>
+#include <utility>
 
+// Preserve the existing serial log tag for measurement and recovery events.
 static constexpr const char *TAG = "Orchestrator";
 static constexpr uint32_t PM_RECOVERY_TIMEOUT_MS = 30000;
 static constexpr uint32_t BLE_REFRESH_PM_HOLD_MS = 30000;
-static constexpr uint32_t MAX_REASONABLE_TIMEOUT_MS = 3600000;
+static constexpr uint32_t MAX_PREPARE_DELAY_MS = 3600000;
 
-uint32_t SensorLifecycle::next_timeout_ms(uint32_t now, Policy policy, bool paused) const {
-  const auto until = [now](uint32_t deadline) {
-    return static_cast<int32_t>(deadline - now) <= 0 ? 0u : deadline - now;
-  };
-  uint32_t next = _ble_pm_hold_active ? until(_ble_pm_hold_deadline_ms) : UINT32_MAX;
-  if (!paused) {
-    const uint32_t deadline = _last_measurement_ms + policy.interval_ms;
-    if (!_measurement_pending && _pm_state == PmState::Ready) {
-      next = std::min(next, until(deadline));
-    }
-    if (_pm_state == PmState::Asleep) {
-      next = std::min(next, until(deadline - CONFIG_SENSOR_WARMUP_DURATION_MS));
-    }
+static uint32_t time_until_ms(uint32_t now, uint32_t deadline) {
+  return static_cast<int32_t>(deadline - now) <= 0 ? 0u : deadline - now;
+}
+
+uint32_t SensorLifecycle::prepare_deadline_ms(Policy policy) const {
+  return measurement_deadline_ms(policy) - CONFIG_SENSOR_WARMUP_DURATION_MS;
+}
+
+uint32_t SensorLifecycle::next_timeout_ms(uint32_t now, Policy policy) const {
+  uint32_t next = _ble_hold_deadline_ms ? time_until_ms(now, *_ble_hold_deadline_ms) : UINT32_MAX;
+  if (policy.paused) {
+    return next;
+  }
+  if (_pm_state == PmState::Asleep) {
+    return std::min(next, time_until_ms(now, prepare_deadline_ms(policy)));
+  }
+  if (can_measure()) {
+    return std::min(next, time_until_ms(now, measurement_deadline_ms(policy)));
   }
   return next;
 }
 
-void SensorLifecycle::check_timers(uint32_t now, Policy policy, bool paused) {
-  if (_ble_pm_hold_active && static_cast<int32_t>(now - _ble_pm_hold_deadline_ms) >= 0) {
-    _ble_pm_hold_active = false;
+void SensorLifecycle::check_timers(uint32_t now, Policy policy) {
+  if (_ble_hold_deadline_ms && time_until_ms(now, *_ble_hold_deadline_ms) == 0) {
+    _ble_hold_deadline_ms.reset();
     _recheck_pm_sleep_after_prepare = _pm_state == PmState::Preparing;
     sleep_pm_if_idle(policy);
   }
-  if (paused) {
+  if (policy.paused) {
     return;
   }
-  if (_pm_state == PmState::Asleep) {
-    uint32_t prepare_deadline =
-        _last_measurement_ms + policy.interval_ms - CONFIG_SENSOR_WARMUP_DURATION_MS;
-    if ((now - prepare_deadline) < MAX_REASONABLE_TIMEOUT_MS) {
-      AG_LOGI(TAG, "PM pre-wake: powering on and requesting prepare");
-      prepare_pm();
-    }
+  if (_pm_state == PmState::Asleep && now - prepare_deadline_ms(policy) < MAX_PREPARE_DELAY_MS) {
+    AG_LOGI(TAG, "PM pre-wake: powering on and requesting prepare");
+    prepare_pm();
   }
-  if (elapsed_ms(now) >= policy.interval_ms && !_measurement_pending &&
-      _pm_state == PmState::Ready) {
-    request_scheduled();
-    rebase(now);
+  if (can_measure()) {
+    request_if_due(now, policy);
   }
+}
+
+bool SensorLifecycle::request_if_due(uint32_t now, Policy policy) {
+  if (elapsed_ms(now) < policy.interval_ms) {
+    return false;
+  }
+  request_scheduled();
+  rebase(now);
+  return true;
 }
 
 void SensorLifecycle::interval_changed(Policy policy) {
   rebase(static_cast<uint32_t>(RTOS::get_time_ms()));
   if (_power.should_sleep_pm_sensor(policy.interval_ms)) {
-    if (!_measurement_pending && !_refresh_pending && !_ble_refresh_pending &&
-        !_ble_pm_hold_active && !policy.peripheral_test && _pm_state == PmState::Ready) {
-      _producer.request_pm_sleep();
-      _pm_state = PmState::Sleeping;
+    if (can_sleep_pm(policy)) {
+      request_pm_sleep();
     }
   } else {
     prepare_pm();
@@ -79,13 +88,19 @@ void SensorLifecycle::request_scheduled() { start_measurement(MeasurementOrigin:
 void SensorLifecycle::start_measurement(MeasurementOrigin origin) {
   AG_LOGI(TAG, "measurement requested: %s",
           origin == MeasurementOrigin::Refresh ? "refresh" : "scheduled");
-  _measurement_pending = true;
+  // Immediate requests at a tracking transition must not release a running sweep.
+  if (_operation != Operation::SelfTest) {
+    _operation = Operation::Measurement;
+  }
   _producer.request_measurement(1, SensorGroup::All, origin);
 }
 
-void SensorLifecycle::measurement_done() {
-  _measurement_pending = false;
+bool SensorLifecycle::measurement_done() {
+  if (_operation == Operation::Measurement) {
+    _operation = Operation::Idle;
+  }
   _ble_refresh_pending = false;
+  return clear_shake();
 }
 
 void SensorLifecycle::check_pm_recovery(bool valid) {
@@ -115,16 +130,23 @@ void SensorLifecycle::prepare_pm() {
 }
 
 void SensorLifecycle::on_pm_event(EventType event, Policy policy) {
-  if (event == EventType::PmPreparationStarted) {
+  switch (event) {
+  case EventType::PmPreparationStarted:
     _pm_state = PmState::Preparing;
-  } else if (event == EventType::PmPrepared) {
+    break;
+  case EventType::PmPrepared:
     _pm_state = PmState::Ready;
-  } else {
+    break;
+  case EventType::PmSensorAsleep:
+    // Only isolate the bus after the producer has completed the sleep command.
     _pm_state = PmState::Asleep;
-    _power.set_pm_power(false);
+    isolate_pm_bus();
     if (policy.peripheral_test || !_power.should_sleep_pm_sensor(policy.interval_ms)) {
       prepare_pm();
     }
+    break;
+  default:
+    return;
   }
   try_refresh(policy);
   if (_recheck_pm_sleep_after_prepare && _pm_state == PmState::Ready) {
@@ -133,23 +155,30 @@ void SensorLifecycle::on_pm_event(EventType event, Policy policy) {
   }
 }
 
+bool SensorLifecycle::can_sleep_pm(Policy policy) const {
+  return can_measure() && !policy.peripheral_test && !refresh_pending() && !_ble_hold_deadline_ms;
+}
+
 void SensorLifecycle::sleep_pm_if_idle(Policy policy) {
-  if (policy.peripheral_test || _measurement_pending || _refresh_pending || _ble_refresh_pending ||
-      _ble_pm_hold_active) {
+  if (!can_sleep_pm(policy)) {
     return;
   }
   const uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
-  const int32_t until_regular =
-      static_cast<int32_t>(_last_measurement_ms + policy.interval_ms - now);
-  const uint32_t remaining_ms = until_regular > 0 ? until_regular : 0;
-  if (_pm_state == PmState::Ready && _power.should_sleep_pm_sensor(remaining_ms)) {
-    _producer.request_pm_sleep();
-    _pm_state = PmState::Sleeping;
+  if (_power.should_sleep_pm_sensor(time_until_ms(now, measurement_deadline_ms(policy)))) {
+    request_pm_sleep();
   }
 }
 
+void SensorLifecycle::request_pm_sleep() {
+  _producer.request_pm_sleep();
+  _pm_state = PmState::Sleeping;
+}
+
+void SensorLifecycle::isolate_pm_bus() { _power.set_pm_power(false); }
+
 bool SensorLifecycle::blocks_sleep() const {
-  return _measurement_pending || _pm_state == PmState::Sleeping || _pm_state == PmState::Preparing;
+  return _operation != Operation::Idle || _pm_state == PmState::Sleeping ||
+         _pm_state == PmState::Preparing;
 }
 
 bool SensorLifecycle::should_hold_pm(uint32_t sleep_ms) const {
@@ -166,8 +195,7 @@ void SensorLifecycle::pause() {
   clear_ble_refresh();
   _producer.stop(true);
   _co2_calibration_pending = false;
-  _measurement_pending = false;
-  _sensor_test_pending = false;
+  _operation = Operation::Idle;
   _pm_state = PmState::Asleep;
   _recheck_pm_sleep_after_prepare = false;
 }
@@ -178,68 +206,71 @@ void SensorLifecycle::resume() {
   _pm_state = PmState::Preparing;
 }
 
-void SensorLifecycle::start_refresh_measurement(Policy policy) {
-  const uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
-  // A scheduled reading due after BLE warmup serves both requests once.
-  if (_ble_refresh_pending && elapsed_ms(now) >= policy.interval_ms) {
-    request_scheduled();
-    rebase(now);
-  } else {
-    start_measurement(MeasurementOrigin::Refresh);
-  }
-}
-
 void SensorLifecycle::try_refresh(Policy policy) {
-  if (!_refresh_pending && !_ble_refresh_pending) {
+  // A pending measurement serves both callers. A test must finish first.
+  if (!refresh_pending() || _operation != Operation::Idle) {
     return;
   }
-  // A pending measurement serves the refresh. A test must finish first.
-  if (!_measurement_pending) {
-    if (_pm_state == PmState::Ready) {
-      start_refresh_measurement(policy);
-    } else {
-      prepare_pm();
-    }
+  if (_pm_state != PmState::Ready) {
+    prepare_pm();
+    return;
   }
+  // Only BLE can promote the read to a scheduled measurement after warmup.
+  if (_ble_refresh_pending && request_if_due(static_cast<uint32_t>(RTOS::get_time_ms()), policy)) {
+    return;
+  }
+  start_measurement(MeasurementOrigin::Refresh);
 }
+
+bool SensorLifecycle::clear_shake() { return std::exchange(_shake_pending, false); }
 
 SensorLifecycle::Progress SensorLifecycle::refresh_progress() const {
   if (_pm_state == PmState::Preparing) {
     return Progress::Preparing;
   }
-  return _measurement_pending ? Progress::Measuring : Progress::Waiting;
+  return _operation == Operation::Idle ? Progress::Waiting : Progress::Measuring;
+}
+
+bool SensorLifecycle::ble_refresh_busy() const {
+  return _ble_refresh_pending || _operation == Operation::SelfTest || _co2_calibration_pending;
 }
 
 void SensorLifecycle::request_ble_refresh() {
   _ble_refresh_pending = true;
-  _ble_pm_hold_active = true;
   _recheck_pm_sleep_after_prepare = false;
-  _ble_pm_hold_deadline_ms = static_cast<uint32_t>(RTOS::get_time_ms()) + BLE_REFRESH_PM_HOLD_MS;
+  _ble_hold_deadline_ms = static_cast<uint32_t>(RTOS::get_time_ms()) + BLE_REFRESH_PM_HOLD_MS;
 }
 
 bool SensorLifecycle::clear_ble_refresh() {
-  const bool active = _ble_refresh_pending || _ble_pm_hold_active;
+  const bool active = _ble_refresh_pending || _ble_hold_deadline_ms.has_value();
   if (active && _pm_state == PmState::Preparing) {
     _recheck_pm_sleep_after_prepare = true;
   }
   _ble_refresh_pending = false;
-  _ble_pm_hold_active = false;
+  _ble_hold_deadline_ms.reset();
   return active;
 }
 
 bool SensorLifecycle::try_start_test() {
-  if (_pm_state != PmState::Ready || _measurement_pending) {
+  if (!can_measure()) {
     return false;
   }
-  _measurement_pending = true;
-  _sensor_test_pending = true;
+  _operation = Operation::SelfTest;
   _producer.request_self_test();
   return true;
 }
 
-void SensorLifecycle::test_done() {
-  _measurement_pending = false;
-  _sensor_test_pending = false;
+void SensorLifecycle::test_done() { _operation = Operation::Idle; }
+
+void SensorLifecycle::apply_sensor_settings(const GoSettings &previous, const GoSettings &current) {
+  if (previous.co2_abc_days != current.co2_abc_days) {
+    _producer.request_co2_abc_period(current.co2_abc_days);
+  }
+  if (previous.tvoc_learning_offset != current.tvoc_learning_offset ||
+      previous.nox_learning_offset != current.nox_learning_offset) {
+    _producer.request_tvoc_nox_learning_offsets(current.tvoc_learning_offset,
+                                                current.nox_learning_offset);
+  }
 }
 
 void SensorLifecycle::request_calibration() {
