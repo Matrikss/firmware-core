@@ -20,6 +20,21 @@ static uint32_t time_until_ms(uint32_t now, uint32_t deadline) {
   return static_cast<int32_t>(deadline - now) <= 0 ? 0u : deadline - now;
 }
 
+SensorLifecycle::SensorLifecycle(SensorProducer &producer, PowerService &power)
+    : _producer(producer), _power(power) {}
+
+bool SensorLifecycle::can_measure() const {
+  return _operation == Operation::Idle && _pm_state == PmState::Ready;
+}
+
+void SensorLifecycle::rebase(uint32_t now) { _last_measurement_ms = now; }
+
+uint32_t SensorLifecycle::elapsed_ms(uint32_t now) const { return now - _last_measurement_ms; }
+
+uint32_t SensorLifecycle::measurement_deadline_ms(Policy policy) const {
+  return _last_measurement_ms + policy.interval_ms;
+}
+
 uint32_t SensorLifecycle::prepare_deadline_ms(Policy policy) const {
   return measurement_deadline_ms(policy) - CONFIG_SENSOR_WARMUP_DURATION_MS;
 }
@@ -206,6 +221,8 @@ void SensorLifecycle::resume() {
   _pm_state = PmState::Preparing;
 }
 
+bool SensorLifecycle::refresh_pending() const { return _shake_pending || _ble_refresh_pending; }
+
 void SensorLifecycle::try_refresh(Policy policy) {
   // A pending measurement serves both callers. A test must finish first.
   if (!refresh_pending() || _operation != Operation::Idle) {
@@ -221,6 +238,8 @@ void SensorLifecycle::try_refresh(Policy policy) {
   }
   start_measurement(MeasurementOrigin::Refresh);
 }
+
+void SensorLifecycle::request_shake() { _shake_pending = true; }
 
 bool SensorLifecycle::clear_shake() { return std::exchange(_shake_pending, false); }
 
@@ -277,3 +296,5 @@ void SensorLifecycle::request_calibration() {
   _co2_calibration_pending = true;
   _producer.request_co2_calibration();
 }
+
+void SensorLifecycle::calibration_done() { _co2_calibration_pending = false; }

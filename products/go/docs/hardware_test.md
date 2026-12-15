@@ -4,12 +4,11 @@ On-device diagnostics surface for AirGradient Go, reachable from
 **Settings → Hardware Test**. It groups four operator-run flows behind one
 submenu: a guided **Peripheral Test** (actuators then air-quality sensors), a
 live **GPS Test**, a live **Accelerometer Test**, and an in-menu arm for the
-V1-only **Battery Calibration** factory routine. `UIManager` stays hardware-free — it
-renders the submenu and per-flow views from a pushed snapshot — while the
-orchestrator owns every hardware side effect, the flow state machines, and the
-buzzer / LED cues. All flows run in-app on already-initialised services; only
-Battery Calibration leaves the app (writes factory state and reboots). The submenu also
-contains Play Melody, which previews Chime or Tetris using the existing
+V1-only **Battery Calibration** factory routine. `UIManager` renders views
+from a snapshot. The orchestrator owns flow state and buzzer/LED cues.
+[SensorLifecycle](sensor_lifecycle.md) coordinates the air-quality sensor
+sweep. Only Battery Calibration leaves the app by writing factory state
+and rebooting. The submenu also contains Play Melody, which previews Chime or Tetris using the existing
 synchronized buzzer/LED playback.
 
 ## Files
@@ -19,7 +18,8 @@ synchronized buzzer/LED playback.
 | [`products/go/main/go_ui.h`](../main/go_ui.h) / [`go_ui.cpp`](../main/go_ui.cpp) | Submenu + per-flow screens, `UIAction` values, row population, dispatch, navigation (hardware-free) |
 | [`products/go/main/go_display.h`](../main/go_display.h) / [`go_display.cpp`](../main/go_display.cpp) | `Screen` values + full-screen-list rendering for each test screen |
 | [`products/go/main/go_orchestrator.h`](../main/go_orchestrator.h) / [`go_orchestrator.cpp`](../main/go_orchestrator.cpp) | Flow state machines, actuator drives, AQ trigger, GPS/accel polling, cues, FG-learning arm |
-| [`products/go/main/go_sensor_producer.h`](../main/go_sensor_producer.h) / [`go_sensor_producer.cpp`](../main/go_sensor_producer.cpp) | `request_self_test()` — bulk AQ sweep in the producer task |
+| [`sensor/go_sensor_lifecycle.cpp`](../main/sensor/go_sensor_lifecycle.cpp) | PM readiness and sweep ownership |
+| [`sensor/go_sensor_producer.cpp`](../main/sensor/go_sensor_producer.cpp) | Execute the AQ sweep on the producer task |
 | [`products/go/main/go_events.h`](../main/go_events.h) | `SensorTestResults`, `EventType::SensorTestDone` |
 | [`products/go/main/accel/`](../main/accel) | LIS2DH12 driver, shared worker, shake detector, and pure sanity helpers |
 
@@ -31,7 +31,7 @@ synchronized buzzer/LED playback.
 | `DisplayService` | `go_display.h` | Full-screen list renderer for every test screen |
 | `LedService` | `led/go_led.h` | Actuator drives + PASS/FAIL colour cues; restored on exit |
 | `BuzzerService` | `buzzer/go_buzzer.h` | Actuator tone + success/alert cues |
-| `SensorProducer` | `go_sensor_producer.h` | `request_self_test()` runs the AQ sweep on the existing sensor acquisition task |
+| `SensorLifecycle` | [`sensor/go_sensor_lifecycle.h`](../main/sensor/go_sensor_lifecycle.h) | Coordinate PM preparation and request the sweep from SensorProducer |
 | `GpsService` | `gps/gps_service.h` | Ungates the receiver + fast posting for the live GPS screen |
 | `AccelService` | `accel/accel_service.h` | Worker-owned configuration and live X/Y/Z + WHO_AM_I reads |
 | `accel_sanity.h` | `accel/accel_sanity.h` | Pure identity + rest-magnitude classification |
@@ -56,7 +56,7 @@ Cross-service hooks used by the flows:
 
 | Method | Source | Purpose |
 |---|---|---|
-| `SensorProducer::request_self_test()` | `go_sensor_producer.h` | Kick the AQ sweep; posts one `SensorTestDone` |
+| `SensorLifecycle::try_start_test()` | `sensor/go_sensor_lifecycle.h` | Request the sweep when PM is ready and no operation is outstanding |
 | `AccelService::begin_hardware_test(out)` | `accel/accel_service.h` | Select unfiltered ±4 g configuration and return the first sample |
 | `AccelService::read_hardware_test(out)` | `accel/accel_service.h` | Poll the live test sample through the worker |
 | `AccelService::end_hardware_test()` | `accel/accel_service.h` | Restore V1 interrupt capture or power down the V2 sensor |
@@ -131,7 +131,7 @@ stateDiagram-v2
 ```
 
 Opening Peripheral Test connects and wakes an asleep PM sensor so warmup can
-run during the actuator checks. If PM is still entering sleep, the orchestrator
+run during the actuator checks. If PM is still entering sleep, `SensorLifecycle`
 waits for `PmSensorAsleep` before connecting and preparing it. PM remains awake
 through the summary, without changing the saved measurement interval.
 
@@ -155,12 +155,11 @@ and humidity use the configured fallback sources, so the role can pass without
 a dedicated SHT40. LED and buzzer results are operator judgments; the firmware
 does not electrically verify their output.
 
-The sweep shares `_measurement_pending` with normal measurements to prevent
-overlapping requests. Its completion event is `SensorTestDone`;
-`SensorDataReady` completes normal measurements only. `on_sensor_test_done()`
-clears the pending flag before handling the result. On exit, the orchestrator
-resumes the normal PM sleep policy using the time remaining until the next
-scheduled measurement.
+`SensorLifecycle` keeps the sweep active until the orchestrator receives
+`SensorTestDone` and calls `test_done()`, or until the worker stops.
+`SensorDataReady` cannot release a sweep. On screen exit the lifecycle
+rechecks pending refreshes and PM sleep eligibility. See
+[Diagnostics and Calibration](sensor_lifecycle.md#diagnostics-and-calibration).
 
 ### GPS Test
 

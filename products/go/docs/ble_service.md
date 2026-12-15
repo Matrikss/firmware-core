@@ -235,9 +235,9 @@ The four slow Read-only fields (`gps_fix`, `gps_sat`, `flash_kb`,
 (aligned with the full BMS poll) while a relevant screen is visible.
 
 The legacy tracking boolean derives from `TrackingState` and is true for
-Recording and Paused. Route-write eligibility is the orchestrator's separate
-`is_recording()` decision; BLE Status does not prove that the last append was
-durable. See [Tracking Lifecycle](orchestrator.md#tracking-lifecycle).
+Recording and Paused. `TrackingSession::record()` requires Recording and an
+open route. BLE Status does not prove that the last append was durable.
+See [Tracking Lifecycle](orchestrator.md#tracking-lifecycle).
 
 The orchestrator sets the cached stop reason before publishing tracking status.
 The same `stop` value appears in full Reads and tracking deltas. It resets on
@@ -286,10 +286,10 @@ keys are ignored as documented in the [write contract](../go_ble_client.md#72-wr
 
 Accepted candidates are persisted before activation. Updating a correction
 recomputes the display/LED view without rewriting routes or emitting corrected
-Measures. Sensor configuration changes are handed to SensorProducer; GPS aiding
-is handed to GpsService. The latter can provisionally seed an unsynchronized
-system clock, which affects route timestamps; see
-[Set Aiding](../go_ble_client.md#set-aiding-payload) for the contract.
+Measures. [SensorLifecycle](sensor_lifecycle.md#diagnostics-and-calibration)
+forwards sensor settings to the producer. `GpsService` handles GPS aiding
+and can provisionally seed an unsynchronized system clock, which affects
+route timestamps. See [Set Aiding](../go_ble_client.md#set-aiding-payload) for the contract.
 
 ### Callback Handoff and Thread Safety
 
@@ -346,8 +346,9 @@ the BLE notify is a no-op when no client is connected. Consequently, progress
 is emitted only for a BLE-originated request, while a connected client can
 observe a completion caused by an HTTP or on-device request.
 
-The orchestrator tracks pending calibration for idle BLE release until
-`Co2CalibrationDone`, or until stopping the sensor worker cancels the work.
+The orchestrator checks `SensorLifecycle::calibration_pending()` before
+releasing an idle BLE connection. `Co2CalibrationDone` or a service pause
+clears the pending state.
 This tracking does not provide a duplicate-request gate. Every decoded BLE
 `co2_cal` emits progress and signals the producer, but the producer uses one
 overwrite notification slot. Repeated or overlapping requests can coalesce and

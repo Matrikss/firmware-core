@@ -12,8 +12,7 @@ enum class MeasurementOrigin : uint8_t;
 /// Interactive sensor coordination, driven synchronously by the Go orchestrator.
 class SensorLifecycle {
 public:
-  SensorLifecycle(SensorProducer &producer, PowerService &power)
-      : _producer(producer), _power(power) {}
+  SensorLifecycle(SensorProducer &producer, PowerService &power);
 
   // Product policy stays with the caller. Take a fresh snapshot for each event.
   struct Policy {
@@ -24,8 +23,8 @@ public:
 
   uint32_t next_timeout_ms(uint32_t now, Policy policy) const;
   void check_timers(uint32_t now, Policy policy);
-  void rebase(uint32_t now) { _last_measurement_ms = now; }
-  uint32_t elapsed_ms(uint32_t now) const { return now - _last_measurement_ms; }
+  void rebase(uint32_t now);
+  uint32_t elapsed_ms(uint32_t now) const;
   void interval_changed(Policy policy);
   void restart_schedule();
   void request_scheduled();
@@ -46,7 +45,7 @@ public:
   enum class Progress { Waiting, Preparing, Measuring };
   Progress refresh_progress() const;
   bool shake_pending() const { return _shake_pending; }
-  void request_shake() { _shake_pending = true; }
+  void request_shake();
   bool clear_shake();
   bool ble_refresh_busy() const;
   void request_ble_refresh();
@@ -58,7 +57,7 @@ public:
   void test_done();
   void apply_sensor_settings(const GoSettings &previous, const GoSettings &current);
   void request_calibration();
-  void calibration_done() { _co2_calibration_pending = false; }
+  void calibration_done();
   bool calibration_pending() const { return _co2_calibration_pending; }
 
 private:
@@ -81,11 +80,9 @@ private:
   std::optional<uint32_t> _ble_hold_deadline_ms; // Zero is valid at uptime rollover.
   bool _recheck_pm_sleep_after_prepare = false;
 
-  bool can_measure() const { return _operation == Operation::Idle && _pm_state == PmState::Ready; }
-  bool refresh_pending() const { return _shake_pending || _ble_refresh_pending; }
-  uint32_t measurement_deadline_ms(Policy policy) const {
-    return _last_measurement_ms + policy.interval_ms;
-  }
+  bool can_measure() const;
+  bool refresh_pending() const;
+  uint32_t measurement_deadline_ms(Policy policy) const;
   uint32_t prepare_deadline_ms(Policy policy) const;
   bool request_if_due(uint32_t now, Policy policy);
   bool can_sleep_pm(Policy policy) const;
