@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "5e58825",
+  "rev": "f6e2087",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -639,7 +639,7 @@
           "expected_result": "The original Auto Lock choice is recorded."
         },
         {
-          "action": "Stop tracking if active. Record Settings > Operations > Idle Interval. Record Temperature Unit under Settings > Display & Touch.",
+          "action": "Stop tracking if active. Turn off Wi-Fi if enabled. Record Settings > Operations > Idle Interval. Record Temperature Unit under Settings > Display & Touch.",
           "expected_result": "Both original values are recorded."
         },
         {
@@ -657,7 +657,8 @@
       "cleanup": [
         "Restore the recorded Temperature Unit and Idle Interval, including after interruption.",
         "Return Home and confirm the original unit is displayed. Record any restoration failure.",
-        "Restore the recorded Auto Lock choice, including after interruption."
+        "Restore the recorded Auto Lock choice, including after interruption.",
+        "Restore Wi-Fi if previously enabled."
       ],
       "references": [
         "products/go/docs/settings.md",
@@ -1321,7 +1322,7 @@
       ],
       "steps": [
         {
-          "action": "Stop tracking if active. Record Tracking Interval, GPS and Auto Lock under Settings > Operations.",
+          "action": "Stop tracking if active. Turn off Wi-Fi if enabled. Record Tracking Interval, GPS and Auto Lock under Settings > Operations.",
           "expected_result": "The original settings are recorded."
         },
         {
@@ -1339,7 +1340,8 @@
       ],
       "cleanup": [
         "Stop tracking if active. Restore the recorded Tracking Interval, GPS and Auto Lock, including after interruption. Confirm the choices and return Home; record any restoration failure.",
-        "Leave generated routes in place."
+        "Leave generated routes in place.",
+        "Restore Wi-Fi if previously enabled."
       ],
       "references": [
         "products/go/docs/ui_manager.md",
@@ -1439,7 +1441,7 @@
       ],
       "steps": [
         {
-          "action": "Stop tracking if active. Record Tracking Interval, GPS and Auto Lock under Settings > Operations. Record Temperature Unit under Settings > Display & Touch.",
+          "action": "Stop tracking if active. Turn off Wi-Fi if enabled. Record Tracking Interval, GPS and Auto Lock under Settings > Operations. Record Temperature Unit under Settings > Display & Touch.",
           "expected_result": "The original settings are recorded."
         },
         {
@@ -1457,7 +1459,8 @@
       ],
       "cleanup": [
         "Stop tracking if active. Restore the recorded Tracking Interval, GPS, Auto Lock and Temperature Unit, including after interruption. Confirm the choices and return Home; record any restoration failure.",
-        "Leave generated routes in place."
+        "Leave generated routes in place.",
+        "Restore Wi-Fi if previously enabled."
       ],
       "references": [
         "products/go/docs/display_service.md",
@@ -1524,7 +1527,7 @@
       ],
       "setup": [
         "Go has saved credentials for an available Wi-Fi network.",
-        "A computer with Postman or an equivalent GUI API client supporting .local addresses.",
+        "Postman or an equivalent GUI API client is available.",
         "The test computer is connected to that network."
       ],
       "steps": [
@@ -1533,16 +1536,16 @@
           "expected_result": "Home shows the connected Wi-Fi icon and the serial is recorded. Home Assistant is enabled."
         },
         {
-          "action": "Replace <serial> with the recorded serial. Send GET http://airgradient_<serial>.local/api/v1/config with No Auth and no body. Save idleInterval, configurationControl, and the complete corrections.temperature and corrections.humidity entries.",
-          "expected_result": "The original interval, configuration control and both correction entries are saved before any changes."
+          "action": "Replace <serial> with the recorded serial. Send GET http://airgradient_<serial>.local/api/v1/config with No Auth and no body. Save trackingInterval, configurationControl, and the complete corrections.temperature and corrections.humidity entries.",
+          "expected_result": "The original Tracking Interval, configuration control and both correction entries are saved."
         },
         {
           "action": "At the same URL, send PUT with No Auth, Content-Type: application/json and raw JSON body {\"configurationControl\":\"local\"}. Poll GET config every two seconds for up to 10 seconds to confirm the change.",
           "expected_result": "configurationControl becomes local, preventing cloud settings from replacing the test inputs."
         },
         {
-          "action": "Send PUT at the same URL with the same headers and raw JSON body {\"idleInterval\":300}. Return to the Home overview and allow up to six minutes for numeric temperature and humidity readings. Photograph both fields.",
-          "expected_result": "Temperature and humidity both show readable numeric values, providing the display baseline."
+          "action": "Send PUT at the same URL with the same headers and raw JSON body {\"trackingInterval\":300}. Poll GET config every two seconds for up to 10 seconds to confirm the interval. Allow up to six minutes for numeric temperature and humidity readings on Home. Photograph both fields.",
+          "expected_result": "trackingInterval is 300 seconds. Temperature and humidity both show readable numeric values."
         },
         {
           "action": "Send PUT at the same URL with the same headers and raw JSON body:\n{\"corrections\":{\"temperature\":{\"correctionAlgorithm\":\"custom\",\"slr\":{\"scalingFactor\":0,\"intercept\":126}},\"humidity\":{\"correctionAlgorithm\":\"custom\",\"slr\":{\"scalingFactor\":0,\"intercept\":101}}}}\nObserve Home through the completed refresh, allowing up to 10 seconds from Send.",
@@ -1561,7 +1564,7 @@
       ],
       "cleanup": [
         "Before cleanup requests, keep Wi-Fi On, tracking stopped, BLE disconnected and Home manually locked; allow 30 seconds for local access.",
-        "Including after interruption, use PUT at the same URL with No Auth and Content-Type: application/json to restore the saved temperature and humidity correction entries and idleInterval. Include only temperature and humidity inside corrections; leave pm25 out of the request.",
+        "Including after interruption, use PUT at the same URL with No Auth and Content-Type: application/json to restore the saved temperature and humidity correction entries and trackingInterval. Include only temperature and humidity inside corrections. Omit pm25.",
         "Restore configurationControl last using its saved value. Poll GET config every two seconds for up to 10 seconds to confirm each restoration. Restore only values captured before mutation; record any missing baseline or restoration failure. Return Home.",
         "After API cleanup, restore the recorded Home Assistant setting under Settings > Wi-Fi, including after interruption; record any restoration failure.",
         "After API and Home Assistant restoration, restore the recorded Wi-Fi choice, including after interruption; record any failure."
@@ -2005,7 +2008,7 @@
       ],
       "steps": [
         {
-          "action": "Disconnect USB. Record Idle Interval, Tracking Interval, GPS and Auto Lock under Settings > Operations. Set Idle Interval to 5 minutes, Tracking Interval to 10 seconds, GPS to Always Off and Auto Lock to Off. Return Home and allow up to six minutes for readings.",
+          "action": "Disconnect USB. Turn off Wi-Fi if enabled. Record Idle Interval, Tracking Interval, GPS and Auto Lock under Settings > Operations. Set Idle Interval to 5 minutes, Tracking Interval to 10 seconds, GPS to Always Off and Auto Lock to Off. Return Home and allow up to six minutes for readings.",
           "expected_result": "Both interval rows are readable and independently selected. Home shows temperature and humidity while idle."
         },
         {
@@ -2056,7 +2059,8 @@
       "cleanup": [
         "Stop this case’s session if still active, including after interruption. Leave saved routes intact; the test session’s route data is expendable.",
         "Restore the recorded Idle Interval, Tracking Interval, GPS, Auto Lock and Log Measurement choices, including after interruption. Confirm the selections and return Home.",
-        "Leave generated measurement logs in place. Do not use Clear Data for cleanup; any automatically deleted logs cannot be restored."
+        "Leave generated measurement logs in place. Do not use Clear Data for cleanup; any automatically deleted logs cannot be restored.",
+        "Restore Wi-Fi if previously enabled."
       ],
       "references": [
         "products/go/docs/storage_service.md",
@@ -2359,7 +2363,9 @@
         "All routes, measurement logs, charts, settings and bonds on this unit are expendable.",
         "A 2.4 GHz WPA2 network with DHCP enabled and known credentials.",
         "The test network allows multicast between clients.",
-        "A computer with Wi-Fi, a browser, and Postman or an equivalent GUI API client supporting .local addresses.",
+        "A computer with Wi-Fi is available.",
+        "A browser is available on the test computer.",
+        "Postman or an equivalent GUI API client is available.",
         "Access to the router’s connected-device list and DHCP leases."
       ],
       "steps": [
@@ -2425,7 +2431,9 @@
         "A 2.4 GHz WPA2 network with known credentials.",
         "An available static IP excluded from DHCP allocation.",
         "The test network’s subnet mask, gateway and DNS addresses.",
-        "A computer with Wi-Fi, a browser and Postman or an equivalent GUI API client."
+        "A computer with Wi-Fi is available.",
+        "A browser is available on the test computer.",
+        "Postman or an equivalent GUI API client is available."
       ],
       "steps": [
         {
@@ -2530,7 +2538,7 @@
         "Go has saved credentials for the test Wi-Fi network.",
         "The test network allows multicast between clients.",
         "The test computer is connected to that network.",
-        "Postman or an equivalent GUI API client supporting .local addresses is available."
+        "Postman or an equivalent GUI API client is available."
       ],
       "steps": [
         {
@@ -2578,7 +2586,7 @@
         "The test access point can be switched off.",
         "The test computer is connected to that network.",
         "No other saved Go networks are available.",
-        "Postman or an equivalent GUI API client supporting .local addresses is available.",
+        "Postman or an equivalent GUI API client is available.",
         "The saved Idle Interval is not a custom value."
       ],
       "steps": [
@@ -2775,7 +2783,8 @@
       "setup": [
         "Go has saved credentials for an available 2.4 GHz WPA2 network.",
         "Access to the router’s current Wi-Fi association list, not only cached DHCP leases.",
-        "A computer on that network with Postman or an equivalent GUI API client supporting .local addresses.",
+        "The test computer is connected to that network.",
+        "Postman or an equivalent GUI API client is available.",
         "An Android phone with nRF Connect for Mobile and Bluetooth enabled.",
         "The saved Idle Interval is not a custom value."
       ],
@@ -2897,7 +2906,7 @@
           "expected_result": "Go connects to Wi-Fi, and the device and dashboard serials match. Home Assistant is enabled."
         },
         {
-          "action": "Replace <serial> with the recorded serial. Send GET http://airgradient_<serial>.local/api/v1/config with No Auth and no body. Record configurationControl, cloudConnection and idleInterval.",
+          "action": "Replace <serial> with the recorded serial. Send GET http://airgradient_<serial>.local/api/v1/config with No Auth and no body. Record configurationControl, cloudConnection and trackingInterval.",
           "expected_result": "All three original values are recorded."
         },
         {
@@ -2905,8 +2914,8 @@
           "expected_result": "configurationControl becomes local."
         },
         {
-          "action": "Send PUT at the same URL with the same headers and a raw JSON body:\n{\"cloudConnection\":true,\"idleInterval\":300}\nPoll GET config every two seconds for up to 10 seconds to confirm the settings have changed.",
-          "expected_result": "Cloud connection is enabled and the interval is 300 seconds."
+          "action": "Send PUT at the same URL with the same headers and a raw JSON body:\n{\"cloudConnection\":true,\"trackingInterval\":10}\nPoll GET config every two seconds for up to 10 seconds to confirm the settings have changed.",
+          "expected_result": "Cloud connection is enabled and trackingInterval is 10 seconds."
         },
         {
           "action": "Return Home and allow up to five minutes for numeric PM2.5 and CO2 readings. Record the dashboard’s latest measurement timestamp, then refresh every 30 seconds for up to six minutes.",
@@ -2918,7 +2927,7 @@
       ],
       "cleanup": [
         "Before cleanup requests, keep Wi-Fi On, tracking stopped, BLE disconnected and Home manually locked; allow 30 seconds for local access.",
-        "Using PUT at the same URL with No Auth, Content-Type: application/json and a raw JSON object containing the fields and their recorded values, restore idleInterval and cloudConnection, then restore configurationControl last.",
+        "Using PUT at the same URL with No Auth, Content-Type: application/json and a raw JSON object containing the fields and their recorded values, restore trackingInterval and cloudConnection, then restore configurationControl last.",
         "Poll GET config every two seconds for up to 10 seconds to confirm each restoration, including after interruption. Return Home and record any restoration failure.",
         "After API cleanup, restore the recorded Home Assistant setting under Settings > Wi-Fi, including after interruption; record any restoration failure.",
         "After API and Home Assistant restoration, restore the recorded Wi-Fi choice, including after interruption; record any failure."
@@ -2951,31 +2960,35 @@
           "expected_result": "Go connects to Wi-Fi, the serials match, and the dashboard temperature unit is recorded. Home Assistant is enabled."
         },
         {
-          "action": "Replace <serial> with the recorded serial. Send GET http://airgradient_<serial>.local/api/v1/config with No Auth and no body. Record temperatureUnit, idleInterval, trackingInterval, cloudConnection and configurationControl.",
-          "expected_result": "Both interval preferences, the temperature unit, cloud connection and configuration control are recorded."
+          "action": "Replace <serial> with the recorded serial. Send GET http://airgradient_<serial>.local/api/v1/config with No Auth and no body. Record temperatureUnit, trackingInterval, cloudConnection and configurationControl.",
+          "expected_result": "The original temperature unit, Tracking Interval, cloud connection and configuration control are recorded."
         },
         {
           "action": "At the same URL, send PUT with No Auth, Content-Type: application/json and a raw JSON body:\n{\"configurationControl\":\"local\"}\nPoll GET config every two seconds for up to 10 seconds to confirm the setting has changed.",
           "expected_result": "Configuration control becomes local."
         },
         {
-          "action": "On Go, set the Idle Interval to 5 minutes and Temperature Unit under Display & Touch to the recorded dashboard unit. Return Home and allow up to six minutes for a numeric temperature. Manually lock Home again and leave BLE disconnected before the next API request. Allow 30 seconds for local access after locking.",
-          "expected_result": "Home displays a temperature in the preparation unit."
+          "action": "On Go, set Settings > Operations > Tracking Interval to 5 minutes. Under Settings > Display & Touch, set Temperature Unit to the recorded dashboard unit. Return Home and allow up to six minutes for a numeric temperature. Lock Home if still unlocked and keep BLE disconnected. Allow 30 seconds for local access.",
+          "expected_result": "Home displays a numeric temperature in the original dashboard unit."
         },
         {
           "action": "Change the dashboard temperature unit to the opposite value and save.",
           "expected_result": "The dashboard retains the new unit; Home still shows the preparation unit."
         },
         {
-          "action": "Send PUT config at the same URL with the same headers and a raw JSON body:\n{\"cloudConnection\":true,\"configurationControl\":\"both\"}\nPoll GET config every two seconds for up to 10 seconds to confirm the settings have changed. Observe Home for up to 90 seconds after the PUT.",
-          "expected_result": "Home switches to the dashboard-selected unit."
+          "action": "Send PUT config at the same URL with the same headers and raw JSON body {\"cloudConnection\":true,\"configurationControl\":\"both\"}. Poll GET config every two seconds for up to 10 seconds to confirm both settings. Then check Home and GET config every five seconds until temperatureUnit matches the new dashboard unit, allowing 90 seconds total from the PUT. Note trackingInterval.",
+          "expected_result": "Cloud connection is enabled and configurationControl is both. Go reports the new dashboard unit in temperatureUnit within 90 seconds."
+        },
+        {
+          "action": "If trackingInterval is below 300 seconds, send PUT config at the same URL with the same headers and raw JSON body {\"configurationControl\":\"local\",\"trackingInterval\":300}. Poll GET config every two seconds for up to 10 seconds to confirm both settings. In all cases, inspect Home within 10 seconds of the final GET. Leave Temperature Unit unchanged on Go and in local requests.",
+          "expected_result": "Home shows a numeric temperature in the new dashboard unit with trackingInterval at least 300 seconds."
         }
       ],
       "cleanup": [
         "Before cleanup requests, keep Wi-Fi On, tracking stopped, BLE disconnected and Home manually locked; allow 30 seconds for local access.",
         "Before restoring dashboard or device settings, send PUT config at the same URL with No Auth, Content-Type: application/json and raw JSON body {\"configurationControl\":\"local\"}. Poll GET config every two seconds for up to 10 seconds to confirm configuration control is local.",
         "Restore the recorded dashboard temperature unit, including after interruption.",
-        "Using PUT config at the same URL with the same headers and a raw JSON object containing the fields and their recorded values, restore the device’s temperature unit, Idle and Tracking intervals and cloud connection, then configuration control last.",
+        "Using PUT config at the same URL with the same headers and a raw JSON object containing the fields and their recorded values, restore temperatureUnit, trackingInterval and cloudConnection, then restore configurationControl last.",
         "Poll GET config every two seconds for up to 10 seconds to confirm each restoration. Return Home and record any restoration failure.",
         "After API cleanup, restore the recorded Home Assistant setting under Settings > Wi-Fi, including after interruption; record any restoration failure.",
         "After API and Home Assistant restoration, restore the recorded Wi-Fi choice, including after interruption; record any failure."
@@ -3347,7 +3360,7 @@
         "Go has saved credentials for the test Wi-Fi network.",
         "The test network has internet access.",
         "The test computer is connected to that network.",
-        "Postman or an equivalent GUI API client supporting .local addresses is available.",
+        "Postman or an equivalent GUI API client is available.",
         "Access to the registered Go in AirGradient Dashboard.",
         "The installed Go firmware version is available for assignment in the dashboard.",
         "An approved newer Go firmware version supporting the tested board revision is available for assignment in the dashboard.",
@@ -3420,7 +3433,7 @@
         "Go has saved credentials for the test Wi-Fi network.",
         "The test network has internet access.",
         "The test computer is connected to that network.",
-        "Postman or an equivalent GUI API client supporting .local addresses is available.",
+        "Postman or an equivalent GUI API client is available.",
         "Access to the registered Go in AirGradient Dashboard.",
         "The installed Go firmware version is available for assignment in the dashboard.",
         "An approved older Go firmware version supporting the tested board revision, Idle/Tracking intervals and the local API used by this procedure is available for assignment in the dashboard.",

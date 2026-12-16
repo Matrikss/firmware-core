@@ -714,7 +714,8 @@ public:
     return o._tracking_status_refresh_deadline_ms;
   }
   static uint32_t last_measurement_ms(const Orchestrator &o) {
-    return o._tracking.active() ? o._sensors._last_tracking_ms : o._sensors._last_regular_ms;
+    return o.sensor_policy().live_interval_ms ? o._sensors._last_live_ms
+                                              : o._sensors._last_regular_ms;
   }
   static uint32_t snackbar_refresh_deadline_ms(const Orchestrator &o) {
     return o._snackbar_refresh_deadline_ms;
@@ -768,7 +769,7 @@ public:
   static void set_tracking_state(Orchestrator &o, TrackingState state) {
     o._tracking._state = state;
     o._behavior = state == TrackingState::Idle ? Behavior::Idle : Behavior::Tracking;
-    o._svc.ui_manager.sync_tracking_state(state);
+    o.sync_ui_runtime();
   }
   static void stop_tracking(Orchestrator &o) { o.stop_tracking(); }
   static bool clear_data(Orchestrator &o) { return o.clear_data(); }
@@ -5008,6 +5009,69 @@ TEST_CASE("check_timers: fires measurement when interval elapses", "[Orchestrato
   CHECK(A::last_measurement_ms(orch) == 11000); // Next regular deadline follows the request time.
 }
 
+TEST_CASE("Connected Wi-Fi uses the saved Tracking Interval on battery and USB",
+          "[Orchestrator][timers][wifi][interval]") {
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  f.settings.idle_interval_seconds = 900;
+  f.settings.tracking_interval_seconds = 17;
+  f.settings.auto_lock_seconds = 0;
+  auto orch = f.make_orchestrator();
+  const bool usb = GENERATE(false, true);
+  f.stub_bms.status.power_source = usb ? BmsPowerSource::UsbDcp : BmsPowerSource::None;
+  test_spy::snapshot_to_return.charger_status = f.stub_bms.status;
+  MeasuresAGo reading{};
+  reading.pm_a.pm_25 = 12.0f;
+  uint32_t now = 30'000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  A::check_timers(orch);
+  REQUIRE_FALSE(test_spy::measurement_requested);
+  CHECK(A::build_context(orch).battery.is_plugged_in == usb);
+
+  test_spy::wifi_is_online = true;
+  test_spy::wifi_has_been_online = true;
+  A::on_wifi_connected(orch, 0x0100A8C0);
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 1);
+  CHECK(A::settings(orch).idle_interval_seconds == 900);
+  CHECK_FALSE(f.ui_manager.build_values(A::build_context(orch)).home.show_temp_hum);
+  A::on_sensor_data(orch, reading);
+
+  now += 10'000;
+  auto candidate = A::settings(orch);
+  candidate.idle_interval_seconds = 420;
+  REQUIRE(A::activate_settings_candidate(orch, candidate, false));
+  now = 46'999;
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 1);
+  CHECK(A::compute_queue_timeout_ms(orch) == 1);
+  ++now;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 2);
+  A::on_sensor_data(orch, reading);
+  CHECK(test_spy::measurement_appends == 0);
+
+  test_spy::wifi_is_online = false;
+  A::on_wifi_disconnected(orch, WifiDisconnectReason::connection_lost);
+  CHECK(f.ui_manager.build_values(A::build_context(orch)).home.show_temp_hum);
+  now = 466'999;
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 2);
+  ++now;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 3);
+  A::on_sensor_data(orch, reading);
+
+  now += 10'000;
+  test_spy::wifi_is_online = true;
+  A::on_wifi_connected(orch, 0x0100A8C0);
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 3);
+  now = 484'000;
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 4);
+}
+
 TEST_CASE("check_timers: no measurement when interval not yet elapsed", "[Orchestrator][timers]") {
   TestFixture f;
   f.settings.tracking_interval_seconds = 10;
@@ -9242,7 +9306,7 @@ TEST_CASE("PM pre-wake follows the earlier of two schedules across uptime rollov
   SensorLifecycle sensors{f.sensor_producer, f.power_service};
   SensorLifecycle::Policy policy{.idle_interval_ms = 300000,
                                  .peripheral_test = false,
-                                 .tracking_interval_ms = 900000,
+                                 .live_interval_ms = 900000,
                                  .log_measurements = true,
                                  .recording = true};
   uint32_t now = UINT32_MAX - 10000;
@@ -9266,7 +9330,7 @@ TEST_CASE("PM pre-wake follows the earlier of two schedules across uptime rollov
   CHECK(result.log);
   CHECK_FALSE(result.route);
   now += 60000;
-  policy.tracking_interval_ms = 60000;
+  policy.live_interval_ms = 60000;
   sensors.interval_changed(policy, false, true);
   CHECK(sensors.log_remaining_ms(now, policy) == 240000);
 }
@@ -9885,6 +9949,73 @@ TEST_CASE("PM pre-wake follows the measurement deadline independently of sleep e
     CHECK_FALSE(test_spy::prepare_requested);
     CHECK_FALSE(test_spy::measurement_requested);
   }
+}
+
+TEST_CASE("Wi-Fi pre-wake releases PM when the next reading moves later",
+          "[Orchestrator][pm_sleep][wifi][interval]") {
+  PmSleepFixture f;
+  f.settings.wifi_enabled = true;
+  f.settings.tracking_interval_seconds = 30;
+  auto orch = f.make_orchestrator();
+  A::ready(orch);
+  A::sensor_asleep(orch);
+  test_spy::wifi_is_online = true;
+  test_spy::wifi_has_been_online = true;
+  uint32_t now = 30'000 - CONFIG_SENSOR_WARMUP_DURATION_MS - 1;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  A::check_timers(orch);
+  CHECK_FALSE(test_spy::prepare_requested);
+  CHECK(A::compute_queue_timeout_ms(orch) == 1);
+  ++now;
+  A::check_timers(orch);
+  REQUIRE(test_spy::prepare_requested);
+
+  SECTION("connection lost") {
+    test_spy::wifi_is_online = false;
+    A::on_wifi_disconnected(orch, WifiDisconnectReason::connection_lost);
+  }
+  SECTION("disabled with station teardown pending") { A::configure_wifi(orch, false); }
+
+  SECTION("Tracking Interval increased during warmup") {
+    auto candidate = A::settings(orch);
+    candidate.tracking_interval_seconds = 300;
+    REQUIRE(A::activate_settings_candidate(orch, candidate, false));
+  }
+
+  now = 30'000;
+  Event prepared{};
+  prepared.type = EventType::PmPrepared;
+  A::dispatch(orch, prepared);
+  A::check_timers(orch);
+  CHECK(test_spy::pm_sleep_requested);
+  CHECK_FALSE(test_spy::measurement_requested);
+}
+
+TEST_CASE("Connecting with a longer Tracking Interval releases an Idle pre-wake unless logging",
+          "[Orchestrator][pm_sleep][wifi][interval]") {
+  PmSleepFixture f;
+  f.settings.wifi_enabled = true;
+  f.settings.idle_interval_seconds = 300;
+  f.settings.tracking_interval_seconds = 600;
+  f.settings.log_measurements = GENERATE(false, true);
+  auto orch = f.make_orchestrator();
+  A::ready(orch);
+  A::sensor_asleep(orch);
+  uint32_t now = 300'000 - CONFIG_SENSOR_WARMUP_DURATION_MS;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  A::check_timers(orch);
+  REQUIRE(test_spy::prepare_requested);
+  test_spy::wifi_is_online = true;
+  test_spy::wifi_has_been_online = true;
+  A::on_wifi_connected(orch, 0x0100A8C0);
+
+  now = 300'000;
+  Event prepared{};
+  prepared.type = EventType::PmPrepared;
+  A::dispatch(orch, prepared);
+  A::check_timers(orch);
+  CHECK(test_spy::pm_sleep_requested == !f.settings.log_measurements);
+  CHECK(test_spy::measurement_requested == f.settings.log_measurements);
 }
 
 TEST_CASE("PM pre-wake survives Wi-Fi off while BLE keeps the MCU awake",
@@ -14842,6 +14973,7 @@ TEST_CASE("Handoff: BLE retains Wi-Fi and resumes services without a new IP even
 
   // IP renewal under BLE ownership updates state without restarting services.
   A::on_wifi_connected(orch, 0x01020304);
+  CHECK_FALSE(f.ui_manager.build_values(A::build_context(orch)).home.show_temp_hum);
   CHECK(test_spy::cloud_start_count == 0);
   CHECK(test_spy::wifi_ensure_local_http_count == 0);
   A::lock(orch);
@@ -14854,6 +14986,56 @@ TEST_CASE("Handoff: BLE retains Wi-Fi and resumes services without a new IP even
   CHECK(test_spy::wifi_ensure_local_http_count == 1);
   CHECK(test_spy::wifi_ensure_local_mdns_count == 1);
   CHECK(f.local_api.access() == ConfigAccess::ReadWrite);
+}
+
+TEST_CASE("A retained Wi-Fi connection controls Home and browsing without editing preferences",
+          "[Orchestrator][wifi][interval][chart]") {
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  f.settings.auto_lock_seconds = 0;
+  f.settings.idle_interval_seconds = 420;
+  f.settings.pinned_chart = GENERATE(Metric::Temp, Metric::Humidity);
+  auto orch = f.make_orchestrator();
+  f.ui_manager.sync_settings(f.settings);
+  uint32_t now = 0;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  test_spy::wifi_is_online = true;
+  test_spy::wifi_has_been_online = true;
+  A::unlock(orch);
+  now = 3000;
+  A::connectivity(orch);
+  REQUIRE(f.wifi_service.station_retained());
+  const auto values = [&] { return f.ui_manager.build_values(A::build_context(orch)); };
+  CHECK_FALSE(values().home.show_temp_hum);
+  CHECK(values().chart_metric() == Metric::None);
+
+  test_spy::wifi_is_online = false;
+  A::on_wifi_disconnected(orch, WifiDisconnectReason::connection_lost);
+  REQUIRE(values().chart_metric() == f.settings.pinned_chart);
+  const auto browse = [&] {
+    for (int i = 0; i < 3; ++i) {
+      A::on_input(orch, {InputSource::TouchDown, InputType::ShortPress});
+    }
+  };
+  browse();
+  REQUIRE(values().home.active_metric == Metric::Temp);
+  test_spy::wifi_is_online = true;
+  A::on_wifi_connected(orch, 0x01020304);
+  CHECK(values().home.active_metric == Metric::None);
+  CHECK(values().chart_metric() == Metric::None);
+  browse();
+  CHECK(values().home.active_metric == Metric::Tvoc);
+  GoSettings saved{};
+  f.ui_manager.apply_to_settings(saved);
+  CHECK(saved.idle_interval_seconds == 420);
+  CHECK(saved.pinned_chart == f.settings.pinned_chart);
+
+  now = 9'999;
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 0);
+  ++now;
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 1);
 }
 
 TEST_CASE("Handoff: Wi-Fi loss under BLE ownership retries then falls back on timeout",
@@ -16494,6 +16676,135 @@ TEST_CASE("Automatic saved-network connections retry every failure until timeout
   CHECK(test_spy::wifi_resume_count == 1);
   CHECK_FALSE(test_spy::wifi_start_provisioning_called);
   CHECK(f.ui_manager.current_screen() != Screen::Provisioning);
+}
+
+TEST_CASE("Wi-Fi live updates share due readings without moving the Idle log deadline",
+          "[Orchestrator][wifi][logs]") {
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = GENERATE(300, 301);
+  f.settings.tracking_interval_seconds = GENERATE(30, 420);
+  auto orch = f.make_orchestrator();
+  uint32_t now = 0;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  MeasuresAGo raw{};
+  raw.pm_a.pm_25 = 12.5f;
+  raw.temp_hum_a = {23.0f, 55.0f};
+  A::start_measurement(orch, MeasurementOrigin::Scheduled);
+  A::on_sensor_data(orch, raw);
+  REQUIRE(test_spy::measurement_appends == 1);
+
+  now = 12'000;
+  test_spy::wifi_is_online = true;
+  test_spy::wifi_has_been_online = true;
+  A::on_wifi_connected(orch, 0x0100A8C0);
+  const uint32_t idle_ms = f.settings.idle_interval_seconds * 1000;
+  const uint32_t live_ms = f.settings.tracking_interval_seconds * 1000;
+  for (; now <= 630'000; now += 1000) {
+    CAPTURE(idle_ms, live_ms, now);
+    const auto before = test_spy::measurement_request_count;
+    A::check_timers(orch);
+    const bool due = now % live_ms == 0 || now % idle_ms == 0;
+    REQUIRE(test_spy::measurement_request_count == before + due);
+    if (due) {
+      raw.temp_hum_a.temperature = 20.0f + now / 100'000.0f;
+      A::on_sensor_data(orch, raw);
+      CHECK(A::build_context(orch).sensor_data.temp_hum_a.temperature ==
+            raw.temp_hum_a.temperature);
+      if (now % idle_ms == 0) {
+        CHECK(test_spy::last_measurement.sensors.temp_hum_a.temperature ==
+              raw.temp_hum_a.temperature);
+      }
+    }
+    CHECK(test_spy::measurement_appends == 1 + static_cast<int>(now / idle_ms));
+  }
+  CHECK(test_spy::measurement_closes == 0);
+}
+
+TEST_CASE("Editing Tracking Interval online reschedules live readings and preserves Idle logging",
+          "[Orchestrator][wifi][interval][logs]") {
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  f.settings.log_measurements = true;
+  f.settings.idle_interval_seconds = 300;
+  f.settings.tracking_interval_seconds = 600;
+  auto orch = f.make_orchestrator();
+  uint32_t now = 0;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  test_spy::wifi_is_online = true;
+  test_spy::wifi_has_been_online = true;
+  A::on_wifi_connected(orch, 0x0100A8C0);
+  const auto values = [&] { return f.ui_manager.build_values(A::build_context(orch)); };
+  CHECK(values().home.show_temp_hum);
+
+  now = 280'000;
+  auto candidate = A::settings(orch);
+  candidate.tracking_interval_seconds = 17;
+  REQUIRE(A::activate_settings_candidate(orch, candidate, false));
+  CHECK_FALSE(values().home.show_temp_hum);
+  now = 296'999;
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 0);
+  ++now;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 1);
+  MeasuresAGo reading{};
+  reading.pm_a.pm_25 = 12.0f;
+  A::on_sensor_data(orch, reading);
+  CHECK(test_spy::measurement_appends == 0);
+
+  now = 300'000;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 2);
+  A::on_sensor_data(orch, reading);
+  CHECK(test_spy::measurement_appends == 1);
+
+  now = 314'000;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 3);
+  A::on_sensor_data(orch, reading);
+  CHECK(test_spy::measurement_appends == 1);
+  candidate.tracking_interval_seconds = 300;
+  REQUIRE(A::activate_settings_candidate(orch, candidate, false));
+  CHECK(values().home.show_temp_hum);
+}
+
+TEST_CASE("Tracking takes over live sampling without logging a pending Wi-Fi read",
+          "[Orchestrator][wifi][logs][tracking]") {
+  TestFixture f;
+  f.settings.wifi_enabled = true;
+  f.settings.log_measurements = true;
+  f.settings.gps_mode = GpsMode::AlwaysOff;
+  f.settings.tracking_interval_seconds = 60;
+  auto orch = f.make_orchestrator();
+  test_spy::wifi_is_online = true;
+  uint32_t now = 60'000;
+  ALLOW_CALL(f.mock_rtos, get_time_ms_impl()).LR_RETURN(now);
+  MeasuresAGo raw{};
+  raw.pm_a.pm_25 = 10.0f;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 1);
+  REQUIRE(A::start_tracking(orch));
+  const auto session = A::tracking_session_id(orch);
+  A::on_sensor_data(orch, raw);
+  CHECK(test_spy::route_point_counts.at(session) == 0);
+  CHECK(test_spy::measurement_appends == 0);
+
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 2);
+  A::on_sensor_data(orch, raw);
+  CHECK(test_spy::route_point_counts.at(session) == 1);
+  REQUIRE(A::pause_tracking(orch));
+  now += 30'000;
+  A::check_timers(orch);
+  CHECK(test_spy::measurement_request_count == 2);
+  now += 30'000;
+  A::check_timers(orch);
+  REQUIRE(test_spy::measurement_request_count == 3);
+  A::on_sensor_data(orch, raw);
+  CHECK(test_spy::route_point_counts.at(session) == 1);
+  CHECK(test_spy::measurement_appends == 0);
 }
 
 TEST_CASE("Five-minute logging survives faster tracking, pause, resume and stop",

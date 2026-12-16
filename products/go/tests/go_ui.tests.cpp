@@ -2823,9 +2823,7 @@ TEST_CASE("UIManager: interval boundary controls the compact home layout", "[UIM
     CAPTURE(interval);
     UIManager ui(DEFAULT_UI_CONFIG);
     ui.sync_tracking_state(TrackingState::Recording);
-    GoSettings settings{};
-    settings.tracking_interval_seconds = interval;
-    ui.sync_settings(settings);
+    ui.sync_measurement_interval(interval);
     const auto v = ui.build_values(ctx);
     CHECK(v.home.show_temp_hum == (interval >= 300));
     CHECK(v.home.active_metric == Metric::None);
@@ -2843,9 +2841,7 @@ TEST_CASE("UIManager: compact browsing and locking reset to the default PM chart
           "[UIManager][metric]") {
   UIManager ui(DEFAULT_UI_CONFIG);
   ui.sync_tracking_state(TrackingState::Recording);
-  GoSettings settings{};
-  settings.tracking_interval_seconds = 60;
-  ui.sync_settings(settings);
+  ui.sync_measurement_interval(60);
   MeasuresAGo cache[2]{};
   cache[0].pm_a.pm_25 = 10.0f;
   cache[1].pm_a.pm_25 = 30.0f;
@@ -2894,21 +2890,17 @@ TEST_CASE("UIManager: interval changes remove hidden metric focus", "[UIManager]
   for (int selected_steps : {3, 4}) {
     UIManager ui(DEFAULT_UI_CONFIG);
     ui.sync_tracking_state(TrackingState::Recording);
-    GoSettings settings{};
-    settings.tracking_interval_seconds = 300;
-    ui.sync_settings(settings);
+    ui.sync_measurement_interval(300);
     auto ctx = make_default_ctx();
     for (int i = 0; i < selected_steps; ++i)
       press(ui, InputSource::TouchDown);
     REQUIRE(ui.build_values(ctx).home.active_metric ==
             (selected_steps == 3 ? Metric::Temp : Metric::Humidity));
-    settings.tracking_interval_seconds = 299;
-    ui.sync_settings(settings);
+    ui.sync_measurement_interval(299);
     CHECK_FALSE(ui.build_values(ctx).home.show_temp_hum);
     CHECK(ui.build_values(ctx).home.active_metric == Metric::None);
     CHECK(ui.build_values(ctx).chart_metric() == Metric::Pm25);
-    settings.tracking_interval_seconds = 300;
-    ui.sync_settings(settings);
+    ui.sync_measurement_interval(300);
     CHECK(ui.build_values(ctx).home.show_temp_hum);
     CHECK(ui.build_values(ctx).chart_metric() == Metric::Pm25);
     press(ui, InputSource::TouchUp);
@@ -2991,6 +2983,7 @@ TEST_CASE("UIManager: pinned chart hint uses only the empty overview row", "[UIM
     settings.tracking_interval_seconds = interval;
     settings.pinned_chart = Metric::None;
     ui.sync_settings(settings);
+    ui.sync_measurement_interval(interval);
     auto ctx = make_default_ctx();
 
     for (bool locked : {false, true}) {
@@ -3041,6 +3034,7 @@ TEST_CASE("UIManager: hidden pinned chart returns when the interval permits it",
     for (int interval : {300, 299, 301}) {
       settings.tracking_interval_seconds = interval;
       ui.sync_settings(settings);
+      ui.sync_measurement_interval(interval);
       for (bool locked : {true, false}) {
         auto ctx = make_default_ctx();
         ctx.locked = locked;

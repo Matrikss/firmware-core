@@ -61,9 +61,10 @@ and aiding-data updates use mutex-protected copies.
 
 ### Sleep Policy
 
-After onboarding, inactive GPS uses CASIC `CFG-SLEEP`. The requested sleep duration follows the
-active measurement interval: Idle while no session exists, Tracking while a
-session exists. There is no separate maximum GPS sleep duration.
+After onboarding, inactive GPS uses CASIC `CFG-SLEEP`. The requested sleep
+duration follows the Idle Interval outside a tracking session and the
+Tracking Interval during a session. Wi-Fi connection changes leave this
+choice unchanged. There is no separate maximum GPS sleep duration.
 
 | GPS Setting | Policy |
 |---|---|

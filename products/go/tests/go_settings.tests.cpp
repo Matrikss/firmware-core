@@ -1126,6 +1126,11 @@ TEST_CASE("runtime policy separates cadence GPS sleep and correction selection",
             const bool bypass = sleeps && interval >= 300;
             GoRuntimePolicy policy{settings, tracking, fallback};
             CHECK(policy.interval_seconds() == (active ? 17 : interval));
+            CHECK(policy.live_interval_seconds() == (active ? 17 : 0));
+            policy.wifi_connected = wifi;
+            const bool live = active || (wifi && !fallback);
+            CHECK(policy.interval_seconds() == (live ? 17 : interval));
+            CHECK(policy.live_interval_seconds() == (live ? 17 : 0));
             CHECK(policy.sleep_allowed() == sleeps);
             CHECK(policy.bypass_temp_hum_corrections() == bypass);
             CHECK(policy.wifi_allowed() == (wifi && !active));

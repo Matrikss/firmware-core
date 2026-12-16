@@ -196,6 +196,9 @@ public:
   /// and TrackingStatus to MainMenu on the tracking row.
   void sync_tracking_state(TrackingState state);
 
+  /// Apply the effective sampling interval to Home and chart browsing only.
+  void sync_measurement_interval(int seconds);
+
   /// Get the current screen (for orchestrator decisions).
   Screen current_screen() const;
 
@@ -433,6 +436,7 @@ private:
 
   // Explicitly synchronized by the owner; rendering never changes this state.
   TrackingState _tracking_state = TrackingState::Idle;
+  bool _show_temp_hum = true;
 
   // --- Input dispatch (per screen) ---
   UIActionResult dispatch_home(InputSource source, InputType type);
@@ -511,7 +515,6 @@ private:
 
   // --- Settings choice helpers ---
   const SettingId *group_items(Screen screen, uint8_t &count) const;
-  int setting_measure_interval_seconds() const;
   int editing_measure_interval_seconds(SettingId id) const;
   uint8_t setting_option_count(SettingId setting_id) const;
   uint8_t setting_current_option(SettingId setting_id) const;

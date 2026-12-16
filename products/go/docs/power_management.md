@@ -210,7 +210,8 @@ and other active work; see [sleep entry](orchestrator.md#sleep-cycle).
 ## GPS Sleep and System Reset
 
 Receiver power is independent of MCU sleep. After onboarding, inactive GPS
-sleeps for the active measurement interval. Explicit Tracking start can request `PowerService::request_system_power_reset()` if more
+sleeps according to tracking state. Explicit Tracking start can request
+`PowerService::request_system_power_reset()` if more
 than one minute of receiver sleep remains. The one-shot start intent produces a
 silent boot and a new tracking session. See the authoritative
 [GPS policy](gps_service.md#sleep-policy) and
@@ -372,7 +373,7 @@ reading; normal field validation still applies.
 ### Eligibility
 
 After a result, `SensorLifecycle::sleep_pm_if_idle()` passes the time remaining
-until the earlier regular or Tracking deadline to
+until the earlier [regular or live deadline](sensor_lifecycle.md#scheduling) to
 `PowerService::should_sleep_pm_sensor()`.
 Overdue readings have zero time remaining. A manual refresh leaves the deadline
 unchanged, so PM stays ready when the next scheduled reading is close.

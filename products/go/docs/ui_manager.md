@@ -92,10 +92,11 @@ and GPS inputs are borrowed for the duration of `build_values()`; optional
 inputs default to unavailable data or empty history. Battery and connectivity
 use the same small value types as the display header.
 
-`build_values()` derives temperature units, altitude units, and PM display format
-from UIManager's synchronized settings, alongside the pinned chart and active
-measurement interval. The context supplies live state such as locking and GPS
-availability, along with datetime validity and logging activity. The latter
+`build_values()` reads temperature units, altitude units, PM display format
+and the pinned chart from UIManager's synchronized settings. The orchestrator
+calls `sync_measurement_interval()` with the [runtime interval](orchestrator.md#runtime-policy)
+to set temperature and humidity visibility. The context supplies lock state,
+GPS availability, datetime validity and logging activity. The latter
 two flags pass through to the display header; their
 [status-bar rendering](display_service.md#status-bar--tracking-and-logging-indicators)
 belongs to DisplayService. Snackbar timing is supplied explicitly to the
@@ -378,8 +379,8 @@ place while a choice is open.
 | Temperature Unit | `Temperature Unit: C / F` | C, F |
 | Altitude Unit | `Altitude Unit: m / ft` | m, ft |
 | PM Display | `PM Display: ug/m3 / USAQI` | ug/m3, USAQI |
-| Idle Interval | Idle cadence | 5m, 15m, 1h. A non-fixed saved value prepends `Custom (<seconds>s)` |
-| Tracking Interval | Recording and Paused cadence | 3s, 10s, 30s, 60s, 5m, 15m, 1h. A non-fixed saved value prepends `Custom (<seconds>s)` |
+| Idle Interval | Disconnected Idle readings and measurement logging | 5m, 15m, 1h. A non-fixed saved value prepends `Custom (<seconds>s)` |
+| Tracking Interval | Live readings over Wi-Fi or during tracking, including pauses | 3s, 10s, 30s, 60s, 5m, 15m, 1h. A non-fixed saved value prepends `Custom (<seconds>s)` |
 | Log Measurement | `Log Measurement Off / On` under Operations | Off, On; default Off |
 | GPS Mode | `GPS: ...` (summary uses `When tracking`) | Always Off, On When Tracking |
 | Wi-Fi | `Wi-Fi: Off / On` under Settings → Wi-Fi | Off, On |
@@ -405,7 +406,7 @@ selection is retained during Tracking; see [Local Server](local_server.md).
 
 Both interval menus retain exact saved values within their allowed ranges.
 Idle choices start at five minutes; Tracking also offers shorter intervals.
-The active interval follows tracking state, independently of Wi-Fi. See
+Wi-Fi connection changes leave both menu values intact. See
 [Settings](settings.md#measurement-interval-presentation).
 
 The orchestrator calls `sync_settings(const GoSettings &)` after loading or
@@ -561,7 +562,8 @@ Unlocked Up/Down browsing shows a metric header, Min/Max, and chart. Returning
 to None restores the overview and the pinned chart, if enabled. Pinned Chart
 None disables the automatic chart at every interval; browsing remains available.
 
-Below 300 seconds, Temperature and Humidity are skipped during browsing. A
+When the active interval drops below 300 seconds, the UI clears any active
+Temperature or Humidity selection and skips both metrics during browsing. A
 pinned Temperature or Humidity chart is temporarily hidden, without substituting
 another chart or changing the saved choice. The empty chart area shows
 “Not available”; choosing None shows “Pin a chart here”. Both are small, centered

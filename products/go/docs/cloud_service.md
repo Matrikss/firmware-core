@@ -190,7 +190,7 @@ and queues a value-only `FetchConfigEventPayload`. Supported fields map into
 |---|---|---|
 | `pmStandard` | `"ugm3"`, `"us-aqi"` | `pm_use_usaqi` |
 | `temperatureUnit` | `"c"`, `"f"` | `use_fahrenheit` |
-| `measurementInterval` | Integer 1 .. 3600 | `tracking_interval_seconds`; Idle interval is not configured by cloud |
+| `measurementInterval` | Integer 1 .. 3600 | Sets `tracking_interval_seconds` for connected Wi-Fi and tracking. Idle Interval and cloud POST timing remain unchanged. |
 | `gpsMode` | `"off"`, `"tracking"` | `gps_mode` |
 | `backLedIndicator` | `"aqi"`, `"co2"` | `back_led_indicator` |
 | `backLedBrightness` | Integer 0 .. 3 | `back_led_brightness` |

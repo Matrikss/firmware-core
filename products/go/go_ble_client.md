@@ -395,18 +395,20 @@ connecting without waiting for the first notification.
 ### Subscription
 
 Subscribe to notifications on this characteristic to receive live sensor
-data. The device sends a notification each time a new measurement cycle
-completes (typically every few seconds, configurable via Config).
+data each time a measurement completes.
 
 Complete pairing before reading or subscribing. If the client reads or enables
 notifications before pairing, the BLE stack may trigger the passkey pairing
 flow automatically.
 
-Notifications are sent to a connected BLE client when measurements complete.
-Recording and Paused use `tracking_int`. Regular readings follow `idle_int` in
-Idle and continue during Tracking when `log_m` is enabled. A reading due on
-both schedules produces one notification. Locking controls
-does not stop notifications to an existing client.
+Recording and Paused use `tracking_int`. While Idle, Go also uses
+`tracking_int` if the Wi-Fi station stays connected during BLE use.
+Otherwise it uses `idle_int`. The saved `wifi` preference alone does not
+indicate which interval is active.
+
+With `log_m` enabled, readings due at `idle_int` also produce notifications.
+When both schedules are due together, the client receives one notification.
+Locking the controls preserves subscriptions.
 
 While Idle, a connected client can request an additional live reading with
 [Refresh](#refresh-live-readings). The request leaves the regular measurement
@@ -713,8 +715,8 @@ Read the characteristic to receive the full device configuration.
 
 | Key | Type | Description |
 |---|---|---|
-| `"idle_int"` | uint | Idle Interval: 300–3600 seconds; default 300. Used while Idle and for measurement logging in all states. |
-| `"tracking_int"` | uint | Tracking Interval: 1–3600 seconds; default 10. Used in Recording and Paused. |
+| `"idle_int"` | uint | Idle Interval, 300–3600 seconds, default 300. Used while Idle without Wi-Fi connectivity and for all measurement logging. |
+| `"tracking_int"` | uint | Tracking Interval, 1–3600 seconds, default 10. Used while Wi-Fi is connected or during a tracking session, including pauses. |
 | `"wifi"` | bool | Saved Wi-Fi preference; default `false`. Does not report current connection state. |
 | `"log_m"` | bool | Saved raw measurement logging preference; default `false`. Uses `idle_int` in all states. |
 | `"temp_f"` | bool | `true` = Fahrenheit, `false` = Celsius |
@@ -759,8 +761,8 @@ with unchanged coefficients. Writing this group back selects custom; omit
 #### Measurement Logging Preference
 
 `log_m` is a saved toggle, default `false`. When enabled, logging follows
-`idle_int` throughout Recording and Paused. Tracking transitions preserve the
-current file and the time remaining until the next entry.
+`idle_int` in every state. Tracking transitions and Wi-Fi connection changes
+preserve the current file and the time remaining until the next entry.
 Turning it off preserves existing logs. Older logs may be automatically deleted
 when storage fills.
 
@@ -828,8 +830,8 @@ For older config keys, values, and commands, see
 
 | Key | Expected Type | Notes |
 |---|---|---|
-| `"idle_int"` | uint | 300–3600 seconds; sets Idle and measurement log cadence |
-| `"tracking_int"` | uint | 1–3600 seconds; affects Recording/Paused cadence only |
+| `"idle_int"` | uint | 300–3600 seconds for Idle readings without Wi-Fi connectivity and for measurement logging |
+| `"tracking_int"` | uint | 1–3600 seconds for live readings while Wi-Fi is connected or during a tracking session, including pauses |
 | `"wifi"` | bool | Enable/disable the saved Wi-Fi preference; credentials are preserved |
 | `"log_m"` | bool | Enable/disable persistent raw measurement logging; accepts a CBOR boolean only |
 | `"temp_f"` | bool | |
@@ -2241,7 +2243,7 @@ and emits no Config delta. Errors arrive as `cmd_result` notifications; normal
 
 | Field, Value, or Command | Current Behavior | Client Action |
 |---|---|---|
-| Config `meas_int`, `normal_int` | Rejected with `unknown_config_key` | Use `idle_int` for Idle cadence and `tracking_int` for Recording/Paused cadence |
+| Config `meas_int`, `normal_int` | Rejected with `unknown_config_key` | Use `idle_int` for offline Idle readings and logs, and `tracking_int` for Wi-Fi and tracking |
 | Config `op_mode` | Rejected with `unknown_config_key` | Set `wifi` and use tracking commands independently; there is no single replacement mode |
 | Commands `portable`, `stationary`, `offline`, `set_mode` | Rejected with `unknown_command` | Use the Wi-Fi preference and tracking commands |
 | Config `dev_name` | Rejected with `unknown_config_key` | No rename setting; use the serial-derived [advertised name](#advertised-name) |

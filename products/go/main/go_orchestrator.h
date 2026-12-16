@@ -360,6 +360,7 @@ private:
   void reschedule_sensor_timer(const GoSettings &previous_settings);
 
   // --- Display ---
+  void sync_ui_runtime();
   bool update_display();
   /// Drop-free render variant.  Forwards to DisplayService::update(values,
   /// wait); when wait=true the new frame is queued without being dropped
