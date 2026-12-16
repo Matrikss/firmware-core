@@ -26,7 +26,7 @@ owns candidate activation and applying changes to running services.
 | Function | Returns | Purpose |
 |---|---|---|
 | `load_go_settings(store)` | `GoSettings` | Read all keys from NVS, fall back to defaults for missing or invalid values. Never fails. |
-| `GoSettings::active_measure_interval_seconds(tracking)` | `int` | Select Idle cadence or Tracking cadence for Recording and Paused. |
+| `GoSettings::active_measure_interval_seconds(tracking)` | `int` | Select the saved interval by tracking state alone for inactive GPS and the timer-wake display. |
 | `save_go_settings(store, settings)` | `bool` | Validate every field, then write all keys and commit. Returns `false` if validation fails or any write/commit fails. Multi-key persistence is not transactional. |
 
 See [`go_settings.h`](../main/go_settings.h) for full signatures.
@@ -37,8 +37,8 @@ See [`go_settings.h`](../main/go_settings.h) for full signatures.
 
 | Field | NVS Key | Type | Default | Valid Range | Notes |
 |---|---|---|---|---|---|
-| `tracking_interval_seconds` | `"mi"` | `int` | `10` | 1 .. 3600 | Cadence for Recording and Paused |
-| `idle_interval_seconds` | `"es_mi"` | `int` | `300` | 300 .. 3600 | Cadence for Idle readings and measurement logs |
+| `tracking_interval_seconds` | `"mi"` | `int` | `10` | 1 .. 3600 | Live readings while Wi-Fi is connected or Tracking is recording or paused |
+| `idle_interval_seconds` | `"es_mi"` | `int` | `300` | 300 .. 3600 | Idle readings without a Wi-Fi connection and all measurement logs |
 | `log_measurements` | `"log_m"` | `bool` | `false` | — | Persist raw measurements at the Idle Interval |
 | `co2_abc_days` | `"cad"` | `int` | `7` | -1 or 1 .. 200 | Automatic background calibration period. `-1` disables it; positive values are applied as 24 hours per day to supported S12 and SCD41 CO2 sensors. |
 | `tvoc_learning_offset` | `"tlo"` | `int` | `12` | 1 .. 1000 | Sensirion VOC gas-index learning-time offset in whole hours. |
@@ -96,11 +96,10 @@ behavior.
 
 ### Measurement Interval Presentation
 
-Idle and Tracking intervals are independent saved preferences. Idle accepts
-300–3600 seconds; Tracking accepts 1–3600 seconds. Defaults are 300 and 10 seconds
-respectively. Recording and
-Paused select Tracking cadence; Idle selects Idle cadence. Changing one field
-does not overwrite the other, regardless of the current tracking state.
+Idle and Tracking intervals are independent saved preferences. Changing one
+leaves the other unchanged. For interactive readings and Home visibility,
+use [GoRuntimePolicy](orchestrator.md#runtime-policy) to account for the
+current Wi-Fi connection as well as tracking state.
 
 Settings > Operations exposes both intervals. Idle offers 5m, 15m, and 1h;
 Tracking also offers 3s, 10s, 30s, and 60s. A valid non-fixed value appears as
@@ -115,7 +114,7 @@ the effective value.
 
 Settings > Operations > Log Measurement, BLE `log_m`, and local HTTP
 `logMeasurements` change the same saved preference. Missing NVS values default
-to Off. Logging follows the Idle Interval even during Recording and Paused.
+to Off. Logging always follows the Idle Interval.
 Disabling it preserves existing files. See
 [Measurement Logging](orchestrator.md#measurement-logging) for activation and
 file lifecycle, and [History](../go_ble_client.md#8-history-characteristic) for

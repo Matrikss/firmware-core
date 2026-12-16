@@ -129,8 +129,8 @@ objects from the same subset. Device behavior fields are:
 | `temperatureUnit` | `c`, `f` | Select product display temperature unit |
 | `altitudeUnit` | `m`, `ft` | Select product display altitude unit; raw GPS and stored route altitude remain in meters |
 | `pinnedChart` | `none`, `pm25`, `co2`, `temperature`, `humidity`, `tvoc`, `nox`, `pressure`, `altitude` | Select the Home chart; default `pm25` |
-| `idleInterval` | Integer 300 .. 3600 | Interval in seconds for Idle readings and measurement logging, default 300 |
-| `trackingInterval` | Integer 1 .. 3600 | Measurement interval in seconds while Recording or Paused; default 10 |
+| `idleInterval` | Integer 300 .. 3600 | Seconds between Idle readings without a Wi-Fi connection and between measurement log entries in all states, default 300 |
+| `trackingInterval` | Integer 1 .. 3600 | Seconds between live readings while Wi-Fi is connected or during a tracking session, including pauses, default 10 |
 | `logMeasurements` | Boolean | Saved raw measurement logging preference; default `false` |
 | `gpsMode` | `off`, `tracking` | Disable GPS or acquire during Recording and Paused |
 | `backLedIndicator` | `aqi`, `co2` | Select the back LED indicator; default `aqi` |
@@ -138,8 +138,13 @@ objects from the same subset. Device behavior fields are:
 | `touchLedIntensity` | Integer 0 .. 2 | V1 only: set touch LED intensity to off, dim, or bright |
 | `buzzerEnabled` | Boolean | Enable or disable buzzer playback |
 
-PUT `{"logMeasurements":true}` enables logging at `idleInterval`, including
-during Recording and Paused. Disabling it preserves existing files. The device
+PUT `{"trackingInterval":30}` sets live sampling to 30 seconds once the change
+is applied. The device can stay connected throughout the change. The next
+[measurement log entry](sensor_lifecycle.md#scheduling) remains due at the
+original time.
+
+PUT `{"logMeasurements":true}` enables logging at `idleInterval` in every
+state. Disabling it preserves existing files. The device
 menu and BLE `log_m` control the same setting. HTTP exposes configuration only, with
 downloads through [BLE History](../go_ble_client.md#8-history-characteristic).
 Non-boolean values return `400 invalid_value` with field `logMeasurements`.
