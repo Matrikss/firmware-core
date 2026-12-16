@@ -1258,6 +1258,7 @@ bool WifiService::has_pending_ble_provisioning_request() { return _provisioning_
 bool WifiService::handle_ble_provisioning_request(bool allowed) {
   _provisioning_request_pending = false;
   if (allowed) {
+    _state.store(WifiState::ServicesSuspended);
     test_spy::wifi_provisioning_active = true;
   }
   return allowed;
@@ -1670,7 +1671,7 @@ bool WifiService::driver_released() const { return _state.load() == WifiState::R
 bool WifiService::resume_station(const WifiStaticIpConfig *ip, const char *saved_ssid) {
   test_spy::wifi_resume_ssid = saved_ssid != nullptr ? saved_ssid : "";
   ++test_spy::wifi_resume_count;
-  if (station_retained()) {
+  if (station_retained() && (is_online() || is_connecting() || next_deadline_ms() != 0)) {
     _state.store(WifiState::Active);
     return true;
   }

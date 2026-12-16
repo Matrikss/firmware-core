@@ -304,7 +304,10 @@ void WifiService::finish_ble_provisioning() {
     return;
   }
   _provisioning_active = false;
-  _reset_deadline();
+  // A link loss during a scan can arm a saved-network recovery window.
+  if (_reconnect_at_ms == 0) {
+    _reset_deadline();
+  }
   _prov->reset_to_listening();
   apply_stationary_power_save(_wifi, _power_save_enabled);
 }
@@ -691,7 +694,8 @@ bool WifiService::resume_station(const WifiStaticIpConfig *static_ip, const char
   if (suspension_pending()) {
     return false;
   }
-  if (station_retained()) {
+  // A BLE scan can retain an idle station without starting a connection.
+  if (station_retained() && (is_online() || next_deadline_ms() != 0)) {
     _state.store(WifiState::Active);
     return true;
   }
