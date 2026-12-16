@@ -14727,7 +14727,7 @@ TEST_CASE("Handoff: connection window precedes the nonconnectable handoff delay"
     now = start + 73000;
     A::connectivity(orch);
     CHECK_FALSE(test_spy::ble_initialized);
-    CHECK_FALSE(test_spy::wifi_connect_saved_called);
+    CHECK(test_spy::wifi_connect_saved_called);
     CHECK(test_spy::wifi_resume_count == 1);
     CHECK(A::wifi_allowed(orch));
   }
@@ -15157,7 +15157,7 @@ TEST_CASE("Handoff: manual lock during cleanup does not initialize unnecessary B
   CHECK_FALSE(test_spy::wifi_connect_saved_called);
   now = 6000;
   A::connectivity(orch);
-  CHECK_FALSE(test_spy::wifi_connect_saved_called);
+  CHECK(test_spy::wifi_connect_saved_called);
   CHECK(test_spy::wifi_resume_count == 1);
 }
 
@@ -15307,7 +15307,7 @@ TEST_CASE("Handoff: release acknowledges then locks and skips the handoff delay"
     CHECK_FALSE(test_spy::ble_initialized);
     CHECK_FALSE(A::returning(orch));
     CHECK_FALSE(A::releasing(orch));
-    CHECK_FALSE(test_spy::wifi_connect_saved_called);
+    CHECK(test_spy::wifi_connect_saved_called == wifi_enabled);
     CHECK(test_spy::wifi_resume_count == (wifi_enabled ? 1 : 0));
     CHECK(A::settings(orch).wifi_enabled == wifi_enabled);
   }
@@ -15972,6 +15972,19 @@ TEST_CASE("User interaction after wake offers a fresh Wi-Fi window after BLE",
   SECTION("an active BLE client defers Wi-Fi until disconnect") {
     test_spy::ble_connected = true;
     test_spy::ble_authenticated = true;
+    const bool scan_only = wifi_enabled && GENERATE(false, true);
+    CAPTURE(scan_only);
+    if (scan_only) {
+      WifiServiceTestAccess::pending_request(f.wifi_service);
+      Event scan{};
+      scan.type = EventType::BleProvisioningRequest;
+      A::dispatch(orch, scan);
+      REQUIRE(f.wifi_service.is_provisioning());
+      scan.type = EventType::BleProvisioningScanComplete;
+      A::dispatch(orch, scan);
+      REQUIRE(f.wifi_service.station_retained());
+      REQUIRE_FALSE(f.wifi_service.is_provisioning());
+    }
     A::lock(orch);
     now += 65000;
     A::connectivity(orch);
@@ -15996,6 +16009,7 @@ TEST_CASE("User interaction after wake offers a fresh Wi-Fi window after BLE",
   A::connectivity(orch);
   CHECK_FALSE(test_spy::ble_initialized);
   CHECK(test_spy::wifi_resume_count == (wifi_enabled ? 1 : 0));
+  CHECK(test_spy::wifi_connect_saved_called == wifi_enabled);
   CHECK_FALSE(test_spy::wifi_start_provisioning_called);
 
   if (wifi_enabled) {

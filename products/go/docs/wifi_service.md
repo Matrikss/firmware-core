@@ -44,7 +44,7 @@ reads.
 | `shutdown()` | Stop provisioning and the local endpoint, drop STA, turn Wi-Fi off, detach callbacks, and clear deadlines and online latches. Saved credentials remain. |
 | `request_suspend(mode)` | Asynchronously clean up after cloud has stopped. `Services` retains STA; `StopWifi` stops the radio; `ReleaseDriver` also deinitializes it. |
 | `complete_suspend(success)` | Acknowledge `WifiSuspendComplete` before further endpoint or lifecycle work. Failed cleanup must be retried. |
-| `resume_station(static_ip, saved_ssid)` | Reuse a retained station, or initialize Wi-Fi and start a bounded saved-network connection. An optional SSID comes from the timer-wake scan. |
+| `resume_station(static_ip, saved_ssid)` | Preserve a retained connection, active attempt, or scheduled retry. Otherwise start a bounded saved-network connection. An optional SSID comes from the timer-wake scan. |
 | `clear_credentials()` | Erase saved networks and reset online latches. Does not itself disconnect or cancel deadlines. |
 | `connect_with_saved_credentials(static_ip, retain_for_ble)` | Fresh bounded connection; optionally retain BLE ownership of services. Results arrive as events. |
 | `schedule_reconnect(static_ip)` | Schedule a delayed retry while preserving online history and the credential source. |
@@ -302,11 +302,15 @@ start failure reports status `10` immediately. Credential submission disconnects
 the current AP before connecting to the supplied network and arms a 30-second
 window. The manager saves credentials after got-IP and reports connection status.
 
-`finish_ble_provisioning()` clears the operation and deadline, resets the manager
-to listening, and restores station power saving. The BLE connection and successful
-Wi-Fi connection remain up. Another request can be accepted without opening the
-on-device setup page. Connectivity metadata (`static_ip`, `disable_cloud`) is
-persisted by the orchestrator from the success event.
+`finish_ble_provisioning()` ends the operation, clears any credential submission
+deadline, resets the manager to listening, and restores station power saving.
+If the link drops during a scan, the scheduled retry keeps its original recovery
+deadline. If a scan leaves the station offline with no pending work, returning
+ownership to Wi-Fi starts the usual 30-second saved-network connection window.
+
+After successful credential submission, BLE and Wi-Fi remain connected. The
+orchestrator saves `static_ip` and `disable_cloud` from the success event. The
+client can send another request without opening the on-device setup page.
 
 ### Provisioning Completion
 
