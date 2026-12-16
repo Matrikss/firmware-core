@@ -1,5 +1,7 @@
 # AirGradient OneOpenAir
 
+> STILL IN DEVELOPMENT
+
 The first OneOpenAir firmware build targets the AirGradient ONE Generation 10
 indoor monitor on ESP32-C5. A second build is planned for ESP32-C3. ONE
 Generation 9 indoor and Open Air outdoor monitors will share that binary.
