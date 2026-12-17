@@ -744,8 +744,10 @@ helper; callers preserve diagnostic ownership guards. See
 
 ### clear_data()
 
-Stops tracking if active, ends BLE History to release download protection, then
-attempts measurement-log deletion, chart-cache cleanup, and route deletion.
+Clear Data waits for the display to paint a persistent `Clearing data...`
+snackbar before cleanup. It stops tracking if active, ends BLE History to
+release download protection, then attempts measurement-log deletion,
+chart-cache cleanup, and route deletion.
 Each cleanup is attempted even if an earlier one failed. Successful deletions
 are not rolled back. The result and snackbar indicate success only when both
 file groups were cleared. BLE status is refreshed when connected.
@@ -755,12 +757,16 @@ create logs again. Sequence allocation is preserved across Clear Data.
 
 ### factory_reset()
 
-Calls `clear_data()`, writes default `GoSettings` to NVS (which zeros
-`disable_cloud` and `static_ip`), calls `WifiService::clear_credentials()`
-to erase all saved networks and reset online latches,
-deletes all stored BLE bonds, resets runtime state back to Wi-Fi off + Idle +
-Locked, updates the display, and returns success/failure. Normal reset callers
-clear measurement corrections; manufacturing-mode and serial-command resets
+Factory reset uses the same storage cleanup with a persistent `Factory reset...`
+snackbar on the current screen. Manufacturing shutdown skips this progress
+frame. The result replaces progress with `Factory reset done` or
+`Factory reset failed`. Both operations follow the existing
+[snackbar visibility rules](ui_manager.md#snackbar-lifecycle).
+
+Go clears saved networks and online latches, deletes BLE bonds, and writes
+default `GoSettings` to NVS (including `disable_cloud` and `static_ip`).
+On success Go returns Home with Wi-Fi off, Idle and Locked. Normal resets
+clear measurement corrections. Manufacturing-mode and serial-command resets
 retain them. Bond deletion is a safe no-op after Wi-Fi setup has torn down the Go
 BLE service. Callers reboot on success except the serial command path, which
 returns its result without rebooting.
