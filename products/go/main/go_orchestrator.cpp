@@ -2376,7 +2376,13 @@ void Orchestrator::apply_settings_runtime_delta(const GoSettings &previous_setti
   request_background_display_update();
 }
 
-bool Orchestrator::clear_data() {
+bool Orchestrator::clear_stored_data(const char *progress) {
+  if (!_shutting_down) {
+    _svc.ui_manager.show_snackbar(progress, /*persistent=*/true);
+    update_display(/*wait=*/true);
+    _svc.display_service.flush();
+  }
+
   if (_tracking.active()) {
     stop_tracking();
   }
@@ -2392,25 +2398,24 @@ bool Orchestrator::clear_data() {
                                    _tracking.remaining_minutes());
   }
 
-  if (routes_cleared && logs_cleared) {
-    _svc.ui_manager.show_snackbar("Data cleared");
-  } else {
-    _svc.ui_manager.show_snackbar("Data clear failed");
-  }
-  update_display();
-
   return routes_cleared && logs_cleared;
 }
 
+bool Orchestrator::clear_data() {
+  const bool cleared = clear_stored_data("Clearing data...");
+  _svc.ui_manager.show_snackbar(nullptr, /*persistent=*/true);
+  _svc.ui_manager.show_snackbar(cleared ? "Data cleared" : "Data clear failed");
+  update_display(/*wait=*/true);
+  return cleared;
+}
+
 bool Orchestrator::factory_reset(bool preserve_corrections) {
-  const bool wait = _svc.ui_manager.current_screen() == Screen::TrackingStatus;
   const bool should_preserve_corrections = preserve_corrections || _manufacturing_mode;
   AG_LOGI(TAG, "factory_reset: preserve_corrections=%d", should_preserve_corrections);
 
   const MeasurementCorrections corrections = _settings.corrections;
 
-  // Erase temporary cache data and delete all persisted route files.
-  const bool data_cleared = clear_data();
+  const bool data_cleared = clear_stored_data("Factory reset...");
 
   // Erase all saved networks and reset online latches.
   _svc.wifi.clear_credentials();
@@ -2419,20 +2424,17 @@ bool Orchestrator::factory_reset(bool preserve_corrections) {
   // Delete all stored BLE bond information.
   const bool bonds_cleared = _svc.ble_service.delete_all_bonds();
 
-  if (!data_cleared || !bonds_cleared) {
-    _svc.ui_manager.show_snackbar("Factory reset failed");
-    update_display();
-    return false;
-  }
-
   GoSettings defaults{};
   if (should_preserve_corrections) {
     defaults.corrections = corrections;
   }
-  if (!save_pending_tracking_start(_config_store, false) ||
-      !activate_settings_candidate(defaults, /*persist=*/true, /*force_persist=*/true)) {
+  const bool reset =
+      data_cleared && bonds_cleared && save_pending_tracking_start(_config_store, false) &&
+      activate_settings_candidate(defaults, /*persist=*/true, /*force_persist=*/true);
+  _svc.ui_manager.show_snackbar(nullptr, /*persistent=*/true);
+  if (!reset) {
     _svc.ui_manager.show_snackbar("Factory reset failed");
-    update_display();
+    update_display(/*wait=*/true);
     return false;
   }
 
@@ -2444,7 +2446,11 @@ bool Orchestrator::factory_reset(bool preserve_corrections) {
   _last_input_ms = static_cast<uint32_t>(RTOS::get_time_ms());
 
   _svc.ui_manager.reset_to_home();
-  update_display(wait);
+  _svc.ui_manager.show_snackbar("Factory reset done");
+  update_display(/*wait=*/true);
+  if (!_shutting_down) {
+    _svc.display_service.flush();
+  }
 
   return true;
 }

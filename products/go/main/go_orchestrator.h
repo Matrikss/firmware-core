@@ -337,6 +337,7 @@ private:
                                    bool force_persist = false);
   void apply_settings_runtime_delta(const GoSettings &previous_settings);
   void apply_settings_change();
+  bool clear_stored_data(const char *progress);
   bool clear_data();
   bool factory_reset(bool preserve_corrections = false);
   void save_tag(uint8_t tag_index, const char *tag_label);

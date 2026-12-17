@@ -107,6 +107,7 @@ bool led_touch_bright_seen = false;
 
 // --- StorageService ---
 std::function<void()> during_measurement_append;
+std::function<void()> during_measurement_clear;
 int measurement_appends = 0;
 int measurement_closes = 0;
 int measurement_resumes = 0;
@@ -310,6 +311,7 @@ std::vector<std::string> connectivity_calls;
 
 void reset() {
   during_measurement_append = nullptr;
+  during_measurement_clear = nullptr;
   measurement_appends = measurement_closes = measurement_resumes = 0;
   measurement_sync_ok = true;
   measurements_cleared = false;
@@ -1707,6 +1709,9 @@ bool StorageService::finish_measurements() {
   return close_measurements();
 }
 bool StorageService::clear_measurements() {
+  if (test_spy::during_measurement_clear) {
+    test_spy::during_measurement_clear();
+  }
   test_spy::measurements_cleared = true;
   _log_sequence = 0;
   return test_spy::measurement_sync_ok;

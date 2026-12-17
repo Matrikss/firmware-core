@@ -79,6 +79,7 @@ extern bool sensor_stop_sleep_pm;
 extern bool measurement_requested;
 extern uint32_t measurement_request_count;
 extern std::function<void()> during_measurement_append;
+extern std::function<void()> during_measurement_clear;
 extern int measurement_appends;
 extern int measurement_closes;
 extern bool measurements_cleared;
@@ -1850,6 +1851,10 @@ TEST_CASE("on_input: ButtonBoot long press triggers factory reset without shutdo
   REQUIRE(test_spy::routes_cleared);
   REQUIRE(test_spy::ble_delete_all_bonds_called);
   REQUIRE_FALSE(test_spy::shutdown_called);
+  CHECK_FALSE(f.ui_manager.snackbar_persistent());
+  const auto values = f.ui_manager.build_values(A::build_context(orch));
+  REQUIRE(values.snackbar_text);
+  CHECK(std::string(values.snackbar_text) == "Factory reset done");
 }
 
 // ============================================================================
@@ -3743,6 +3748,46 @@ TEST_CASE("stop_tracking: idempotent when not tracking", "[Orchestrator][trackin
 
   A::stop_tracking(orch);
   REQUIRE_FALSE(test_spy::route_ended);
+}
+
+TEST_CASE("on_input: paint progress before deleting measurements",
+          "[Orchestrator][storage][input]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  const bool reset = GENERATE(false, true);
+  A::unlock(orch);
+  enter_settings(f, orch);
+  if (reset) {
+    test_spy::ble_delete_all_bonds_result = false;
+  } else {
+    test_spy::clear_routes_result = GENERATE(false, true);
+    open_ui_row(f, orch, "Clear Data");
+  }
+
+  const auto flushes = DisplayService::spy_flush_count;
+  DisplayService::spy_worker_busy = true;
+  test_spy::during_measurement_clear = [&] {
+    CHECK(DisplayService::spy_flush_count > flushes);
+    CHECK(DisplayService::spy_last_screen == (reset ? Screen::Settings : Screen::Home));
+    CHECK(DisplayService::spy_last_update_wait);
+    CHECK(DisplayService::spy_last_update_has_snackbar);
+    CHECK(f.ui_manager.snackbar_persistent());
+    const auto values = f.ui_manager.build_values(A::build_context(orch));
+    REQUIRE(values.snackbar_text);
+    CHECK(std::string(values.snackbar_text) == (reset ? "Factory reset..." : "Clearing data..."));
+  };
+
+  if (reset) {
+    A::on_input(orch, {InputSource::ButtonBoot, InputType::LongPress});
+  } else {
+    open_ui_row(f, orch, "Yes");
+  }
+  REQUIRE(test_spy::measurements_cleared);
+  CHECK_FALSE(f.ui_manager.snackbar_persistent());
+  const auto values = f.ui_manager.build_values(A::build_context(orch));
+  REQUIRE(values.snackbar_text);
+  const char *result = test_spy::clear_routes_result ? "Data cleared" : "Data clear failed";
+  CHECK(std::string(values.snackbar_text) == (reset ? "Factory reset failed" : result));
 }
 
 TEST_CASE("clear_data: clears cache and routes, stopping tracking first",
