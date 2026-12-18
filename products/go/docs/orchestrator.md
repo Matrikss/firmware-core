@@ -235,7 +235,7 @@ runs `SensorLifecycle::check_timers()` before BMS polling.
 |---|---|---|
 | PM pre-wake | One warmup period before the earliest measurement | PM asleep, sensitive services not paused; independent of MCU sleep eligibility |
 | BLE refresh PM hold | `BLE_REFRESH_PM_HOLD_MS` (30000 ms) from command acceptance | Armed by an accepted BLE refresh; expiry and lifecycle cancellation clear it |
-| Sensor (all groups) | Earliest regular or Tracking deadline | PM ready, no measurement or sweep pending, sensitive services running |
+| Sensor (all groups) | Earliest regular or live deadline | PM ready, no measurement or sweep pending, sensitive services running |
 | BMS full poll | `BMS_POLL_INTERVAL_MS` (30000 ms) | Sensitive services not paused |
 | BMS status poll | `BMS_STATUS_POLL_INTERVAL_MS` (5000 ms) | Sensitive services not paused |
 | External watchdog | `EXT_WDT_INTERVAL_MS` (60000 ms) | Always — never suppressed during a setup session |
@@ -573,13 +573,19 @@ Outside Status, its handlers are skipped once exit cleanup is complete.
 
 ### Runtime Policy
 
-`GoRuntimePolicy` derives interval, GPS, Wi-Fi, and sleep eligibility from saved
-settings, `TrackingState`, and runtime Wi-Fi fallback. `reconcile_runtime()`
-synchronizes the tracking UI and connectivity. On Start or Stop it recomputes
-corrected readings and calls `SensorLifecycle::tracking_changed()` for a fresh
-reading. The [logging schedule](#measurement-logging) survives both transitions.
+`GoRuntimePolicy` selects the Tracking Interval for live readings throughout
+a tracking session, including pauses. While Idle, Go uses the Idle Interval
+until Wi-Fi connects, then switches to the Tracking Interval. A station that
+stays connected while BLE owns services keeps the live schedule. Losing the
+connection, disabling Wi-Fi or entering fallback restores Idle sampling.
+USB power and cloud availability do not affect this choice.
 
-Recording and Paused use the Tracking Interval for live tracking readings.
+`sync_ui_runtime()` supplies the tracking state and effective interval to
+[UIManager](ui_manager.md#frame-inputs-and-settings). On Start or Stop,
+`reconcile_runtime()` recomputes corrected readings and calls
+`SensorLifecycle::tracking_changed()` for a fresh reading. The
+[logging schedule](#measurement-logging) survives both transitions.
+
 Wi-Fi is allowed when enabled and Idle. Sleep policy allows Idle with Wi-Fi off
 or in fallback, subject to the additional activity gates in [Sleep Cycle](#sleep-cycle).
 The policy has no dependence on sensor completion for Wi-Fi recovery.
@@ -686,9 +692,10 @@ See [Local Server](local_server.md).
 
 When `log_measurements` is enabled, Go saves one raw sample at each Idle
 Interval during Idle, Recording and Paused. Each entry includes UTC and
-battery percentage and excludes GPS and display corrections. Tracking has
-its own interval. When both [schedules](sensor_lifecycle.md#scheduling) are
-due together, one acquisition supplies both records and one chart entry.
+battery percentage and excludes GPS and display corrections. When both
+[schedules](sensor_lifecycle.md#scheduling) are due together, one acquisition
+supplies the log, live values and one chart entry. During Recording it also
+supplies the route point.
 A manual refresh alone adds no history.
 
 For example, with a five-minute Idle Interval and a fifteen-minute Tracking
@@ -706,6 +713,7 @@ which remains active between samples and does not acknowledge storage writes.
 | Cold boot | Finish the selected log; next append creates a new file |
 | Sleep wake with logging enabled | Resume the sequence from RTC when nonzero |
 | Logging preference changes | Finish the current log after successful settings persistence |
+| Wi-Fi connects or disconnects during normal operation | Keep the same file and regular deadline |
 | Tracking starts, pauses, resumes, stops or expires | Keep the same file and regular deadline |
 | Automatic GPS restart | Close and save the sequence and remaining wait in the [one-shot snapshot](settings.md#pending-tracking-start), then resume both after boot |
 | Deep sleep | Close, then retain the sequence in `snapshot_state()` |
@@ -736,8 +744,10 @@ helper; callers preserve diagnostic ownership guards. See
 
 ### clear_data()
 
-Stops tracking if active, ends BLE History to release download protection, then
-attempts measurement-log deletion, chart-cache cleanup, and route deletion.
+Clear Data waits for the display to paint a persistent `Clearing data...`
+snackbar before cleanup. It stops tracking if active, ends BLE History to
+release download protection, then attempts measurement-log deletion,
+chart-cache cleanup, and route deletion.
 Each cleanup is attempted even if an earlier one failed. Successful deletions
 are not rolled back. The result and snackbar indicate success only when both
 file groups were cleared. BLE status is refreshed when connected.
@@ -747,12 +757,16 @@ create logs again. Sequence allocation is preserved across Clear Data.
 
 ### factory_reset()
 
-Calls `clear_data()`, writes default `GoSettings` to NVS (which zeros
-`disable_cloud` and `static_ip`), calls `WifiService::clear_credentials()`
-to erase all saved networks and reset online latches,
-deletes all stored BLE bonds, resets runtime state back to Wi-Fi off + Idle +
-Locked, updates the display, and returns success/failure. Normal reset callers
-clear measurement corrections; manufacturing-mode and serial-command resets
+Factory reset uses the same storage cleanup with a persistent `Factory reset...`
+snackbar on the current screen. Manufacturing shutdown skips this progress
+frame. The result replaces progress with `Factory reset done` or
+`Factory reset failed`. Both operations follow the existing
+[snackbar visibility rules](ui_manager.md#snackbar-lifecycle).
+
+Go clears saved networks and online latches, deletes BLE bonds, and writes
+default `GoSettings` to NVS (including `disable_cloud` and `static_ip`).
+On success Go returns Home with Wi-Fi off, Idle and Locked. Normal resets
+clear measurement corrections. Manufacturing-mode and serial-command resets
 retain them. Bond deletion is a safe no-op after Wi-Fi setup has torn down the Go
 BLE service. Callers reboot on success except the serial command path, which
 returns its result without rebooting.
@@ -1254,8 +1268,8 @@ sleep deadline remains in force. See [GPS Service](gps_service.md#sleep-policy).
 Peripheral Test activity and service pause state to
 [SensorLifecycle](sensor_lifecycle.md). The lifecycle coordinates both
 schedules with PM readiness. See
-[Scheduling](sensor_lifecycle.md#scheduling) for boot, interval edits, and
-Tracking transitions.
+[Scheduling](sensor_lifecycle.md#scheduling) for boot, interval edits,
+Wi-Fi connection changes and Tracking transitions.
 
 ### Measurement Results
 

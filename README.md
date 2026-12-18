@@ -13,7 +13,7 @@ Today it includes:
 
 - shared firmware components under `components/`
 - the **AirGradient Go** portable monitor under `products/go/`
-- the **AirGradient ONE Generation 10** indoor monitor under `products/oneopenair`
+- the **AirGradient ONE Generation 10** indoor monitor under `products/oneopenair` (_In development_)
 - a thin reference ESP-IDF product under `products/reference/`
 - host-side test entrypoints under `tests/`
 

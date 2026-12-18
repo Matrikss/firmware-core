@@ -44,7 +44,7 @@ reads.
 | `shutdown()` | Stop provisioning and the local endpoint, drop STA, turn Wi-Fi off, detach callbacks, and clear deadlines and online latches. Saved credentials remain. |
 | `request_suspend(mode)` | Asynchronously clean up after cloud has stopped. `Services` retains STA; `StopWifi` stops the radio; `ReleaseDriver` also deinitializes it. |
 | `complete_suspend(success)` | Acknowledge `WifiSuspendComplete` before further endpoint or lifecycle work. Failed cleanup must be retried. |
-| `resume_station(static_ip, saved_ssid)` | Reuse a retained station, or initialize Wi-Fi and start a bounded saved-network connection. An optional SSID comes from the timer-wake scan. |
+| `resume_station(static_ip, saved_ssid)` | Preserve a retained connection, active attempt, or scheduled retry. Otherwise start a bounded saved-network connection. An optional SSID comes from the timer-wake scan. |
 | `clear_credentials()` | Erase saved networks and reset online latches. Does not itself disconnect or cancel deadlines. |
 | `connect_with_saved_credentials(static_ip, retain_for_ble)` | Fresh bounded connection; optionally retain BLE ownership of services. Results arrive as events. |
 | `schedule_reconnect(static_ip)` | Schedule a delayed retry while preserving online history and the credential source. |
@@ -273,8 +273,11 @@ this, a fast credential-class fail during the preceding STA attempt
 could leave a stale armed deadline that fires mid-provisioning and
 synthesizes an unwanted `WifiDisconnected{connection_lost}`.
 
-When `_start_provisioning_internal()` succeeds the service marks
-`_provisioning_active = true` and remembers the active transport.
+`_start_provisioning_internal()` sets `_transport` before calling
+`ProvisioningManager::start()` because the manager emits `Started` before it
+returns. If startup fails, the service restores the previous transport.
+On success, `start_provisioning()` marks `_provisioning_active = true`.
+
 The manager and its event callback are created lazily. Stopping an active
 session with `stop_provisioning()` deletes the manager; another session recreates
 it. Transport switches reuse it. `shutdown()` stops provisioning but retains
@@ -302,11 +305,15 @@ start failure reports status `10` immediately. Credential submission disconnects
 the current AP before connecting to the supplied network and arms a 30-second
 window. The manager saves credentials after got-IP and reports connection status.
 
-`finish_ble_provisioning()` clears the operation and deadline, resets the manager
-to listening, and restores station power saving. The BLE connection and successful
-Wi-Fi connection remain up. Another request can be accepted without opening the
-on-device setup page. Connectivity metadata (`static_ip`, `disable_cloud`) is
-persisted by the orchestrator from the success event.
+`finish_ble_provisioning()` ends the operation, clears any credential submission
+deadline, resets the manager to listening, and restores station power saving.
+If the link drops during a scan, the scheduled retry keeps its original recovery
+deadline. If a scan leaves the station offline with no pending work, returning
+ownership to Wi-Fi starts the usual 30-second saved-network connection window.
+
+After successful credential submission, BLE and Wi-Fi remain connected. The
+orchestrator saves `static_ip` and `disable_cloud` from the success event. The
+client can send another request without opening the on-device setup page.
 
 ### Provisioning Completion
 
@@ -322,7 +329,13 @@ both connections without changing the current screen. See the
 
 ### Transport Switching
 
-`switch_provisioning_transport()` is implemented as back-to-back
+When the user selects **Use portal** during attached BLE setup, the
+orchestrator stops data BLE and calls `start_provisioning(WifiOnly)`.
+The `Started` event carries `WifiOnly` so the setup page replaces the app QR
+code with the Wi-Fi join QR code.
+
+Switches between standalone BLE and the portal use
+`switch_provisioning_transport()`, which calls
 `ProvisioningManager::stop(stop_http_server = false)` + `start()` with
 the new transport. A `_switching_transport` latch swallows the
 intermediate `Stopped` event so the orchestrator does not interpret the
@@ -346,10 +359,8 @@ sequenceDiagram
 
 `stop_http_server = false` keeps an already-bound borrowed HTTP listener across
 the switch so the product does not pay a bind / unbind cycle. It does not create
-a listener for BLE-only provisioning. The new transport's `_transport` value is
-set before `start()` so any `Started` event fired during the inner start carries
-the destination transport and not the stale source. If `_prov->start()` returns
-false the service rolls `_transport` back, clears the latch, marks
+a listener for BLE-only provisioning. If [provisioning start](#provisioning-start)
+fails, the service clears the latch, marks
 `_provisioning_active = false`, and synthesizes a
 `Stopped(ProductRequested)` so the orchestrator's existing
 setup-cancellation rule disables Wi-Fi if the event is admitted to the central

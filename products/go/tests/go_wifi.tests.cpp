@@ -1401,25 +1401,58 @@ TEST_CASE("on_provisioning_event Connected latches online and has_been_online",
   CHECK(f.svc.ip() == 0x0100A8C0);
 }
 
-TEST_CASE("on_provisioning_event Started during a transport switch reports the destination",
-          "[go_wifi][provisioning][bugfix]") {
-  // Regression for the on-device trace: while switching BLE -> Wi-Fi, the
-  // Started event fired by the inner _prov->start() must reflect the
-  // destination transport. Previously _transport was updated only after
-  // start() returned, so Started carried the stale source transport.
-  Fixture f;
-  WifiServiceTestAccess::set_provisioning_active(f.svc, true);
-  WifiServiceTestAccess::set_transport(f.svc, ProvisioningTransport::WifiOnly);
-  WifiServiceTestAccess::set_switching_transport(f.svc, true);
+TEST_CASE("Started reports the portal after attached BLE and the destination on later switches",
+          "[go_wifi][provisioning][switch][attached]") {
+  MockBleServer ble;
+  WifiService::Config config{};
+  config.ap_ssid = "airgradient-ABCDEF123456";
+  Fixture f(config, &ble);
+  REQUIRE_FALSE(f.svc.has_saved_networks());
+  REQUIRE(ble.init("Go"));
+  REQUIRE(f.svc.attach_ble_provisioning());
+  f.svc.start_provisioning(ProvisioningTransport::BleAttached);
+  f.svc.detach_ble_provisioning();
+  ble.deinit();
 
-  ProvisioningEventInfo info{};
-  info.event = ProvisioningEvent::Started;
-  WifiServiceTestAccess::on_provisioning_event(f.svc, info);
+  const auto check_started = [&](ProvisioningTransport expected) {
+    REQUIRE(f.svc.is_provisioning());
+    CHECK(f.svc.current_transport() == expected);
+    const Event *evt = f.rtos.first_event(EventType::ProvisioningStateChanged);
+    REQUIRE(evt != nullptr);
+    REQUIRE(evt->prov.event == static_cast<uint8_t>(ProvisioningEvent::Started));
+    CHECK(evt->prov.transport == static_cast<uint8_t>(expected));
+    f.rtos.captured.clear();
+  };
 
+  f.rtos.captured.clear();
+  f.svc.start_provisioning(ProvisioningTransport::WifiOnly);
+  check_started(ProvisioningTransport::WifiOnly);
+  f.svc.switch_provisioning_transport();
+  check_started(ProvisioningTransport::BleOnly);
+  f.svc.switch_provisioning_transport();
+  check_started(ProvisioningTransport::WifiOnly);
+  f.svc.stop_provisioning();
+}
+
+TEST_CASE("Failed portal switch restores the previous transport before posting Stopped",
+          "[go_wifi][provisioning][switch]") {
+  MockBleServer ble;
+  WifiService::Config config{};
+  config.ap_ssid = "airgradient-ABCDEF123456";
+  Fixture f(config, &ble);
+  f.svc.start_provisioning(ProvisioningTransport::BleOnly);
+  REQUIRE(f.svc.is_provisioning());
+  f.rtos.captured.clear();
+  f.http.start_result = false;
+
+  f.svc.switch_provisioning_transport();
+
+  CHECK_FALSE(f.svc.is_provisioning());
+  CHECK(f.svc.current_transport() == ProvisioningTransport::BleOnly);
   const Event *evt = f.rtos.first_event(EventType::ProvisioningStateChanged);
   REQUIRE(evt != nullptr);
-  CHECK(evt->prov.event == static_cast<uint8_t>(ProvisioningEvent::Started));
-  CHECK(evt->prov.transport == static_cast<uint8_t>(ProvisioningTransport::WifiOnly));
+  CHECK(evt->prov.event == static_cast<uint8_t>(ProvisioningEvent::Stopped));
+  CHECK(evt->prov.transport == static_cast<uint8_t>(ProvisioningTransport::BleOnly));
 }
 
 TEST_CASE("WifiService handoff stops endpoints and retains driver and online history",
@@ -1890,6 +1923,62 @@ TEST_CASE("attached scan is admitted by policy and finishes without dropping the
   CHECK(ble.deinit_count == 0);
 }
 
+TEST_CASE("BLE scan without credentials resumes a bounded saved-network attempt",
+          "[go_wifi][attached][handoff]") {
+  MockBleServer ble;
+  Fixture f({}, &ble);
+  f.seed_network();
+  REQUIRE(ble.init("Go"));
+  REQUIRE(f.svc.attach_ble_provisioning());
+  SECTION("startup before the first connection") {}
+  SECTION("after tracking released the driver") {
+    WifiServiceTestAccess::install_worker(f.svc);
+    REQUIRE(f.svc.request_suspend(WifiService::SuspendMode::ReleaseDriver));
+    WifiServiceTestAccess::finish_suspend(f.svc, WifiService::SuspendMode::ReleaseDriver);
+    REQUIRE(f.rtos.captured.back().wifi_suspend_ok);
+    f.svc.complete_suspend(true);
+    REQUIRE(f.svc.driver_released());
+  }
+
+  auto *scan = ble.find_char(PROVISIONING_UUID, "467a080f-e50f-42c9-b9b2-a2ab14d82725");
+  REQUIRE(scan != nullptr);
+  scan->simulate_write("1");
+  REQUIRE(f.svc.handle_ble_provisioning_request(true));
+  REQUIRE(f.hal.scan_calls == 1);
+  f.hal.scan_cb(nullptr, 0);
+  REQUIRE(f.rtos.has_event(EventType::BleProvisioningScanComplete));
+  f.svc.finish_ble_provisioning();
+  REQUIRE(f.svc.station_retained());
+  REQUIRE_FALSE(f.svc.is_online());
+  REQUIRE(f.svc.next_deadline_ms() == 0);
+  REQUIRE(f.hal.connect_calls == 0);
+
+  f.rtos.set_now(10000);
+  f.svc.detach_ble_provisioning();
+  REQUIRE(f.svc.resume_station());
+  CHECK_FALSE(f.svc.station_retained());
+  CHECK(f.hal.connect_calls == 1);
+  CHECK(f.hal.last_ssid == "saved");
+  CHECK(f.svc.next_deadline_ms() == 40000);
+  f.svc.tick(39999);
+  CHECK_FALSE(f.rtos.has_event(EventType::WifiConnectionTimeout));
+  f.svc.tick(40000);
+  CHECK(f.rtos.has_event(EventType::WifiConnectionTimeout));
+}
+
+TEST_CASE("Resuming during a saved-network attempt keeps its original deadline",
+          "[go_wifi][handoff]") {
+  Fixture f;
+  f.seed_network();
+  f.svc.connect_with_saved_credentials(nullptr, /*retain_for_ble=*/true);
+  REQUIRE(f.svc.station_retained());
+  REQUIRE(f.svc.is_connecting());
+  f.rtos.set_now(10000);
+  REQUIRE(f.svc.resume_station());
+  CHECK(f.hal.connect_calls == 1);
+  CHECK(f.svc.next_deadline_ms() == 30000);
+}
+
 TEST_CASE("attached BLE scan returns results while the station is retained",
           "[go_wifi][attached]") {
   MockBleServer ble;
@@ -1910,17 +1999,40 @@ TEST_CASE("attached BLE scan returns results while the station is retained",
   f.svc.handle_ble_provisioning_request(true);
   REQUIRE(f.hal.scan_calls == 1);
   REQUIRE(f.svc.is_provisioning());
+  const bool link_lost = GENERATE(false, true);
+  CAPTURE(link_lost);
+  if (link_lost) {
+    f.rtos.set_now(1000);
+    f.hal.sta_disconnected_cb(200);
+    REQUIRE(f.rtos.has_event(EventType::WifiDisconnected));
+    f.svc.schedule_reconnect();
+    REQUIRE(f.svc.next_deadline_ms() == 6000);
+  }
   f.hal.scan_cb(nullptr, 0);
   REQUIRE(f.rtos.first_event(EventType::BleProvisioningScanComplete) != nullptr);
   CHECK(scan->notify_count == 1);
   CHECK(scan->last_notified_value_str() == R"({"found":0})");
   f.svc.finish_ble_provisioning();
   CHECK_FALSE(f.svc.is_provisioning());
-  CHECK(f.svc.is_online());
-  CHECK(f.svc.ip() == 0xC0A80164);
+  CHECK(ble.deinit_count == 0);
+  f.rtos.set_now(4000);
+  f.svc.detach_ble_provisioning();
+  REQUIRE(f.svc.resume_station());
   CHECK(f.hal.disconnect_calls == 0);
   CHECK(f.hal.connect_calls == 1);
-  CHECK(ble.deinit_count == 0);
+  if (link_lost) {
+    CHECK(f.svc.next_deadline_ms() == 6000);
+    f.rtos.set_now(6000);
+    f.svc.tick(6000);
+    CHECK(f.hal.connect_calls == 2);
+    CHECK(f.svc.next_deadline_ms() == 31000);
+    f.svc.tick(31000);
+    CHECK(f.rtos.has_event(EventType::WifiConnectionTimeout));
+  } else {
+    CHECK(f.svc.is_online());
+    CHECK(f.svc.ip() == 0xC0A80164);
+    CHECK(f.svc.next_deadline_ms() == 0);
+  }
 }
 
 TEST_CASE("attached credentials save only after success and keep GATT available",

@@ -19,7 +19,7 @@ public:
     uint32_t idle_interval_ms;
     bool peripheral_test;
     bool paused = false;
-    uint32_t tracking_interval_ms = 0; // Zero outside a session.
+    uint32_t live_interval_ms = 0; // Tracking or connected Wi-Fi, zero for regular sampling only.
     bool log_measurements = false;
     bool recording = false;
   };
@@ -36,9 +36,9 @@ public:
   void rebase(uint32_t now);
   uint32_t elapsed_ms(uint32_t now) const;
   uint32_t log_remaining_ms(uint32_t now, Policy policy) const;
-  void interval_changed(Policy policy, bool regular_changed, bool tracking_changed);
+  void interval_changed(Policy policy, bool regular_changed, bool live_changed);
   /// Request an immediate reading on Start or Stop, preserving the log deadline.
-  void tracking_changed(Policy policy);
+  void tracking_changed(Policy policy, bool active);
   void cancel_pending_route();
   /// Queue the initial read at producer startup or resume.
   void start_schedule(Policy policy, uint32_t log_remaining_ms = 0);
@@ -84,7 +84,7 @@ private:
   PmState _pm_state = PmState::Preparing;
   Operation _operation = Operation::Idle;
   uint32_t _last_regular_ms = 0;
-  uint32_t _last_tracking_ms = 0;
+  uint32_t _last_live_ms = 0;
   bool _transition_pending = false;
   Completion _pending;
   uint32_t _pm_first_fail_ms = 0;
@@ -99,7 +99,7 @@ private:
   bool can_measure() const;
   bool refresh_pending() const;
   uint32_t regular_remaining_ms(uint32_t now, Policy policy) const;
-  uint32_t tracking_remaining_ms(uint32_t now, Policy policy) const;
+  uint32_t live_remaining_ms(uint32_t now, Policy policy) const;
   uint32_t next_measurement_ms(uint32_t now, Policy policy) const;
   bool request_if_due(uint32_t now, Policy policy);
   bool can_sleep_pm(Policy policy) const;

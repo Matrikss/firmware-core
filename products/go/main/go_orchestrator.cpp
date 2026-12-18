@@ -319,7 +319,7 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
     _boot_splash_active = true;
   }
 
-  _svc.ui_manager.sync_tracking_state(_tracking.state());
+  sync_ui_runtime();
 
   // Load wake brightness without rendering over the controller's retained output.
   if (cause == WakeCause::PowerOn) {
@@ -785,13 +785,12 @@ void Orchestrator::on_inactivity_timeout() {
 void Orchestrator::reschedule_sensor_timer(const GoSettings &previous_settings) {
   bool reschedule_regular =
       previous_settings.idle_interval_seconds != _settings.idle_interval_seconds;
-  bool reschedule_tracking = false;
-
-  if (_tracking.active()) {
-    reschedule_tracking =
-        previous_settings.tracking_interval_seconds != _settings.tracking_interval_seconds;
-
-    // During Tracking, only measurement logging needs the regular timer.
+  const auto policy = sensor_policy();
+  const bool reschedule_live =
+      policy.live_interval_ms != 0 &&
+      previous_settings.tracking_interval_seconds != _settings.tracking_interval_seconds;
+  if (policy.live_interval_ms) {
+    // With a live schedule, only measurement logging needs the regular timer.
     if (previous_settings.log_measurements != _settings.log_measurements) {
       reschedule_regular = true;
     } else if (!_settings.log_measurements) {
@@ -799,10 +798,10 @@ void Orchestrator::reschedule_sensor_timer(const GoSettings &previous_settings) 
     }
   }
 
-  if (!reschedule_regular && !reschedule_tracking) {
+  if (!reschedule_regular && !reschedule_live) {
     return;
   }
-  _sensors.interval_changed(sensor_policy(), reschedule_regular, reschedule_tracking);
+  _sensors.interval_changed(policy, reschedule_regular, reschedule_live);
   show_refresh_progress();
 }
 
@@ -1355,9 +1354,8 @@ SensorLifecycle::Policy Orchestrator::sensor_policy() const {
   return {.idle_interval_ms = static_cast<uint32_t>(_settings.idle_interval_seconds) * 1000,
           .peripheral_test = _periph.active,
           .paused = _provisioning_sensitive_services_paused,
-          .tracking_interval_ms =
-              _tracking.active() ? static_cast<uint32_t>(_settings.tracking_interval_seconds) * 1000
-                                 : 0,
+          .live_interval_ms =
+              static_cast<uint32_t>(runtime_policy().live_interval_seconds()) * 1000,
           .log_measurements = _settings.log_measurements,
           .recording = _tracking.state() == TrackingState::Recording};
 }
@@ -2366,6 +2364,9 @@ void Orchestrator::apply_settings_runtime_delta(const GoSettings &previous_setti
   }
 
   if (previous_settings.wifi_enabled && !_settings.wifi_enabled) {
+    if (!_tracking.active() && _svc.wifi.is_online() && !_provisioning_sensitive_services_paused) {
+      _sensors.sleep_pm_if_idle(sensor_policy());
+    }
     _svc.wifi.stop_provisioning();
     if (_bring_up_pending || _provisioning_sensitive_services_paused) {
       leave_session_to_home();
@@ -2375,7 +2376,13 @@ void Orchestrator::apply_settings_runtime_delta(const GoSettings &previous_setti
   request_background_display_update();
 }
 
-bool Orchestrator::clear_data() {
+bool Orchestrator::clear_stored_data(const char *progress) {
+  if (!_shutting_down) {
+    _svc.ui_manager.show_snackbar(progress, /*persistent=*/true);
+    update_display(/*wait=*/true);
+    _svc.display_service.flush();
+  }
+
   if (_tracking.active()) {
     stop_tracking();
   }
@@ -2391,25 +2398,24 @@ bool Orchestrator::clear_data() {
                                    _tracking.remaining_minutes());
   }
 
-  if (routes_cleared && logs_cleared) {
-    _svc.ui_manager.show_snackbar("Data cleared");
-  } else {
-    _svc.ui_manager.show_snackbar("Data clear failed");
-  }
-  update_display();
-
   return routes_cleared && logs_cleared;
 }
 
+bool Orchestrator::clear_data() {
+  const bool cleared = clear_stored_data("Clearing data...");
+  _svc.ui_manager.show_snackbar(nullptr, /*persistent=*/true);
+  _svc.ui_manager.show_snackbar(cleared ? "Data cleared" : "Data clear failed");
+  update_display(/*wait=*/true);
+  return cleared;
+}
+
 bool Orchestrator::factory_reset(bool preserve_corrections) {
-  const bool wait = _svc.ui_manager.current_screen() == Screen::TrackingStatus;
   const bool should_preserve_corrections = preserve_corrections || _manufacturing_mode;
   AG_LOGI(TAG, "factory_reset: preserve_corrections=%d", should_preserve_corrections);
 
   const MeasurementCorrections corrections = _settings.corrections;
 
-  // Erase temporary cache data and delete all persisted route files.
-  const bool data_cleared = clear_data();
+  const bool data_cleared = clear_stored_data("Factory reset...");
 
   // Erase all saved networks and reset online latches.
   _svc.wifi.clear_credentials();
@@ -2418,20 +2424,17 @@ bool Orchestrator::factory_reset(bool preserve_corrections) {
   // Delete all stored BLE bond information.
   const bool bonds_cleared = _svc.ble_service.delete_all_bonds();
 
-  if (!data_cleared || !bonds_cleared) {
-    _svc.ui_manager.show_snackbar("Factory reset failed");
-    update_display();
-    return false;
-  }
-
   GoSettings defaults{};
   if (should_preserve_corrections) {
     defaults.corrections = corrections;
   }
-  if (!save_pending_tracking_start(_config_store, false) ||
-      !activate_settings_candidate(defaults, /*persist=*/true, /*force_persist=*/true)) {
+  const bool reset =
+      data_cleared && bonds_cleared && save_pending_tracking_start(_config_store, false) &&
+      activate_settings_candidate(defaults, /*persist=*/true, /*force_persist=*/true);
+  _svc.ui_manager.show_snackbar(nullptr, /*persistent=*/true);
+  if (!reset) {
     _svc.ui_manager.show_snackbar("Factory reset failed");
-    update_display();
+    update_display(/*wait=*/true);
     return false;
   }
 
@@ -2443,7 +2446,11 @@ bool Orchestrator::factory_reset(bool preserve_corrections) {
   _last_input_ms = static_cast<uint32_t>(RTOS::get_time_ms());
 
   _svc.ui_manager.reset_to_home();
-  update_display(wait);
+  _svc.ui_manager.show_snackbar("Factory reset done");
+  update_display(/*wait=*/true);
+  if (!_shutting_down) {
+    _svc.display_service.flush();
+  }
 
   return true;
 }
@@ -3129,6 +3136,11 @@ void Orchestrator::on_wifi_connected(uint32_t ip) {
   }
 
   _wifi_fallback = false;
+  // A long Tracking Interval can put the next reading past an Idle pre-wake.
+  if (!_provisioning_sensitive_services_paused && !_settings.log_measurements &&
+      _settings.tracking_interval_seconds > _settings.idle_interval_seconds) {
+    _sensors.sleep_pm_if_idle(sensor_policy());
+  }
   _corrected_measures = apply_measurement_corrections(
       _raw_measures,
       effective_measurement_corrections(_settings, _tracking.state(), _wifi_fallback));
@@ -3157,6 +3169,9 @@ void Orchestrator::on_wifi_connected(uint32_t ip) {
     AG_LOGI(TAG, "wifi reconnected");
     _svc.ui_manager.show_snackbar("Wi-Fi connected");
     update_display();
+  } else if (!wifi_services_allowed() && _svc.ui_manager.current_screen() == Screen::Home) {
+    // A retained station can reconnect while BLE owns services.
+    request_background_display_update();
   }
   reconcile_connectivity();
   if (!wifi_services_allowed()) {
@@ -3189,6 +3204,12 @@ void Orchestrator::on_wifi_disconnected(WifiDisconnectReason reason) {
   }
   _local_api_activation_retry_deadline_ms = 0;
   _svc.local_api.publish_wifi_rssi(std::nullopt);
+
+  // The live deadline may have started PM warmup well before the next Idle read.
+  if (!_provisioning_sensitive_services_paused && _svc.wifi.has_been_online() &&
+      !_svc.wifi.is_online()) {
+    _sensors.sleep_pm_if_idle(sensor_policy());
+  }
 
   // Disarm before policy routing; skip requested_by_user (own teardown).
   if (reason != WifiDisconnectReason::requested_by_user) {
@@ -3591,10 +3612,16 @@ void Orchestrator::exit_ota(const char *snackbar) {
 // Display
 // ---------------------------------------------------------------------------
 
+void Orchestrator::sync_ui_runtime() {
+  const auto policy = runtime_policy();
+  _svc.ui_manager.sync_tracking_state(policy.tracking);
+  _svc.ui_manager.sync_measurement_interval(policy.interval_seconds());
+}
+
 bool Orchestrator::update_display() { return update_display(false); }
 
 bool Orchestrator::update_display(bool wait) {
-  _svc.ui_manager.sync_tracking_state(_tracking.state());
+  sync_ui_runtime();
   uint32_t now_ms = static_cast<uint32_t>(RTOS::get_time_ms());
   _svc.ui_manager.clear_expired_snackbar(now_ms);
   BuildContext ctx = build_context();
@@ -3702,8 +3729,7 @@ BuildContext Orchestrator::build_context() const {
               .ble_connected = _svc.ble_service.is_authenticated(),
               // Icon reflects the saved preference; glyph reflects link state.
               .wifi_enabled = (_settings.wifi_enabled || _manufacturing_mode),
-              .wifi_connected =
-                  (_settings.wifi_enabled || _manufacturing_mode) && _svc.wifi.is_online(),
+              .wifi_connected = runtime_policy().wifi_connected,
               .gps_enabled = is_gps_active(),
               .gps_fix = is_fix_valid(_latest_gps.fix),
           },
@@ -3778,7 +3804,7 @@ void Orchestrator::prepare_for_sleep(uint32_t sleep_duration_ms) {
   log_heap(TAG, "sleep.prepare:enter");
 
   // Ensure pending display refresh completes before stopping worker
-  _svc.ui_manager.sync_tracking_state(_tracking.state());
+  sync_ui_runtime();
   // The e-paper retains this frame throughout sleep, when expiry cannot run.
   _svc.ui_manager.show_snackbar(nullptr, /*persistent=*/true);
   _snackbar_refresh_deadline_ms = 0;
@@ -3880,11 +3906,13 @@ RtcAppState Orchestrator::snapshot_state() const {
 }
 
 GoRuntimePolicy Orchestrator::runtime_policy() const {
-  return {_settings, _tracking.state(), _wifi_fallback};
+  return {_settings, _tracking.state(), _wifi_fallback,
+          (_settings.wifi_enabled || _manufacturing_mode) && _svc.wifi.is_online()};
 }
 
 uint32_t Orchestrator::gps_sleep_interval_ms() const {
-  return static_cast<uint32_t>(runtime_policy().interval_seconds()) * 1000;
+  // Inactive GPS follows the saved interval across station connects and disconnects.
+  return static_cast<uint32_t>(_settings.active_measure_interval_seconds(_tracking.state())) * 1000;
 }
 
 void Orchestrator::stop_ble() {
@@ -3899,12 +3927,12 @@ void Orchestrator::stop_ble() {
 }
 
 void Orchestrator::reconcile_runtime(bool tracking_transition) {
-  _svc.ui_manager.sync_tracking_state(_tracking.state());
+  sync_ui_runtime();
   if (tracking_transition) {
     _corrected_measures = apply_measurement_corrections(
         _raw_measures,
         effective_measurement_corrections(_settings, _tracking.state(), _wifi_fallback));
-    _sensors.tracking_changed(sensor_policy());
+    _sensors.tracking_changed(sensor_policy(), _tracking.active());
   }
 
   if (_manufacturing_mode && !wifi_active()) {

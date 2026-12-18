@@ -66,8 +66,8 @@ and driver choices.
 
 ### Runtime Policy and Application State
 
-`GoRuntimePolicy` derives measurement cadence, GPS activity and basic sleep
-eligibility from saved settings, tracking state and runtime Wi-Fi fallback.
+`GoRuntimePolicy` uses saved settings, tracking state, Wi-Fi connectivity and
+fallback status to select measurement intervals, GPS activity and sleep eligibility.
 The orchestrator separately owns connectivity handoffs and interaction gates.
 
 | State Dimension | Owner | Architectural Effect |
@@ -92,7 +92,9 @@ stateDiagram-v2
     Paused --> Idle: Stop
 ```
 
-Regular logging follows the Idle Interval in every state.
+While Idle, a connected Wi-Fi station selects the Tracking Interval for live
+readings without starting a route or activating GPS. Regular logging follows
+the Idle Interval in every state. See [Sensor Scheduling](docs/sensor_lifecycle.md#scheduling).
 Recording and Paused use the Tracking Interval, keep BLE
 available, and stop/release Wi-Fi regardless of its saved preference. Start
 failure leaves Idle; Resume failure leaves Paused. Lock/unlock does not end a

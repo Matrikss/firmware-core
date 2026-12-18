@@ -160,8 +160,8 @@ and cross-field policy.
 | `altitudeUnit` | String | `m`, `ft` | Display altitude unit. Raw GPS and stored route altitude remain in meters. |
 | `pinnedChart` | String | `none`, `pm25`, `co2`, `temperature`, `humidity`, `tvoc`, `nox`, `pressure`, `altitude` | Home chart selection. |
 | `measurementInterval` | Integer | Seconds; product-defined range | Measurement interval for products exposing a single cadence. |
-| `idleInterval` | Integer | Seconds; product-defined range | Measurement interval while Idle, for products with separate cadences. |
-| `trackingInterval` | Integer | Seconds; product-defined range | Measurement interval during a tracking session, for products with separate cadences. |
+| `idleInterval` | Integer | Seconds; product-defined range | Regular measurement interval. Products define when it also controls logging. |
+| `trackingInterval` | Integer | Seconds; product-defined range | Measurement interval during tracking. Products may also use it for live readings while connected. |
 | `logMeasurements` | Boolean | `true`, `false` | Enable persistent measurement logging; availability and logging policy are product-defined. |
 | `gpsMode` | String | `off`, `tracking`, `always` | GPS operating mode. |
 

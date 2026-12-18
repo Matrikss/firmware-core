@@ -28,13 +28,13 @@ bool SensorLifecycle::can_measure() const {
 
 void SensorLifecycle::rebase(uint32_t now) {
   _last_regular_ms = now;
-  _last_tracking_ms = now;
+  _last_live_ms = now;
 }
 
 uint32_t SensorLifecycle::elapsed_ms(uint32_t now) const { return now - _last_regular_ms; }
 
 uint32_t SensorLifecycle::regular_remaining_ms(uint32_t now, Policy policy) const {
-  if (policy.tracking_interval_ms && !policy.log_measurements) {
+  if (policy.live_interval_ms && !policy.log_measurements) {
     return UINT32_MAX;
   }
   return time_until_ms(now, _last_regular_ms + policy.idle_interval_ms);
@@ -45,16 +45,15 @@ uint32_t SensorLifecycle::log_remaining_ms(uint32_t now, Policy policy) const {
   return policy.log_measurements && !_pending.log ? regular_remaining_ms(now, policy) : 0;
 }
 
-uint32_t SensorLifecycle::tracking_remaining_ms(uint32_t now, Policy policy) const {
-  return policy.tracking_interval_ms
-             ? time_until_ms(now, _last_tracking_ms + policy.tracking_interval_ms)
-             : UINT32_MAX;
+uint32_t SensorLifecycle::live_remaining_ms(uint32_t now, Policy policy) const {
+  return policy.live_interval_ms ? time_until_ms(now, _last_live_ms + policy.live_interval_ms)
+                                 : UINT32_MAX;
 }
 
 uint32_t SensorLifecycle::next_measurement_ms(uint32_t now, Policy policy) const {
   return _transition_pending
              ? 0
-             : std::min(regular_remaining_ms(now, policy), tracking_remaining_ms(now, policy));
+             : std::min(regular_remaining_ms(now, policy), live_remaining_ms(now, policy));
 }
 
 uint32_t SensorLifecycle::next_timeout_ms(uint32_t now, Policy policy) const {
@@ -77,7 +76,6 @@ uint32_t SensorLifecycle::next_timeout_ms(uint32_t now, Policy policy) const {
 void SensorLifecycle::check_timers(uint32_t now, Policy policy) {
   if (_ble_hold_deadline_ms && time_until_ms(now, *_ble_hold_deadline_ms) == 0) {
     _ble_hold_deadline_ms.reset();
-    _recheck_pm_sleep_after_prepare = _pm_state == PmState::Preparing;
     sleep_pm_if_idle(policy);
   }
   if (policy.paused) {
@@ -95,34 +93,38 @@ void SensorLifecycle::check_timers(uint32_t now, Policy policy) {
 
 bool SensorLifecycle::request_if_due(uint32_t now, Policy policy) {
   const bool regular = regular_remaining_ms(now, policy) == 0;
-  const bool tracking = policy.tracking_interval_ms &&
-                        (_transition_pending || tracking_remaining_ms(now, policy) == 0);
-  if (!_transition_pending && !regular && !tracking) {
+  const bool live =
+      policy.live_interval_ms && (_transition_pending || live_remaining_ms(now, policy) == 0);
+  if (!_transition_pending && !regular && !live) {
     return false;
   }
-  if (regular) {
+  // With logging off, return to Idle relative to the latest live sample.
+  if (regular || !policy.log_measurements) {
     _last_regular_ms = now;
   }
-  if (tracking) {
-    _last_tracking_ms = now;
+  // Offline readings also anchor the next live deadline on connection.
+  if (live || !policy.live_interval_ms) {
+    _last_live_ms = now;
   }
   _transition_pending = false;
   _pending.log = regular && policy.log_measurements;
-  _pending.route = tracking && policy.recording;
+  _pending.route = live && policy.recording;
   start_measurement(MeasurementOrigin::Scheduled);
   return true;
 }
 
-void SensorLifecycle::interval_changed(Policy policy, bool regular_changed, bool tracking_changed) {
+void SensorLifecycle::interval_changed(Policy policy, bool regular_changed, bool live_changed) {
   const uint32_t now = static_cast<uint32_t>(RTOS::get_time_ms());
   if (regular_changed) {
     _last_regular_ms = now;
   }
-  if (tracking_changed) {
-    _last_tracking_ms = now;
+  if (live_changed) {
+    _last_live_ms = now;
   }
   if (_power.should_sleep_pm_sensor(next_measurement_ms(now, policy))) {
-    if (can_sleep_pm(policy)) {
+    if (_pm_state == PmState::Preparing) {
+      _recheck_pm_sleep_after_prepare = true;
+    } else if (can_sleep_pm(policy)) {
       request_pm_sleep();
     }
   } else {
@@ -131,10 +133,11 @@ void SensorLifecycle::interval_changed(Policy policy, bool regular_changed, bool
   try_refresh(policy);
 }
 
-void SensorLifecycle::tracking_changed(Policy policy) {
+void SensorLifecycle::tracking_changed(Policy policy, bool active) {
   cancel_pending_route();
   const auto now = static_cast<uint32_t>(RTOS::get_time_ms());
-  if (!policy.tracking_interval_ms) {
+  if (!active) {
+    _last_live_ms = now;
     if (!policy.log_measurements) {
       _last_regular_ms = now;
     }
@@ -245,6 +248,10 @@ bool SensorLifecycle::can_sleep_pm(Policy policy) const {
 }
 
 void SensorLifecycle::sleep_pm_if_idle(Policy policy) {
+  if (_pm_state == PmState::Preparing) {
+    _recheck_pm_sleep_after_prepare = true;
+    return;
+  }
   if (!can_sleep_pm(policy)) {
     return;
   }

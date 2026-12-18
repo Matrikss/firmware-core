@@ -29,17 +29,22 @@ of its own.
 
 ## Scheduling
 
-`Orchestrator::sensor_policy()` supplies two intervals and the current
-recording, logging, Peripheral Test and service pause states.
+`Orchestrator::sensor_policy()` supplies the Idle Interval and an optional
+live interval, plus the recording, logging, Peripheral Test and service pause
+states. The [runtime policy](orchestrator.md#runtime-policy) selects the saved
+Tracking Interval for live readings. A zero live interval disables that schedule.
 
-- The regular schedule uses the Idle Interval. It runs while Idle and
-  continues throughout Tracking when Log Measurement is enabled.
-- The Tracking schedule runs during Recording and Paused. It requests live
-  readings in both states. Only Recording can add points to the route.
+| Operating State | Regular Schedule | Live Schedule |
+|---|---|---|
+| Idle without a Wi-Fi connection, including fallback | Idle Interval | Disabled |
+| Idle with Wi-Fi connected | Idle Interval if logging is enabled | Tracking Interval |
+| Recording or Paused | Idle Interval if logging is enabled | Tracking Interval |
 
 The earlier deadline controls PM preparation and sleep. When both schedules
 are due, one request advances both. Otherwise the other deadline stays
 unchanged. Each scheduled reading updates live values and chart history once.
+Only a regular reading can write a measurement log entry. Only a live reading
+requested while Recording can add a route point.
 
 `next_timeout_ms()` contributes the nearest sensor deadline to the event loop.
 `check_timers()` handles an expired BLE hold first, then checks preparation and
@@ -63,10 +68,19 @@ the schedules as follows.
   A [GPS restart](gps_service.md#starting-tracking-while-gps-sleeps) restores
   the remaining wait for the regular reading. An unfinished log request is
   due immediately because its result did not survive the reset.
+- **Wi-Fi connection.** Offline scheduled readings also set the start time
+  for the next live interval. For example, if Wi-Fi connects five seconds
+  after an Idle reading and the Tracking Interval is ten seconds, the next
+  live reading is due in five seconds. An overdue reading waits only for
+  sensor availability.
+- **Wi-Fi loss or disable.** With logging off, the Idle Interval runs from
+  the latest scheduled live request. With logging on, the regular deadline
+  stays in place across connection changes.
 - **Interval edit.** `interval_changed()` restarts only the affected schedule,
-  reevaluates PM sleep and retries pending refreshes. Enabling logging during
-  Tracking starts a full Idle Interval. Enabling it while Idle keeps the next
-  regular deadline.
+  reevaluates PM sleep and retries pending refreshes. Changing Tracking
+  Interval while connected leaves the next log entry on schedule. Enabling
+  logging starts a full Idle Interval if the live schedule is active.
+  Otherwise it keeps the existing regular deadline.
 - **Tracking transition.** `tracking_changed()` requests a fresh reading on
   Start or Stop without moving an enabled log deadline. The request waits for
   any outstanding read or sweep and for PM readiness. On Stop, an outstanding
@@ -88,8 +102,8 @@ before calling `try_refresh()`.
 | Self-test outstanding | Wait for `SensorTestDone` before serving a pending shake |
 | PM asleep | Connect the bus and request preparation |
 | PM entering sleep or preparing | Retry on PM events, waiting for readiness |
-| Ready and idle, BLE pending, regular reading due | Issue one `Scheduled` request and advance the regular baseline |
-| Ready and idle otherwise | Issue a live-only `Refresh` request and leave the baseline unchanged |
+| Ready and idle, BLE pending, either schedule due | Issue one `Scheduled` request and advance each due schedule |
+| Ready and idle otherwise | Issue a `Refresh` request and leave both schedules unchanged |
 
 For example, if the regular deadline passes during BLE warmup, the scheduled
 reading also satisfies the app. A shake alone starts a refresh as soon as PM
@@ -125,7 +139,9 @@ also be [lost if the event queue is full](sensor_producer.md#task-ownership-and-
 
 - **Between readings.** After distributing a result, the orchestrator tries
   any waiting sweep before calling `sleep_pm_if_idle()`. The lifecycle checks
-  time remaining to the next scheduled reading. It isolates the PM bus only
+  time remaining to the next scheduled reading. If a Wi-Fi transition or
+  interval edit moves that reading later during warmup, the lifecycle checks
+  sleep eligibility again when PM is ready. It isolates the PM bus only
   after `PmSensorAsleep`. See the [PM sleep cycle](power_management.md#cycle)
   and [PM recovery](power_management.md#pmid-and-sensor-recovery).
 - **Provisioning and OTA.** `pause()` cancels refreshes and the BLE hold,
@@ -145,7 +161,8 @@ The `[SensorLifecycle]` cases in
 [`go_orchestrator.tests.cpp`](../tests/go_orchestrator.tests.cpp)
 exercise PM pre-wake and BLE warmup across uptime rollover, a sweep that
 outlives its screen, and pause/resume with pending refreshes. The orchestrator
-cases cover both schedules, file continuity, GPS restart, PM recovery and
-sleep handoff. See the
+cases cover Wi-Fi connection changes on battery and USB, interval edits
+during warmup, shared readings, file continuity, GPS restart, PM recovery
+and sleep handoff. See the
 [host-test workflow](../../../tests/README.md). Actual warmup, bus isolation,
 and power transitions require device verification.

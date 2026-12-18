@@ -107,6 +107,7 @@ bool led_touch_bright_seen = false;
 
 // --- StorageService ---
 std::function<void()> during_measurement_append;
+std::function<void()> during_measurement_clear;
 int measurement_appends = 0;
 int measurement_closes = 0;
 int measurement_resumes = 0;
@@ -310,6 +311,7 @@ std::vector<std::string> connectivity_calls;
 
 void reset() {
   during_measurement_append = nullptr;
+  during_measurement_clear = nullptr;
   measurement_appends = measurement_closes = measurement_resumes = 0;
   measurement_sync_ok = true;
   measurements_cleared = false;
@@ -1258,6 +1260,7 @@ bool WifiService::has_pending_ble_provisioning_request() { return _provisioning_
 bool WifiService::handle_ble_provisioning_request(bool allowed) {
   _provisioning_request_pending = false;
   if (allowed) {
+    _state.store(WifiState::ServicesSuspended);
     test_spy::wifi_provisioning_active = true;
   }
   return allowed;
@@ -1670,7 +1673,7 @@ bool WifiService::driver_released() const { return _state.load() == WifiState::R
 bool WifiService::resume_station(const WifiStaticIpConfig *ip, const char *saved_ssid) {
   test_spy::wifi_resume_ssid = saved_ssid != nullptr ? saved_ssid : "";
   ++test_spy::wifi_resume_count;
-  if (station_retained()) {
+  if (station_retained() && (is_online() || is_connecting() || next_deadline_ms() != 0)) {
     _state.store(WifiState::Active);
     return true;
   }
@@ -1706,6 +1709,9 @@ bool StorageService::finish_measurements() {
   return close_measurements();
 }
 bool StorageService::clear_measurements() {
+  if (test_spy::during_measurement_clear) {
+    test_spy::during_measurement_clear();
+  }
   test_spy::measurements_cleared = true;
   _log_sequence = 0;
   return test_spy::measurement_sync_ok;

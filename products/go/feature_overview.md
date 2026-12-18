@@ -50,15 +50,18 @@ their indices are unavailable; see [Display and Navigation](#display-and-navigat
 
 ## Connectivity and Measurement Intervals
 
-Go adapts to the Wi-Fi preference, tracking state and phone connection.
-Wi-Fi defaults to Off. Turn it on or off from the menu or app, and use the app
-to set up or change networks.
+Go uses the same measurement intervals on battery and USB power.
 
-Idle Interval controls regular readings and [measurement logging](#measurement-logging).
-Tracking Interval controls sampling during Recording and Paused. When locked,
-without tracking or a phone connection, Go can save power between measurements
-if Wi-Fi is off or unavailable. With Wi-Fi enabled it checks for saved networks
-on later measurement wakes and reconnects when one becomes available.
+| Setting | Default | When It Controls Live Readings |
+|---|---|---|
+| Tracking Interval | 10 seconds | Wi-Fi is connected or a tracking session is active, including pauses |
+| Idle Interval | 5 minutes | Wi-Fi is disconnected and no tracking session is active |
+
+[Measurement logging](#measurement-logging) always follows the Idle Interval.
+
+Wi-Fi is off by default. Turn it on from the menu or app and use the app to
+set up networks. With Wi-Fi enabled, Go checks for saved networks when it
+wakes from [sleep](#power-saving-between-measurements).
 
 ## Tracking and Route Logging
 

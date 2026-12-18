@@ -335,7 +335,7 @@ DisplayValues UIManager::build_values(const BuildContext &ctx) const {
   // --- Screen navigation ---
   v.screen = _screen;
   v.home.active_metric = _active_metric;
-  v.home.show_temp_hum = display_temp_hum_for_interval(setting_measure_interval_seconds());
+  v.home.show_temp_hum = _show_temp_hum;
   v.home.pinned_chart = _setting_pinned_chart;
   if (ctx.locked)
     v.home.active_metric = Metric::None;
@@ -548,10 +548,6 @@ void UIManager::sync_settings(const GoSettings &s) {
   _setting_idle_interval_seconds = s.idle_interval_seconds;
   _setting_log_measurements = s.log_measurements;
   _setting_wifi = s.wifi_enabled;
-  if (!display_temp_hum_for_interval(setting_measure_interval_seconds()) &&
-      (_active_metric == Metric::Temp || _active_metric == Metric::Humidity)) {
-    _active_metric = Metric::None;
-  }
 
   if (_screen == Screen::SettingsChoice && (_editing_setting_id == SettingId::IdleInterval ||
                                             _editing_setting_id == SettingId::TrackingInterval)) {
@@ -982,13 +978,11 @@ void UIManager::browse_metric(int delta) {
   // dispatch_home() → handle_input(), which the orchestrator only calls
   // when unlocked.  When unlocked the dashboard is always visible
   // (display_off is suppressed by the orchestrator), so browsing is valid.
-  //
-  const bool show_temp_hum = display_temp_hum_for_interval(setting_measure_interval_seconds());
   int index = static_cast<int>(_active_metric);
   do {
     index = wrap(index + delta, CHART_OPTION_COUNT);
     _active_metric = static_cast<Metric>(index);
-  } while (!show_temp_hum &&
+  } while (!_show_temp_hum &&
            (_active_metric == Metric::Temp || _active_metric == Metric::Humidity));
 }
 
@@ -1027,11 +1021,6 @@ const UIManager::SettingId *UIManager::group_items(Screen screen, uint8_t &count
   }
   count = 0;
   return nullptr;
-}
-
-int UIManager::setting_measure_interval_seconds() const {
-  return tracking_session_active(_tracking_state) ? _setting_tracking_interval_seconds
-                                                  : _setting_idle_interval_seconds;
 }
 
 uint8_t UIManager::setting_option_count(SettingId setting_id) const {
@@ -1698,12 +1687,15 @@ void UIManager::move_provisioning_confirm(int delta) {
 // Row population
 // ---------------------------------------------------------------------------
 
-void UIManager::sync_tracking_state(TrackingState state) {
-  _tracking_state = state;
-  if (!display_temp_hum_for_interval(setting_measure_interval_seconds()) &&
-      (_active_metric == Metric::Temp || _active_metric == Metric::Humidity)) {
+void UIManager::sync_measurement_interval(int seconds) {
+  _show_temp_hum = display_temp_hum_for_interval(seconds);
+  if (!_show_temp_hum && (_active_metric == Metric::Temp || _active_metric == Metric::Humidity)) {
     _active_metric = Metric::None;
   }
+}
+
+void UIManager::sync_tracking_state(TrackingState state) {
+  _tracking_state = state;
   if (state == TrackingState::Idle &&
       (_screen == Screen::TrackingMenu || _screen == Screen::TrackingStatus ||
        (_screen == Screen::SettingsChoice && _editing_setting_id == SettingId::TrackingDuration &&
