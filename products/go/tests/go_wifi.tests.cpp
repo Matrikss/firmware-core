@@ -1401,25 +1401,58 @@ TEST_CASE("on_provisioning_event Connected latches online and has_been_online",
   CHECK(f.svc.ip() == 0x0100A8C0);
 }
 
-TEST_CASE("on_provisioning_event Started during a transport switch reports the destination",
-          "[go_wifi][provisioning][bugfix]") {
-  // Regression for the on-device trace: while switching BLE -> Wi-Fi, the
-  // Started event fired by the inner _prov->start() must reflect the
-  // destination transport. Previously _transport was updated only after
-  // start() returned, so Started carried the stale source transport.
-  Fixture f;
-  WifiServiceTestAccess::set_provisioning_active(f.svc, true);
-  WifiServiceTestAccess::set_transport(f.svc, ProvisioningTransport::WifiOnly);
-  WifiServiceTestAccess::set_switching_transport(f.svc, true);
+TEST_CASE("Started reports the portal after attached BLE and the destination on later switches",
+          "[go_wifi][provisioning][switch][attached]") {
+  MockBleServer ble;
+  WifiService::Config config{};
+  config.ap_ssid = "airgradient-ABCDEF123456";
+  Fixture f(config, &ble);
+  REQUIRE_FALSE(f.svc.has_saved_networks());
+  REQUIRE(ble.init("Go"));
+  REQUIRE(f.svc.attach_ble_provisioning());
+  f.svc.start_provisioning(ProvisioningTransport::BleAttached);
+  f.svc.detach_ble_provisioning();
+  ble.deinit();
 
-  ProvisioningEventInfo info{};
-  info.event = ProvisioningEvent::Started;
-  WifiServiceTestAccess::on_provisioning_event(f.svc, info);
+  const auto check_started = [&](ProvisioningTransport expected) {
+    REQUIRE(f.svc.is_provisioning());
+    CHECK(f.svc.current_transport() == expected);
+    const Event *evt = f.rtos.first_event(EventType::ProvisioningStateChanged);
+    REQUIRE(evt != nullptr);
+    REQUIRE(evt->prov.event == static_cast<uint8_t>(ProvisioningEvent::Started));
+    CHECK(evt->prov.transport == static_cast<uint8_t>(expected));
+    f.rtos.captured.clear();
+  };
 
+  f.rtos.captured.clear();
+  f.svc.start_provisioning(ProvisioningTransport::WifiOnly);
+  check_started(ProvisioningTransport::WifiOnly);
+  f.svc.switch_provisioning_transport();
+  check_started(ProvisioningTransport::BleOnly);
+  f.svc.switch_provisioning_transport();
+  check_started(ProvisioningTransport::WifiOnly);
+  f.svc.stop_provisioning();
+}
+
+TEST_CASE("Failed portal switch restores the previous transport before posting Stopped",
+          "[go_wifi][provisioning][switch]") {
+  MockBleServer ble;
+  WifiService::Config config{};
+  config.ap_ssid = "airgradient-ABCDEF123456";
+  Fixture f(config, &ble);
+  f.svc.start_provisioning(ProvisioningTransport::BleOnly);
+  REQUIRE(f.svc.is_provisioning());
+  f.rtos.captured.clear();
+  f.http.start_result = false;
+
+  f.svc.switch_provisioning_transport();
+
+  CHECK_FALSE(f.svc.is_provisioning());
+  CHECK(f.svc.current_transport() == ProvisioningTransport::BleOnly);
   const Event *evt = f.rtos.first_event(EventType::ProvisioningStateChanged);
   REQUIRE(evt != nullptr);
-  CHECK(evt->prov.event == static_cast<uint8_t>(ProvisioningEvent::Started));
-  CHECK(evt->prov.transport == static_cast<uint8_t>(ProvisioningTransport::WifiOnly));
+  CHECK(evt->prov.event == static_cast<uint8_t>(ProvisioningEvent::Stopped));
+  CHECK(evt->prov.transport == static_cast<uint8_t>(ProvisioningTransport::BleOnly));
 }
 
 TEST_CASE("WifiService handoff stops endpoints and retains driver and online history",

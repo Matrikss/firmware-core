@@ -367,7 +367,6 @@ void WifiService::start_provisioning(ProvisioningTransport transport) {
   _ensure_provisioning_manager();
   if (_start_provisioning_internal(transport)) {
     _provisioning_active = true;
-    _transport = transport;
   }
   log_heap(TAG, "wifi.start_provisioning:exit");
 }
@@ -391,17 +390,12 @@ void WifiService::switch_provisioning_transport() {
   _prov->stop(/*stop_http_server=*/false);
   log_heap(TAG, "wifi.switch_transport:after-teardown");
 
-  // Update _transport before _prov->start so the Started event fired
-  // during the inner start carries the destination transport, not the
-  // (stale) source. Rolled back below if start fails.
-  _transport = other;
   const bool ok = _start_provisioning_internal(other);
   _switching_transport = false;
   log_heap(TAG, "wifi.switch_transport:after-restart");
 
   if (!ok) {
     AG_LOGE(TAG, "switch start failed; synthesizing Stopped");
-    _transport = prev; // rollback
     _provisioning_active = false;
     // Synthesize a Stopped event so the orchestrator's "Stopped before
     // online -> change_mode(Portable)" rule rescues the user.
@@ -532,7 +526,14 @@ bool WifiService::_start_provisioning_internal(ProvisioningTransport transport) 
   config.hostname = _cfg.hostname;
   config.http_port = _cfg.http_port;
 
-  return _prov->start(_wifi, _ble, _http, config);
+  // start() emits Started synchronously, including on the first switch from attached BLE.
+  const ProvisioningTransport previous = _transport;
+  _transport = transport;
+  if (!_prov->start(_wifi, _ble, _http, config)) {
+    _transport = previous;
+    return false;
+  }
+  return true;
 }
 
 void WifiService::_ensure_provisioning_manager() {

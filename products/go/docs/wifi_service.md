@@ -273,8 +273,11 @@ this, a fast credential-class fail during the preceding STA attempt
 could leave a stale armed deadline that fires mid-provisioning and
 synthesizes an unwanted `WifiDisconnected{connection_lost}`.
 
-When `_start_provisioning_internal()` succeeds the service marks
-`_provisioning_active = true` and remembers the active transport.
+`_start_provisioning_internal()` sets `_transport` before calling
+`ProvisioningManager::start()` because the manager emits `Started` before it
+returns. If startup fails, the service restores the previous transport.
+On success, `start_provisioning()` marks `_provisioning_active = true`.
+
 The manager and its event callback are created lazily. Stopping an active
 session with `stop_provisioning()` deletes the manager; another session recreates
 it. Transport switches reuse it. `shutdown()` stops provisioning but retains
@@ -326,7 +329,13 @@ both connections without changing the current screen. See the
 
 ### Transport Switching
 
-`switch_provisioning_transport()` is implemented as back-to-back
+When the user selects **Use portal** during attached BLE setup, the
+orchestrator stops data BLE and calls `start_provisioning(WifiOnly)`.
+The `Started` event carries `WifiOnly` so the setup page replaces the app QR
+code with the Wi-Fi join QR code.
+
+Switches between standalone BLE and the portal use
+`switch_provisioning_transport()`, which calls
 `ProvisioningManager::stop(stop_http_server = false)` + `start()` with
 the new transport. A `_switching_transport` latch swallows the
 intermediate `Stopped` event so the orchestrator does not interpret the
@@ -350,10 +359,8 @@ sequenceDiagram
 
 `stop_http_server = false` keeps an already-bound borrowed HTTP listener across
 the switch so the product does not pay a bind / unbind cycle. It does not create
-a listener for BLE-only provisioning. The new transport's `_transport` value is
-set before `start()` so any `Started` event fired during the inner start carries
-the destination transport and not the stale source. If `_prov->start()` returns
-false the service rolls `_transport` back, clears the latch, marks
+a listener for BLE-only provisioning. If [provisioning start](#provisioning-start)
+fails, the service clears the latch, marks
 `_provisioning_active = false`, and synthesizes a
 `Stopped(ProductRequested)` so the orchestrator's existing
 setup-cancellation rule disables Wi-Fi if the event is admitted to the central
