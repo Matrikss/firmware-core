@@ -51,6 +51,28 @@ idf.py -C products/oneopenair build
 idf.py -C products/reference build
 ```
 
+### Firmware Versions
+
+During CMake configuration, the [version resolver](cmake/firmware_version.cmake)
+sets `PROJECT_VER` from the nearest reachable tag for the selected product.
+Go uses `go-vMAJOR.MINOR.PATCH` and OneOpenAir uses
+`oneopenair-vMAJOR.MINOR.PATCH`. Reference always uses a development version
+and ignores all tags.
+
+| Build State | Example Firmware Version |
+|---|---|
+| Clean checkout at `go-v1.4.0` | `1.4.0` |
+| Later Go build | `1.4.0-gabcdef0` |
+| Go build with tracked or untracked changes | `1.4.0-gabcdef0-dirty` |
+| No matching tag, or Reference | `0.0.0-gabcdef0` |
+| Git or repository metadata unavailable | `0.0.0-unknown` |
+
+The numeric version can use up to 16 characters. This leaves room for the
+seven-digit commit hash and optional `-dirty` suffix within ESP-IDF's
+31-character limit. When reusing a build directory after changing tags or
+worktree state, run `idf.py -C products/<product> reconfigure` before building
+to refresh the version.
+
 ## Release Firmware
 
 Firmware releases use product-prefixed Git tags and the repository-level
