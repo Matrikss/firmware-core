@@ -75,16 +75,27 @@ to refresh the version.
 
 ## Release Firmware
 
-Firmware releases use product-prefixed Git tags and the repository-level
-[`release.yml`](.github/workflows/release.yml) workflow. Each releasable product
-owns a tag prefix and a product-specific release job within that workflow.
+In GitHub Releases, draft a release, create a [product tag](#firmware-versions)
+targeting `main`, and select **Publish release**. Publishing starts
+[`release.yml`](.github/workflows/release.yml). Pushing a tag alone does
+not start a release build.
 
-| Tag Pattern | Product | Published Output |
+| Product | Example Tag | Attached Bundle |
 |---|---|---|
-| `go-vMAJOR.MINOR.PATCH` | AirGradient Go | Versioned firmware bundle ZIP attached to a GitHub Release |
+| AirGradient Go | `go-v1.5.0` | `airgradient-go-firmware-1.5.0.zip` |
+| AirGradient OneOpenAir | `oneopenair-v0.1.0` | `airgradient-oneopenair-firmware-0.1.0.zip` |
 
-Reference is a smoke-test product and has no release tag. Future shipping
-products extend the same workflow with their own tag trigger and release job.
+The [release script](.github/scripts/release.py) accepts Go and OneOpenAir
+tags on commits reachable from `main`. Reference is excluded. CI builds the
+selected product for the target in its committed `dependencies.lock` and
+checks the firmware version, project, target and merged image before upload.
+The ZIP contains the OTA application, OTA data initializer, bootloader,
+partition table and merged factory image.
+
+The release is visible while CI runs. Check the workflow result and confirm
+the ZIP is attached before distributing it. CI leaves existing assets intact
+and fails if the same filename is already attached. This workflow requires
+GitHub to allow asset uploads after publication.
 
 ## Run Host Tests
 
