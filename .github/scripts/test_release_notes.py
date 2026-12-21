@@ -18,12 +18,16 @@ class ProductPathsTest(unittest.TestCase):
         shared = "components/sensors/driver.cpp"
         go = "products/go/tests/CMakeLists.txt"
         one = "products/oneopenair/main/app.cpp"
+        reference = "products/reference/main/main.cpp"
         for paths, expected in (
             ([shared], {"go", "oneopenair"}),
             ([go, shared], {"go"}),
             ([one, shared], {"oneopenair"}),
             ([go, one, shared], {"go", "oneopenair"}),
-            (["products/reference/main/main.cpp"], set()),
+            ([reference], set()),
+            ([reference, shared], {"go", "oneopenair"}),
+            ([reference, shared, go], {"go"}),
+            ([reference, shared, one], {"oneopenair"}),
             ([".github/workflows/release.yml", "tools/build.py"], set()),
         ):
             with self.subTest(paths=paths):

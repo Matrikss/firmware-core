@@ -10,7 +10,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from release import parse_tag
+from release import RELEASE_PRODUCTS, parse_tag
 from select_builds import read_changed_paths
 
 
@@ -53,6 +53,7 @@ def affects_product(product: str, paths: list[str]) -> bool:
             products.add(parts[1])
         elif path.startswith("components/"):
             shared = True
+    products.intersection_update(RELEASE_PRODUCTS)
     return product in products if products else shared
 
 

@@ -97,10 +97,10 @@ since the previous published release of the same product reachable from
 the tagged commit. The first release considers all reachable PRs.
 CI preserves a description entered before publication or during the build.
 
-- A PR that touches product directories appears for those products, even
-  when it also changes shared components.
-- A PR that changes `components/` without touching any product appears for
-  both Go and OneOpenAir.
+- If a PR touches any releasable products, only those products include it
+  in their notes.
+- Otherwise, a PR that changes `components/` appears in both Go and
+  OneOpenAir notes, even if it also changes Reference.
 - Reference-only and tooling-only PRs are excluded.
 
 ### Firmware Bundle
