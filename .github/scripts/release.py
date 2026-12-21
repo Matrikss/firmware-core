@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -33,6 +34,7 @@ class Release:
     product: str
     version: str
     target: str
+    commit: str
 
     @property
     def project(self) -> str:
@@ -79,7 +81,7 @@ def prepare_release(root: Path, tag: str, commit: str) -> Release:
     targets = re.findall(r"^target: (esp32[a-z0-9]*)$", lock, re.MULTILINE)
     if len(targets) != 1:
         raise ValueError(f"Expected one ESP-IDF target in {lockfile}")
-    return Release(product, version, targets[0])
+    return Release(product, version, targets[0], commit)
 
 
 def package_release(build: Path, release: Release, output: Path) -> None:
@@ -120,9 +122,21 @@ def package_release(build: Path, release: Release, output: Path) -> None:
     ):
         raise ValueError("Embedded application descriptor does not match the release")
 
-    with ZipFile(output / release.asset, "w", ZIP_DEFLATED) as bundle:
+    manifest = {
+        "product": release.product,
+        "version": release.version,
+        "target": release.target,
+        "git_commit": release.commit,
+        "esp_idf_version": project["git_revision"],
+    }
+    archive = output / release.asset
+    with ZipFile(archive, "w", ZIP_DEFLATED) as bundle:
         for name in (*images, merged):
             bundle.write(build / name, name)
+        bundle.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
+
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    (output / "SHA256SUMS").write_text(f"{digest}  {release.asset}\n", encoding="utf-8")
 
 
 def main() -> int:

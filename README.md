@@ -75,27 +75,50 @@ to refresh the version.
 
 ## Release Firmware
 
-In GitHub Releases, draft a release, create a [product tag](#firmware-versions)
-targeting `main`, and select **Publish release**. Publishing starts
-[`release.yml`](.github/workflows/release.yml). Pushing a tag alone does
-not start a release build.
+In GitHub Releases, draft a release and create a [product tag](#firmware-versions)
+targeting `main`. Leave the description empty for automatic release notes and
+select **Publish release**. Publishing starts [`release.yml`](.github/workflows/release.yml).
+Pushing a tag alone does not start a release build.
 
-| Product | Example Tag | Attached Bundle |
+| Product | Example Tag | Firmware Bundle |
 |---|---|---|
 | AirGradient Go | `go-v1.5.0` | `airgradient-go-firmware-1.5.0.zip` |
 | AirGradient OneOpenAir | `oneopenair-v0.1.0` | `airgradient-oneopenair-firmware-0.1.0.zip` |
+
+The release is visible while CI runs. Check the workflow result and confirm
+the ZIP and `SHA256SUMS` are attached before distributing the release. CI
+leaves existing assets intact and fails on duplicate filenames. GitHub must
+allow asset uploads after publication.
+
+### Release Notes
+
+The [notes generator](.github/scripts/release_notes.py) lists merged PRs
+since the previous published release of the same product reachable from
+the tagged commit. The first release considers all reachable PRs.
+CI preserves a description entered before publication or during the build.
+
+- A PR that touches product directories appears for those products, even
+  when it also changes shared components.
+- A PR that changes `components/` without touching any product appears for
+  both Go and OneOpenAir.
+- Reference-only and tooling-only PRs are excluded.
+
+### Firmware Bundle
 
 The [release script](.github/scripts/release.py) accepts Go and OneOpenAir
 tags on commits reachable from `main`. Reference is excluded. CI builds the
 selected product for the target in its committed `dependencies.lock` and
 checks the firmware version, project, target and merged image before upload.
 The ZIP contains the OTA application, OTA data initializer, bootloader,
-partition table and merged factory image.
+partition table and merged factory image. Its `manifest.json` records the
+product, firmware version, target, full Git commit and ESP-IDF version.
 
-The release is visible while CI runs. Check the workflow result and confirm
-the ZIP is attached before distributing it. CI leaves existing assets intact
-and fails if the same filename is already attached. This workflow requires
-GitHub to allow asset uploads after publication.
+Download the ZIP and `SHA256SUMS` into the same directory. Verify the ZIP
+before extracting it.
+
+```sh
+sha256sum --check SHA256SUMS
+```
 
 ## Run Host Tests
 

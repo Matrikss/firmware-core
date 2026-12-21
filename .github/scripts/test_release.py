@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -43,7 +45,7 @@ class PrepareReleaseTest(unittest.TestCase):
         self.git("checkout", "--quiet", "--detach", self.commit)
         for product, version in (("go", "1.5.0"), ("oneopenair", "0.1.0")):
             release = prepare_release(self.root, f"{product}-v{version}", self.commit)
-            self.assertEqual(release, Release(product, version, "esp32c5"))
+            self.assertEqual(release, Release(product, version, "esp32c5", self.commit))
             self.assertEqual(release.asset, f"airgradient-{product}-firmware-{version}.zip")
 
     def test_rejects_invalid_or_unregistered_tags(self) -> None:
@@ -96,7 +98,7 @@ class PackageReleaseTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.build = self.root / "build"
-        self.release = Release("go", "1.5.0", "esp32c5")
+        self.release = Release("go", "1.5.0", "esp32c5", "a" * 40)
         self.asset = self.root / self.release.asset
         self.images = {
             "bootloader/bootloader.bin": b"boot",
@@ -121,18 +123,41 @@ class PackageReleaseTest(unittest.TestCase):
             "project_name": "airgradient-go",
             "project_version": "1.5.0",
             "target": "esp32c5",
+            "git_revision": "v5.5.6",
         }
         (self.build / "project_description.json").write_text(json.dumps(project))
 
     def test_preserves_existing_bundle_layout_and_contents(self) -> None:
         package_release(self.build, self.release, self.root)
         with ZipFile(self.asset) as bundle:
-            self.assertEqual(set(bundle.namelist()), {*self.images, self.merged.name})
-            for name in bundle.namelist():
+            images = {*self.images, self.merged.name}
+            self.assertEqual(set(bundle.namelist()), images | {"manifest.json"})
+            for name in images:
                 self.assertEqual(bundle.read(name), (self.build / name).read_bytes())
 
+    def test_manifest_and_checksum_identify_the_completed_bundle(self) -> None:
+        package_release(self.build, self.release, self.root)
+        with ZipFile(self.asset) as bundle:
+            self.assertEqual(
+                json.loads(bundle.read("manifest.json")),
+                {
+                    "product": "go",
+                    "version": "1.5.0",
+                    "target": "esp32c5",
+                    "git_commit": "a" * 40,
+                    "esp_idf_version": "v5.5.6",
+                },
+            )
+        digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
+        self.assertEqual(
+            (self.root / "SHA256SUMS").read_text(), f"{digest}  {self.asset.name}\n"
+        )
+
     def test_rejects_wrong_target_or_version(self) -> None:
-        for release in (Release("go", "1.5.0", "esp32c3"), Release("go", "1.5.1", "esp32c5")):
+        for release in (
+            replace(self.release, target="esp32c3"),
+            replace(self.release, version="1.5.1"),
+        ):
             with self.subTest(release=release), self.assertRaises(ValueError):
                 package_release(self.build, release, self.root)
 

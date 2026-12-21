@@ -18,6 +18,9 @@ jobs:
   build:
     name: Build release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       asset: ${{ steps.release.outputs.asset }}
       artifact: ${{ steps.bundle.outputs.artifact-id }}
@@ -51,6 +54,12 @@ jobs:
       - name: Verify firmware and package release
         run: python3 .github/scripts/release.py package
 
+      - name: Generate product release notes
+        if: ${{ !github.event.release.body }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release_notes.py
+
       - name: Upload verified bundle
         id: bundle
         uses: actions/upload-artifact@v7
@@ -58,7 +67,10 @@ jobs:
           name: firmware-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           compression-level: 0
-          path: ${{ runner.temp }}/${{ steps.release.outputs.asset }}
+          path: |
+            ${{ runner.temp }}/${{ steps.release.outputs.asset }}
+            ${{ runner.temp }}/SHA256SUMS
+            ${{ runner.temp }}/release-notes.md
 
   publish:
     name: Attach firmware to published release
@@ -67,21 +79,24 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out publisher from the verified commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/scripts/publish_release.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Download verified bundle
         uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: bundle
 
-      - name: Upload without replacing existing assets
+      - name: Verify bundle, update empty notes and attach firmware
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_ID: ${{ github.event.release.id }}
           ASSET: ${{ needs.build.outputs.asset }}
-        run: |
-          if [[ "$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq .id)" != "$RELEASE_ID" ||
-                "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)" != "$GITHUB_SHA" ]]; then
-            echo "Release or tag changed during the build"
-            exit 1
-          fi
-          gh release upload "$RELEASE_TAG" "$ASSET"
+        run: python3 .github/scripts/publish_release.py
