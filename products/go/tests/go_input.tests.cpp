@@ -223,7 +223,6 @@ TEST_CASE("Touch interrupt processing", "[InputService][touch]") {
         .LR_SIDE_EFFECT(_1 = TouchData{config.touch_enter_channel, config.touch_enter_channel})
         .RETURN(true);
     REQUIRE_CALL(mock_touch, clear_interrupt()).RETURN(true);
-    REQUIRE_CALL(mock_touch, supports_calibration()).RETURN(false);
 
     svc.process_touch_interrupt();
 
@@ -238,7 +237,6 @@ TEST_CASE("Touch interrupt processing", "[InputService][touch]") {
         .LR_SIDE_EFFECT(_1 = TouchData{touched, config.touch_enter_channel})
         .RETURN(true);
     REQUIRE_CALL(mock_touch, clear_interrupt()).RETURN(true);
-    REQUIRE_CALL(mock_touch, supports_calibration()).RETURN(false);
 
     svc.process_touch_interrupt();
 
@@ -251,7 +249,6 @@ TEST_CASE("Touch interrupt processing", "[InputService][touch]") {
         .LR_SIDE_EFFECT(_1 = TouchData{TouchChannel::ALL, TouchChannel::ALL})
         .RETURN(true);
     REQUIRE_CALL(mock_touch, clear_interrupt()).RETURN(true);
-    REQUIRE_CALL(mock_touch, supports_calibration()).RETURN(false);
 
     svc.process_touch_interrupt();
 
@@ -267,30 +264,16 @@ TEST_CASE("Touch interrupt processing", "[InputService][touch]") {
     CHECK(svc.events.empty());
   }
 
-  SECTION("Noise present + supports_calibration true → calibrate called with noise mask") {
-    const uint8_t noise_mask = config.touch_up_channel;
+  SECTION("Noise never triggers manual recalibration, even when supported") {
+    ALLOW_CALL(mock_touch, supports_calibration()).RETURN(true);
+    FORBID_CALL(mock_touch, calibrate(trompeloeil::_));
     REQUIRE_CALL(mock_touch, read(trompeloeil::_))
-        .LR_SIDE_EFFECT(_1 = TouchData{0, noise_mask})
+        .TIMES(2)
+        .LR_SIDE_EFFECT(_1 = TouchData{config.touch_up_channel, config.touch_up_channel})
         .RETURN(true);
-    REQUIRE_CALL(mock_touch, clear_interrupt()).RETURN(true);
-    REQUIRE_CALL(mock_touch, supports_calibration()).RETURN(true);
-    REQUIRE_CALL(mock_touch, calibrate(noise_mask)).RETURN(true);
-
+    REQUIRE_CALL(mock_touch, clear_interrupt()).TIMES(2).RETURN(true);
     svc.process_touch_interrupt();
-
-    CHECK(svc.events.empty()); // touched == 0, nothing to post
-  }
-
-  SECTION("Noise present + supports_calibration false → calibrate not called") {
-    REQUIRE_CALL(mock_touch, read(trompeloeil::_))
-        .LR_SIDE_EFFECT(_1 = TouchData{0, config.touch_enter_channel})
-        .RETURN(true);
-    REQUIRE_CALL(mock_touch, clear_interrupt()).RETURN(true);
-    REQUIRE_CALL(mock_touch, supports_calibration()).RETURN(false);
-    // No calibrate expectation: trompeloeil fails the test if calibrate() is called.
-
     svc.process_touch_interrupt();
-
     CHECK(svc.events.empty());
   }
 }
@@ -788,19 +771,16 @@ TEST_CASE("Touch health watchdog", "[InputService][touch][watchdog]") {
 }
 
 // ============================================================================
-// TEST CASE 8 — CH1 (TouchEnter) gesture FSM
+// TEST CASE 8 — TouchEnter gesture FSM
 // ============================================================================
 //
-// CH1 has its repeat rate disabled at the chip, so it produces only press
-// (touched = CH1) and release (touched = 0) edges.  The FSM classifies these
-// into ShortPress (single tap), DoublePress (two quick taps) and LongPress
-// (held past the threshold).  Defaults: touch_long_press_ms = 800,
-// touch_double_tap_window_ms = 350.
+// Select has repeat disabled on both boards. The test configuration uses
+// an 800 ms long press and a 350 ms double-tap window.
 
 namespace {
 
 // Drive one process_touch_interrupt() with the given touched mask at time t.
-// For the CH1 path read() runs twice (latched, then settled); both mirror
+// For the Enter path read() runs twice (latched, then settled); both mirror
 // `touched` here.
 void touch_edge(MockCapTouchSensor &mock_touch, MockRTOS &mock_rtos, TestableInputService &svc,
                 uint64_t t, uint8_t touched) {
@@ -849,6 +829,32 @@ TEST_CASE("Enter gesture FSM on V1 and V2", "[InputService][touch][gesture]") {
     svc.check_pending_touch_gesture();
     REQUIRE(svc.events.size() == 1);
     CHECK(svc.events[0].type == InputType::ShortPress);
+  }
+
+  SECTION("A failed settled press read cannot arm a gesture from a stale latch") {
+    ALLOW_CALL(mock_rtos, get_time_ms_impl()).RETURN(1000);
+    trompeloeil::sequence seq;
+    REQUIRE_CALL(mock_touch, read(trompeloeil::_))
+        .LR_SIDE_EFFECT(_1 = TouchData{config.touch_enter_channel, 0})
+        .RETURN(true)
+        .IN_SEQUENCE(seq);
+    REQUIRE_CALL(mock_touch, clear_interrupt()).RETURN(true).IN_SEQUENCE(seq);
+    REQUIRE_CALL(mock_touch, read(trompeloeil::_)).RETURN(false).IN_SEQUENCE(seq);
+    svc.process_touch_interrupt();
+
+    if (GENERATE(false, true)) {
+      touch_edge(mock_touch, mock_rtos, svc, 1040, 0);
+    } else {
+      ALLOW_CALL(mock_rtos, get_time_ms_impl()).RETURN(1070);
+      REQUIRE_CALL(mock_touch, read(trompeloeil::_))
+          .LR_SIDE_EFFECT(_1 = TouchData{})
+          .RETURN(true)
+          .IN_SEQUENCE(seq);
+      svc.check_pending_touch_gesture();
+    }
+    ALLOW_CALL(mock_rtos, get_time_ms_impl()).RETURN(2200);
+    svc.check_pending_touch_gesture();
+    CHECK(svc.events.empty());
   }
 
   SECTION("Single tap → ShortPress after the double-tap window expires") {
@@ -980,7 +986,7 @@ TEST_CASE("Enter gesture FSM on V1 and V2", "[InputService][touch][gesture]") {
     REQUIRE_CALL(mock_touch, read(trompeloeil::_))
         .LR_SIDE_EFFECT(_1 = TouchData{config.touch_enter_channel, 0})
         .RETURN(true);
-    svc.check_pending_touch_gesture(); // LongPress, _ch1_down still true
+    svc.check_pending_touch_gesture(); // LongPress, waiting for release
     REQUIRE(svc.events.size() == 1);
 
     // No release edge arrives.  Safety read detects the lifted finger.
@@ -1000,6 +1006,197 @@ TEST_CASE("Enter gesture FSM on V1 and V2", "[InputService][touch][gesture]") {
     svc.check_pending_touch_gesture();
     REQUIRE(svc.events.size() == 2);
     CHECK(svc.events[1].type == InputType::LongPress);
+  }
+}
+
+TEST_CASE("Unreliable Select samples on V1 and V2", "[InputService][touch][gesture][retry]") {
+  MockCapTouchSensor touch;
+  MockRTOS rtos;
+  RTOS::set_instance(&rtos);
+  uint64_t now = 1000;
+  ALLOW_CALL(rtos, get_time_ms_impl()).LR_RETURN(now);
+  FORBID_CALL(touch, calibrate(trompeloeil::_));
+
+  const bool v2 = GENERATE(false, true);
+  auto cfg = make_config(v2);
+  cfg.touch_poll_ms = v2 ? 20 : 0;
+  TestableInputService svc(touch, cfg);
+  const uint8_t enter = cfg.touch_enter_channel;
+  const TouchData held{enter, 0};
+  const TouchData noisy{0, enter};
+  const TouchData released{};
+  const auto check_at = [&](uint64_t t, TouchData sample, bool ok = true) {
+    now = t;
+    REQUIRE_CALL(touch, read(trompeloeil::_)).LR_SIDE_EFFECT(_1 = sample).RETURN(ok);
+    svc.check_pending_touch_gesture();
+  };
+  const auto interrupt = [&](uint64_t t, TouchData sample, bool ok = true) {
+    now = t;
+    REQUIRE_CALL(touch, read(trompeloeil::_)).LR_SIDE_EFFECT(_1 = sample).RETURN(ok);
+    REQUIRE_CALL(touch, clear_interrupt()).RETURN(true);
+    svc.process_touch_interrupt();
+  };
+
+  touch_edge(touch, rtos, svc, 1000, enter);
+
+  SECTION("Noise at the deadline waits a full sensing cycle despite earlier wakeups") {
+    check_at(1800, noisy);
+    CHECK(svc.compute_queue_timeout_ms() == (v2 ? 20 : 70));
+    interrupt(1820, noisy);
+    now = 1860;
+    svc.check_pending_touch_gesture();
+    CHECK(svc.compute_queue_timeout_ms() == 10);
+    CHECK(svc.events.empty());
+    check_at(1870, held);
+    touch_edge(touch, rtos, svc, 1900, 0);
+    now = 2300;
+    svc.check_pending_touch_gesture();
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].type == InputType::LongPress);
+  }
+
+  SECTION("Failed reads recover on the third retry without changing the long press") {
+    check_at(1800, held, false);
+    check_at(1870, released, false);
+    check_at(1940, noisy);
+    CHECK(svc.events.empty());
+    check_at(2010, TouchData{enter, cfg.touch_up_channel});
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].type == InputType::LongPress);
+  }
+
+  SECTION("Release after uncertain confirmation cannot become a tap") {
+    check_at(1800, released, false);
+    check_at(1870, released);
+    now = 2300;
+    svc.check_pending_touch_gesture();
+    CHECK(svc.events.empty());
+  }
+
+  SECTION("Noise just before the threshold leaves the release time ambiguous") {
+    interrupt(1780, noisy);
+    now = 1800;
+    svc.check_pending_touch_gesture();
+    check_at(1850, released);
+    now = 2300;
+    svc.check_pending_touch_gesture();
+    CHECK(svc.events.empty());
+  }
+
+  SECTION("Release interrupt during a second tap's uncertain deadline cancels both taps") {
+    touch_edge(touch, rtos, svc, 1050, 0);
+    touch_edge(touch, rtos, svc, 1200, enter);
+    check_at(2000, noisy);
+    touch_edge(touch, rtos, svc, 2020, 0);
+    now = 2400;
+    svc.check_pending_touch_gesture();
+    CHECK(svc.events.empty());
+  }
+
+  SECTION("Latched noise does not split a hold or suppress a clean direction") {
+    interrupt(1100, TouchData{cfg.touch_up_channel, enter});
+    check_at(1170, held);
+    touch_edge(touch, rtos, svc, 1230, 0);
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].source == InputSource::TouchUp);
+    now = 1600;
+    svc.check_pending_touch_gesture();
+    REQUIRE(svc.events.size() == 2);
+    CHECK(svc.events[1].type == InputType::ShortPress);
+    CHECK(svc.events[1].source == InputSource::TouchEnter);
+  }
+
+  SECTION("An unreliable settled release cannot split a hold") {
+    const bool read_ok = GENERATE(false, true);
+    now = 1100;
+    {
+      trompeloeil::sequence seq;
+      REQUIRE_CALL(touch, read(trompeloeil::_))
+          .LR_SIDE_EFFECT(_1 = released)
+          .RETURN(true)
+          .IN_SEQUENCE(seq);
+      REQUIRE_CALL(touch, clear_interrupt()).RETURN(true).IN_SEQUENCE(seq);
+      REQUIRE_CALL(touch, read(trompeloeil::_))
+          .LR_SIDE_EFFECT(_1 = noisy)
+          .RETURN(read_ok)
+          .IN_SEQUENCE(seq);
+      svc.process_touch_interrupt();
+    }
+    check_at(1170, held);
+    check_at(1800, held);
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].type == InputType::LongPress);
+  }
+
+  SECTION("Failed initial release read is confirmed before the threshold") {
+    interrupt(1100, released, false);
+    check_at(1170, released);
+    now = 1521;
+    svc.check_pending_touch_gesture();
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].type == InputType::ShortPress);
+  }
+
+  SECTION("A failed acknowledgement must succeed before relying on the retry") {
+    now = 1100;
+    {
+      REQUIRE_CALL(touch, read(trompeloeil::_)).LR_SIDE_EFFECT(_1 = held).RETURN(true);
+      REQUIRE_CALL(touch, clear_interrupt()).RETURN(false);
+      svc.process_touch_interrupt();
+    }
+    REQUIRE_CALL(touch, clear_interrupt()).RETURN(true);
+    check_at(1170, held);
+    check_at(1800, held);
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].type == InputType::LongPress);
+  }
+
+  SECTION("Retry exhaustion discards a buffered tap and requires a clean release") {
+    touch_edge(touch, rtos, svc, 1050, 0);
+    touch_edge(touch, rtos, svc, 1200, enter);
+    for (uint64_t t : {2000, 2070, 2140, 2210}) {
+      check_at(t, noisy);
+    }
+    CHECK(svc.compute_queue_timeout_ms() == (v2 ? 20 : cfg.touch_watchdog_ms));
+    now = 2280;
+    svc.check_pending_touch_gesture();
+    touch_edge(touch, rtos, svc, 2350, enter);
+    check_at(3150, held);
+    touch_edge(touch, rtos, svc, 3250, 0);
+    now = 3700;
+    svc.check_pending_touch_gesture();
+    CHECK(svc.events.empty());
+    touch_edge(touch, rtos, svc, 4000, enter);
+    check_at(4800, held);
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].type == InputType::LongPress);
+  }
+
+  SECTION("A missed release after retry exhaustion is recovered at the watchdog interval") {
+    for (uint64_t t : {1800, 1870, 1940, 2010}) {
+      check_at(t, noisy);
+    }
+    const uint64_t recovery = 2010 + cfg.touch_watchdog_ms;
+    now = recovery - 1;
+    svc.check_pending_touch_gesture();
+    check_at(recovery, released);
+    CHECK(svc.events.empty());
+    touch_edge(touch, rtos, svc, recovery + 100, enter);
+    touch_edge(touch, rtos, svc, recovery + 150, 0);
+    now = recovery + 501;
+    svc.check_pending_touch_gesture();
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].type == InputType::ShortPress);
+  }
+
+  SECTION("Noise after a long press cannot rearm the same hold") {
+    check_at(1800, held);
+    check_at(1820, noisy);
+    touch_edge(touch, rtos, svc, 1860, enter);
+    check_at(2660, held);
+    touch_edge(touch, rtos, svc, 2700, 0);
+    REQUIRE(svc.events.size() == 1);
+    CHECK(svc.events[0].type == InputType::LongPress);
   }
 }
 

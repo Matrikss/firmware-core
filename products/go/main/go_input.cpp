@@ -28,6 +28,11 @@ static constexpr int BUTTON_PRESSED_LEVEL = 0;
 // wake-press suppression deadline
 static constexpr uint32_t SUPPRESS_WINDOW_MS = 500;
 
+// Allow one CAP1203 sensing cycle between attempts to confirm Select.
+static constexpr uint32_t ENTER_RETRY_MS = 70;
+static constexpr uint8_t ENTER_MAX_RETRIES = 3;
+static constexpr uint32_t MIN_RETRY_WAIT_MS = 10; // One Go scheduler tick.
+
 // ---------------------------------------------------------------------------
 // Internal raw event (file-local; not exposed in the header)
 // ---------------------------------------------------------------------------
@@ -270,41 +275,48 @@ void InputService::poll_touch_interrupt() {
   }
 }
 
+InputService::EnterSample InputService::read_enter_state() {
+  // A failed acknowledgement can leave a stale press in the status register.
+  if (_touch_ack_pending) {
+    _touch_ack_pending = !_touch.clear_interrupt();
+    if (_touch_ack_pending) {
+      return EnterSample::Unknown;
+    }
+  }
+
+  TouchData data{};
+  if (!_touch.read(data) || (data.noise & _config.touch_enter_channel)) {
+    return EnterSample::Unknown;
+  }
+  return (data.touched & _config.touch_enter_channel) ? EnterSample::Pressed
+                                                      : EnterSample::Released;
+}
+
 void InputService::process_touch_interrupt() {
   TouchData data{};
-  if (!_touch.read(data)) {
-    AG_LOGW(TAG, "touch read failed (I2C)");
-    // I2C failure — clear the interrupt anyway to avoid an interrupt storm,
-    // then skip this event.
-    _touch.clear_interrupt();
+  const bool read_ok = _touch.read(data);
+  _touch_ack_pending = !_touch.clear_interrupt();
+  const bool enter_active = _enter_phase != EnterPhase::Idle || _enter_retry_at_ms != 0;
+  if (!read_ok || _touch_ack_pending) {
+    AG_LOGW(TAG, "touch %s failed (I2C)", read_ok ? "acknowledgement" : "read");
+    if (enter_active) {
+      update_enter_gesture(EnterSample::Unknown, RTOS::get_time_ms());
+    }
     return;
   }
-  _touch.clear_interrupt(); // acknowledge: read() does not clear the latch
 
-  // Filter out channels flagged as noisy; noisy reads are unreliable.
+  // Discard noisy samples without recalibrating a pad under the user's finger.
   const uint8_t valid_touches = data.touched & static_cast<uint8_t>(~data.noise);
 
-  // Attempt recalibration if noise is persistent.
-  if (data.noise != 0 && _touch.supports_calibration()) {
-    _touch.calibrate(data.noise);
+  // A latched press can survive until acknowledgement, even on a release edge.
+  // Only a clean, settled reading can start or end a gesture.
+  if ((valid_touches & _config.touch_enter_channel) || enter_active) {
+    const auto sample =
+        (data.noise & _config.touch_enter_channel) ? EnterSample::Unknown : read_enter_state();
+    update_enter_gesture(sample, RTOS::get_time_ms());
   }
 
   const uint64_t now = RTOS::get_time_ms();
-
-  // TouchEnter: edge-driven gesture FSM (long-press + double-press), not
-  // time-debounced so a quick double tap survives.  The first read() is the
-  // latched status, which stays Enter from press through release; a second read()
-  // after clear gives the settled state so the release edge is seen instead of
-  // stale Enter.  Only re-read when Enter is involved (or a press is in flight).
-  uint8_t enter_valid = valid_touches; // fall back to latched read
-  if ((valid_touches & _config.touch_enter_channel) || _enter_down) {
-    TouchData settled{};
-    if (_touch.read(settled)) {
-      enter_valid = settled.touched & static_cast<uint8_t>(~settled.noise);
-    }
-  }
-  update_enter_gesture((enter_valid & _config.touch_enter_channel) != 0, now);
-
   // TouchUp and TouchDown: immediate short press.  Time debounce
   // rejects the CAP1203 INT re-assertion while the finger is held on the pad.
   if ((now - _last_touch_time_ms) >= static_cast<uint64_t>(_config.debounce_ms)) {
@@ -323,88 +335,90 @@ void InputService::process_touch_interrupt() {
   }
 }
 
-void InputService::update_enter_gesture(bool enter_now, uint64_t now_ms) {
-  if (enter_now && !_enter_down) {
-    // Press-down (rising edge): arm the long-press timer.  Qualify a second
-    // tap if this press follows a buffered tap within the double-tap window.
-    _enter_down = true;
-    _enter_press_start_ms = now_ms;
-    _enter_long_fired = false;
-    _enter_second_tap =
-        _enter_tap_pending &&
-        (now_ms - _enter_first_tap_ms) <= static_cast<uint64_t>(_config.touch_double_tap_window_ms);
+void InputService::update_enter_gesture(EnterSample sample, uint64_t now_ms) {
+  if (sample == EnterSample::Unknown) {
+    // Early interrupts and V2 polls must not consume or postpone a scheduled retry.
+    if (now_ms < _enter_retry_at_ms) {
+      return;
+    }
+    if (_enter_retries < ENTER_MAX_RETRIES) {
+      ++_enter_retries;
+      _enter_retry_at_ms = now_ms + ENTER_RETRY_MS;
+      return;
+    }
+
+    // Cancel the entire gesture, including a buffered first tap. Watch for
+    // release on clean interrupts or at the watchdog cadence if an edge is lost.
+    _enter_phase = EnterPhase::AwaitRelease;
+    _enter_tap_deadline_ms = 0;
+    _enter_retry_at_ms = now_ms + _config.touch_watchdog_ms;
     return;
   }
 
-  if (!enter_now && _enter_down) {
-    // Release (falling edge).
-    _enter_down = false;
-    if (_enter_long_fired) {
-      // Long-press already emitted for this hold: consume the release silently.
-      _enter_long_fired = false;
-      _enter_tap_pending = false;
-      _enter_second_tap = false;
-      return;
+  const bool retrying = _enter_retries != 0;
+  _enter_retries = 0;
+  _enter_retry_at_ms = 0;
+
+  if (_enter_phase == EnterPhase::AwaitRelease) {
+    if (sample == EnterSample::Released) {
+      _enter_phase = EnterPhase::Idle;
     }
-    if (_enter_second_tap) {
-      // Second short tap within the window: quick double press.
-      post_input_event(InputSource::TouchEnter, InputType::DoublePress);
-      _enter_tap_pending = false;
-      _enter_second_tap = false;
-      return;
-    }
-    // First short tap: buffer it.  check_pending_touch_gesture() emits a single
-    // ShortPress once the double-tap window expires without a second tap.
-    _enter_tap_pending = true;
-    _enter_first_tap_ms = now_ms;
+    return;
   }
-  // enter_now && _enter_down (held) or !enter_now && !_enter_down (idle): no transition.
+
+  if (_enter_phase == EnterPhase::Idle) {
+    if (sample == EnterSample::Pressed) {
+      _enter_phase = EnterPhase::Held;
+      _enter_long_deadline_ms = now_ms + _config.touch_long_press_ms;
+      if (now_ms > _enter_tap_deadline_ms) {
+        _enter_tap_deadline_ms = 0;
+      }
+    }
+    return;
+  }
+
+  if (sample == EnterSample::Pressed) {
+    if (now_ms >= _enter_long_deadline_ms) {
+      post_input_event(InputSource::TouchEnter, InputType::LongPress);
+      _enter_phase = EnterPhase::AwaitRelease;
+      _enter_tap_deadline_ms = 0;
+    }
+    return;
+  }
+
+  _enter_phase = EnterPhase::Idle;
+  if (retrying && now_ms >= _enter_long_deadline_ms) {
+    // An unreliable sample spanned the threshold. The release time is ambiguous.
+    _enter_tap_deadline_ms = 0;
+  } else if (_enter_tap_deadline_ms != 0) {
+    post_input_event(InputSource::TouchEnter, InputType::DoublePress);
+    _enter_tap_deadline_ms = 0;
+  } else {
+    // Also covers a clean release first seen by the long-press timer.
+    _enter_tap_deadline_ms = now_ms + _config.touch_double_tap_window_ms;
+  }
 }
 
 void InputService::check_pending_touch_gesture() {
   const uint64_t now_ms = RTOS::get_time_ms();
-
-  // Long-press: fires at the threshold while still held.  Confirm the finger is
-  // still on Enter with a read() (no clear) before emitting — guards against a
-  // dropped release edge that would otherwise leave the FSM stuck "pressed".
-  if (_enter_down && !_enter_long_fired &&
-      (now_ms - _enter_press_start_ms) >= static_cast<uint64_t>(_config.touch_long_press_ms)) {
-    TouchData data{};
-    const bool held = _touch.read(data) && (data.touched & static_cast<uint8_t>(~data.noise) &
-                                            _config.touch_enter_channel) != 0;
-    if (held) {
-      post_input_event(InputSource::TouchEnter, InputType::LongPress);
-      _enter_long_fired = true;
-    } else {
-      // Finger already lifted but the release edge was missed: resolve as a tap.
-      _enter_down = false;
-      if (_enter_second_tap) {
-        post_input_event(InputSource::TouchEnter, InputType::DoublePress);
-        _enter_tap_pending = false;
-        _enter_second_tap = false;
-      } else {
-        _enter_tap_pending = true;
-        _enter_first_tap_ms = now_ms;
-      }
+  if (_enter_retry_at_ms != 0) {
+    if (now_ms < _enter_retry_at_ms) {
+      return;
     }
-  } else if (_enter_down && _enter_long_fired) {
-    // Safety: a missed release edge after a long-press would strand _enter_down.
-    // Detect the lifted finger via read() so the FSM cannot stay stuck.
-    TouchData data{};
-    if (_touch.read(data) &&
-        (data.touched & static_cast<uint8_t>(~data.noise) & _config.touch_enter_channel) == 0) {
-      _enter_down = false;
-      _enter_long_fired = false;
+  } else if (_enter_phase == EnterPhase::Idle) {
+    if (_enter_tap_deadline_ms != 0 && now_ms > _enter_tap_deadline_ms) {
+      post_input_event(InputSource::TouchEnter, InputType::ShortPress);
+      _enter_tap_deadline_ms = 0;
     }
+    return;
+  } else if (_enter_phase == EnterPhase::Held && now_ms < _enter_long_deadline_ms) {
+    return;
   }
 
-  // Single tap: emit once the double-tap window expires with no second press
-  // and no press currently in progress.
-  if (_enter_tap_pending && !_enter_down &&
-      (now_ms - _enter_first_tap_ms) > static_cast<uint64_t>(_config.touch_double_tap_window_ms)) {
-    post_input_event(InputSource::TouchEnter, InputType::ShortPress);
-    _enter_tap_pending = false;
-  }
+  // Also check for a missed release after a long press. Schedule any retry
+  // from the end of the read, which may itself take time on a busy bus.
+  const auto sample = read_enter_state();
+  update_enter_gesture(sample, RTOS::get_time_ms());
 }
 
 // ---------------------------------------------------------------------------
@@ -536,25 +550,23 @@ uint32_t InputService::compute_queue_timeout_ms() const {
     min_remaining_ms = std::min(min_remaining_ms, remaining_ms);
   }
 
-  // Enter long-press threshold: wake to fire LongPress while the finger is held.
-  if (_enter_down && !_enter_long_fired) {
-    const uint64_t elapsed_ms = now_ms - _enter_press_start_ms;
-    if (elapsed_ms >= static_cast<uint64_t>(_config.touch_long_press_ms)) {
-      return 0;
-    }
-    min_remaining_ms =
-        std::min(min_remaining_ms, static_cast<uint32_t>(_config.touch_long_press_ms - elapsed_ms));
+  // A retry replaces the hold deadline, which may already be past.
+  uint64_t deadline = _enter_retry_at_ms;
+  if (deadline == 0 && _enter_phase == EnterPhase::Held) {
+    deadline = _enter_long_deadline_ms;
+  } else if (deadline == 0 && _enter_phase == EnterPhase::Idle && _enter_tap_deadline_ms != 0) {
+    deadline = _enter_tap_deadline_ms + 1; // The double-tap window is inclusive.
   }
-
-  // Enter double-tap window: wake to resolve a buffered single tap once expired.
-  if (_enter_tap_pending && !_enter_down) {
-    const uint64_t elapsed_ms = now_ms - _enter_first_tap_ms;
-    if (elapsed_ms > static_cast<uint64_t>(_config.touch_double_tap_window_ms)) {
+  if (deadline != 0) {
+    if (now_ms >= deadline) {
       return 0;
     }
-    min_remaining_ms =
-        std::min(min_remaining_ms,
-                 static_cast<uint32_t>(_config.touch_double_tap_window_ms - elapsed_ms + 1));
+    auto remaining_ms = static_cast<uint32_t>(deadline - now_ms);
+    if (_enter_retry_at_ms != 0) {
+      // Sub-tick waits truncate to zero on Go and would spin until the deadline.
+      remaining_ms = std::max(remaining_ms, MIN_RETRY_WAIT_MS);
+    }
+    min_remaining_ms = std::min(min_remaining_ms, remaining_ms);
   }
 
   return min_remaining_ms;
