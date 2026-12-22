@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "3868b25",
+  "rev": "18c516c",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -2289,14 +2289,14 @@
         },
         {
           "action": "Within 30 seconds of that sleep entry, press and release Power, start recording video, then select Main Menu > Start Tracking > 15 min promptly. Watch and listen through the transition for up to one minute from the duration selection. Reconnect the logger if needed.",
-          "expected_result": "Home shows Starting tracking... with numeric PM2.5 and CO2 readings before the power reset. After restart, Home shows the same readings with the tracking-start message and session ID before fresh measurements replace them. The message and recording indicator are readable without leftover menu content. Getting Ready, the startup melody and startup LED sequence do not recur. Normal e-paper refresh flashes are allowed. Logs confirm the requested silent tracking restart with more than 60000 ms of GPS sleep remaining and a subsequent boot. If no reset occurred, this observation was not exercised.",
+          "expected_result": "Home shows Starting tracking... with numeric PM2.5 and CO2 readings. Logs confirm a reset request with more than 60000 ms of GPS sleep remaining. If the logs show a subsequent boot, Home shows the same readings with the tracking-start message and session ID before fresh measurements replace them. Getting Ready, the startup melody and startup LED sequence do not recur. If the logs show Go stayed on, the tracking-start message and session ID replace Starting tracking... while GPS is still asleep. In either case the message and recording indicator are readable without leftover menu content. Normal e-paper refresh flashes are allowed.",
           "evidence": [
-            "Save the video showing both messages and the PM2.5 and CO2 values across restart, plus the restart-request and subsequent boot log entries."
+            "Save the video showing both messages and the PM2.5 and CO2 values, plus the reset request and the log entries showing whether Go restarted. If Go stayed on, record the restart itself as unverified."
           ]
         },
         {
-          "action": "Open Tracking > Status > GPS details outdoors and observe for up to five minutes. Then stop tracking.",
-          "expected_result": "GPS acquires a 2D or 3D fix. Status and Home remain usable, and stopping clears the recording indicator."
+          "action": "If Go restarted, open Tracking > Status > GPS details outdoors and observe for up to five minutes. In either case, stop tracking and watch Home through the completed refresh.",
+          "expected_result": "After a restart, GPS acquires a 2D or 3D fix and Status and Home remain usable. In either case, the recording indicator clears and the tracking-stop message shows the same session ID as the start message."
         }
       ],
       "cleanup": [

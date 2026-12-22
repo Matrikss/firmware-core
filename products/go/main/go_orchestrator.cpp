@@ -1753,6 +1753,7 @@ bool Orchestrator::restart_for_tracking_if_needed(uint16_t duration_minutes) {
 
   // A successful power cycle never reaches here.
   AG_LOGW(TAG, "System still running; starting tracking and waiting for GPS");
+  _svc.ui_manager.show_snackbar(nullptr, /*persistent=*/true);
   if (!save_pending_tracking_start(_config_store, false)) {
     _svc.ui_manager.show_snackbar("Tracking start could not be saved");
     update_display();
