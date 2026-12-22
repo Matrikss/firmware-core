@@ -16217,6 +16217,10 @@ TEST_CASE("Failed tracking reset clears intent and starts recording while GPS sl
   test_spy::gps_remaining_ms = 300000;
   SECTION("reset request fails") { f.stub_bms.reset_result = false; }
   SECTION("accepted reset does not cut power") { f.stub_bms.reset_result = true; }
+  SECTION("USB power remains on after an accepted reset") {
+    f.stub_bms.status.power_source = BmsPowerSource::UsbDcp;
+    f.stub_bms.reset_result = true;
+  }
   bool pending = false;
   std::vector<bool> writes;
   ALLOW_CALL(f.mock_config, set_bool(trompeloeil::_, trompeloeil::_))
@@ -16232,6 +16236,18 @@ TEST_CASE("Failed tracking reset clears intent and starts recording while GPS sl
   CHECK(test_spy::gps_started);
   CHECK(test_spy::measurement_requested);
   CHECK(A::tracking_state(orch) == TrackingState::Recording);
+
+  const auto session_id = std::to_string(A::tracking_session_id(orch));
+  const auto started = f.ui_manager.build_values(A::build_context(orch));
+  CHECK_FALSE(f.ui_manager.snackbar_persistent());
+  REQUIRE(started.snackbar_text != nullptr);
+  CHECK(std::string(started.snackbar_text) == "Tracking start = " + session_id);
+
+  A::stop_tracking(orch);
+  const auto stopped = f.ui_manager.build_values(A::build_context(orch));
+  CHECK_FALSE(f.ui_manager.snackbar_persistent());
+  REQUIRE(stopped.snackbar_text != nullptr);
+  CHECK(std::string(stopped.snackbar_text) == "Tracking stop = " + session_id);
 }
 
 TEST_CASE("Tracking restart persistence failures do not issue an unsafe reset",
@@ -16285,6 +16301,10 @@ TEST_CASE("Tracking restart persistence failures do not issue an unsafe reset",
     CHECK(f.stub_bms.reset_requests == 1);
     CHECK_FALSE(test_spy::route_started);
     CHECK(test_spy::gps_sleeping_started);
+    const auto failed = f.ui_manager.build_values(A::build_context(orch));
+    CHECK_FALSE(f.ui_manager.snackbar_persistent());
+    REQUIRE(failed.snackbar_text != nullptr);
+    CHECK(std::string(failed.snackbar_text) == "Tracking start could not be saved");
   }
 }
 
