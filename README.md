@@ -51,18 +51,74 @@ idf.py -C products/oneopenair build
 idf.py -C products/reference build
 ```
 
+### Firmware Versions
+
+During CMake configuration, the [version resolver](cmake/firmware_version.cmake)
+sets `PROJECT_VER` from the nearest reachable tag for the selected product.
+Go uses `go-vMAJOR.MINOR.PATCH` and OneOpenAir uses
+`oneopenair-vMAJOR.MINOR.PATCH`. Reference always uses a development version
+and ignores all tags.
+
+| Build State | Example Firmware Version |
+|---|---|
+| Clean checkout at `go-v1.4.0` | `1.4.0` |
+| Later Go build | `1.4.0-gabcdef0` |
+| Go build with tracked or untracked changes | `1.4.0-gabcdef0-dirty` |
+| No matching tag, or Reference | `0.0.0-gabcdef0` |
+| Git or repository metadata unavailable | `0.0.0-unknown` |
+
+The numeric version can use up to 16 characters. This leaves room for the
+seven-digit commit hash and optional `-dirty` suffix within ESP-IDF's
+31-character limit. When reusing a build directory after changing tags or
+worktree state, run `idf.py -C products/<product> reconfigure` before building
+to refresh the version.
+
 ## Release Firmware
 
-Firmware releases use product-prefixed Git tags and the repository-level
-[`release.yml`](.github/workflows/release.yml) workflow. Each releasable product
-owns a tag prefix and a product-specific release job within that workflow.
+In GitHub Releases, draft a release and create a [product tag](#firmware-versions)
+targeting `main`. Leave the description empty for automatic release notes and
+select **Publish release**. Publishing starts [`release.yml`](.github/workflows/release.yml).
+Pushing a tag alone does not start a release build.
 
-| Tag Pattern | Product | Published Output |
+| Product | Example Tag | Firmware Bundle |
 |---|---|---|
-| `go-vMAJOR.MINOR.PATCH` | AirGradient Go | Versioned firmware bundle ZIP attached to a GitHub Release |
+| AirGradient Go | `go-v1.5.0` | `airgradient-go-firmware-1.5.0.zip` |
+| AirGradient OneOpenAir | `oneopenair-v0.1.0` | `airgradient-oneopenair-firmware-0.1.0.zip` |
 
-Reference is a smoke-test product and has no release tag. Future shipping
-products extend the same workflow with their own tag trigger and release job.
+The release is visible while CI runs. Check the workflow result and confirm
+the ZIP and `SHA256SUMS` are attached before distributing the release. CI
+leaves existing assets intact and fails on duplicate filenames. GitHub must
+allow asset uploads after publication.
+
+### Release Notes
+
+The [notes generator](.github/scripts/release_notes.py) lists merged PRs
+since the previous published release of the same product reachable from
+the tagged commit. The first release considers all reachable PRs.
+CI preserves a description entered before publication or during the build.
+
+- If a PR touches any releasable products, only those products include it
+  in their notes.
+- Otherwise, a PR that changes `components/` appears in both Go and
+  OneOpenAir notes, even if it also changes Reference.
+- Reference-only and tooling-only PRs are excluded.
+
+### Firmware Bundle
+
+The [release script](.github/scripts/release.py) accepts Go and OneOpenAir
+tags on commits reachable from `main`. Reference is excluded. CI builds the
+selected product for the target in its committed `dependencies.lock` and
+checks the firmware version, project, target and merged image before upload.
+The ZIP contains the OTA application, OTA data initializer, bootloader,
+partition table and merged factory image. Its `manifest.json` records the
+product, firmware version, target, full Git commit and ESP-IDF version.
+
+Download the ZIP and `SHA256SUMS` into the same directory. Verify the ZIP
+before extracting it.
+
+```sh
+sha256sum --check SHA256SUMS
+```
 
 ## Run Host Tests
 
