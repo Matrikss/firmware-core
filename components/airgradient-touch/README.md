@@ -17,7 +17,7 @@ This component owns:
   channels, interrupt channel mask
 - touch status reads (which channels are currently touched)
 - noise flag reads (optional capability)
-- manual recalibration trigger (optional capability)
+- manual recalibration and optional CAP1203 recalibration on prolonged contact
 - interrupt acknowledgement through `CapTouchSensor::clear_interrupt()`
 - optional hardware linking of the three CAP1133 LEDs to their touch pads
 
@@ -65,13 +65,25 @@ Read and process the latched state in task context, then call
 | Capability | CAP1133 | CAP1203 |
 |---|---|---|
 | Pad state and per-channel noise | `read()` | `read()` |
-| Calibration | Recalibrates all pads during initialization | `calibrate(mask)` triggers recalibration |
+| Calibration | Recalibrates all pads during initialization | `calibrate(mask)` and [maximum-duration recalibration](#cap1203-maximum-duration-recalibration) |
 | Sleep control | `set_sleep()` returns `false` | `set_sleep()` sets and verifies the power mode |
 | Pad LED feedback | `enable_pad_leds()` | No LED outputs |
 
 After a successful CAP1133 initialization, call `enable_pad_leds()` to link
 each LED to its corresponding pad. The controller drives each LED on at rest
 and off while touched. Check the return value to detect an LED setup failure.
+
+### CAP1203 Maximum-Duration Recalibration
+
+| `CAP1203::Config` Field | Default | Purpose |
+|---|---|---|
+| `max_duration_recalibration` | `false` | Let the controller recalibrate a pad that stays active beyond `MAX_DUR` |
+
+During initialization the [driver](drivers/cap1203.cpp) sets or clears
+`MAX_DUR_EN` while preserving the other configuration bits. It leaves
+`MAX_DUR` at its existing value (5.6 seconds at power-on). With this option
+enabled, a sustained touch can stop generating repeat interrupts even while
+the finger remains on the pad.
 
 ## Usage
 
@@ -107,6 +119,7 @@ behavior is exercised at the product level via a mocked
 | `REG_SENSOR_INPUT_STATUS` | `0x03` | Per-channel touch flags |
 | `REG_NOISE_FLAG_STATUS` | `0x0A` | Per-channel noise flags |
 | `REG_SENSITIVITY_CONTROL` | `0x1F` | delta_sense \[7:4\], base_shift \[3:0\] |
+| `REG_CONFIGURATION` | `0x20` | `MAX_DUR_EN` (bit 3) |
 | `REG_SENSOR_INPUT_ENABLE` | `0x21` | Channel enable mask |
 | `REG_CALIBRATION_ACTIVATE` | `0x26` | Recalibration trigger mask |
 | `REG_INTERRUPT_ENABLE` | `0x27` | Per-channel interrupt mask |
