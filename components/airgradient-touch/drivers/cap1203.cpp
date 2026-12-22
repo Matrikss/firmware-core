@@ -196,9 +196,15 @@ bool CAP1203::_apply_config() {
     return false;
   }
 
+  uint8_t config = 0;
+  if (!_read_reg(REG_CONFIGURATION, config)) {
+    return false;
+  }
+  config = _config.max_duration_recalibration ? config | MAX_DUR_EN : config & ~MAX_DUR_EN;
+
   const uint8_t sens = static_cast<uint8_t>((_config.delta_sense << 4) | _config.base_shift);
 
-  return _write_reg(REG_SENSITIVITY_CONTROL, sens) &&
+  return _write_reg(REG_CONFIGURATION, config) && _write_reg(REG_SENSITIVITY_CONTROL, sens) &&
          _write_reg(REG_SENSOR_INPUT_ENABLE, _config.enabled_channels) &&
          _write_reg(REG_INTERRUPT_ENABLE, _config.interrupt_channels) &&
          _write_reg(REG_REPEAT_RATE_ENABLE, _config.repeat_rate_channels) &&
