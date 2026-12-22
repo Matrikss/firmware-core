@@ -523,14 +523,13 @@ private:
 
   // --- Internal queries ---
   bool snackbar_active() const;
+  bool provisioning_uses_app() const;
 
   // --- Status-text mappers (presentation lives here, not in callers) ---
   const char *provisioning_status_text() const;
 
   // --- Provisioning QR ---
-  /// Re-encode _qr per the active provisioning transport.  BleOnly ->
-  /// companion-app URL; WifiOnly -> WIFI: descriptor from _ap_ssid_buf
-  /// and _config.ap_password.  Failure leaves the QR empty.
+  /// Encode the app URL or the portal's Wi-Fi join descriptor. Failure leaves the QR empty.
   void _encode_provisioning_qr();
 };
 

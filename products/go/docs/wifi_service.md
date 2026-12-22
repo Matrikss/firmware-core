@@ -331,8 +331,9 @@ both connections without changing the current screen. See the
 
 When the user selects **Use portal** during attached BLE setup, the
 orchestrator stops data BLE and calls `start_provisioning(WifiOnly)`.
-The `Started` event carries `WifiOnly` so the setup page replaces the app QR
-code with the Wi-Fi join QR code.
+The `Started` event carries `WifiOnly` so the
+[setup page](ui_manager.md#provisioning-page-layout) switches the QR code
+and instructions together and shows the portal credentials.
 
 Switches between standalone BLE and the portal use
 `switch_provisioning_transport()`, which calls
