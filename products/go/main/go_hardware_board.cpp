@@ -779,10 +779,21 @@ GpsDriver *GoHardwareBoard::new_gps_driver() {
 
 CapTouchSensor *GoHardwareBoard::new_touch_sensor() {
   assert(_buses_ready && "new_touch_sensor() requires init_buses()");
-  CAP1203::Config cfg;
-  cfg.delta_sense = TOUCH_DELTA_SENSE;
-  cfg.max_duration_recalibration = true;
   const auto input = input_config();
+  const auto &tuning = variant() == BoardVariant::V2 ? V2_TOUCH_TUNING : V1_TOUCH_TUNING;
+  const auto threshold_for = [&](uint8_t channel) {
+    if (channel == input.touch_enter_channel) {
+      return tuning.threshold_select;
+    }
+    return channel == input.touch_up_channel ? tuning.threshold_up : tuning.threshold_down;
+  };
+
+  CAP1203::Config cfg;
+  cfg.delta_sense = tuning.delta_sense;
+  cfg.threshold_ch1 = threshold_for(TouchChannel::CH1);
+  cfg.threshold_ch2 = threshold_for(TouchChannel::CH2);
+  cfg.threshold_ch3 = threshold_for(TouchChannel::CH3);
+  cfg.max_duration_recalibration = true;
   cfg.repeat_rate_channels = input.touch_up_channel | input.touch_down_channel;
   auto *touch = new CAP1203(_i2c_bus, I2C_ADDR_CAP1203, cfg);
   if (!touch->init()) {
