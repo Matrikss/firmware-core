@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "e12a379",
+  "rev": "5dcbcf8",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -2422,11 +2422,11 @@
         },
         {
           "action": "Hold Menu for one second to complete onboarding. Read and record the serial from Settings > About Device. Select Settings > Wi-Fi > Wi-Fi > On.",
-          "expected_result": "The serial is recorded. Go displays the app QR code and Use portal."
+          "expected_result": "The serial is recorded. The app setup page shows a QR code for the companion app, explains how to continue in the app and offers portal setup. No Wi-Fi credentials or instructions to join a network appear. All content is readable without clipping or overlap."
         },
         {
           "action": "Select Use portal and confirm Yes once.",
-          "expected_result": "Go replaces the app QR code with a Wi-Fi join QR code and displays the setup network name and password. The status changes to Waiting for setup... and the first action changes to Use app."
+          "expected_result": "The portal setup page shows a Wi-Fi join QR code, the complete setup network name and password, and instructions for joining that network. It indicates that Go is waiting for setup and offers a return to app setup. All content is readable without clipping or overlap."
         },
         {
           "action": "Connect the computer to the exact airgradient- network shown on Go using password cleanair. Open http://192.168.4.1/.",
@@ -2462,6 +2462,7 @@
       ],
       "references": [
         "products/go/docs/wifi_service.md",
+        "products/go/docs/ui_manager.md",
         "products/go/docs/local_server.md",
         "products/go/docs/settings.md",
         "products/go/docs/power_management.md"

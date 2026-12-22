@@ -2096,9 +2096,6 @@ void DisplayService::_draw_info(const char *text) {
 void DisplayService::_draw_provisioning(const ProvisioningContent &provisioning,
                                         const ListContent &list,
                                         const AirgradientProvisioning::QrCode *qr) {
-  // ProvisioningTransport::BleOnly == 0, ProvisioningTransport::WifiOnly == 1.
-  const bool ble_active = (provisioning.transport == 0);
-
   constexpr int TITLE_L1_Y = 21;
   constexpr int TITLE_L2_Y = 40;
   constexpr int QR_TOP_Y = 40;
@@ -2117,23 +2114,23 @@ void DisplayService::_draw_provisioning(const ProvisioningContent &provisioning,
   draw_centered_text(&_u8g2, SCREEN_W / 2, TITLE_L1_Y, "Connect");
   draw_centered_text(&_u8g2, SCREEN_W / 2, TITLE_L2_Y, "to Wi-Fi");
 
-  // --- QR code (UIManager encodes go-to-app for BleOnly, WIFI:... for WifiOnly) ---
+  // --- QR code ---
   draw_provisioning_qr(&_u8g2, qr, SCREEN_W / 2, QR_TOP_Y);
 
   // --- QR caption ---
   u8g2_SetFont(&_u8g2, u8g2_font_helvR08_tr);
   draw_centered_text(&_u8g2, SCREEN_W / 2, QR_CAPTION_Y,
-                     ble_active ? "Scan to get the app" : "Scan to auto-join");
+                     provisioning.app_setup ? "Scan to get the app" : "Scan to auto-join");
 
   // --- Instructions (transport-specific) ---
-  if (ble_active) {
+  if (provisioning.app_setup) {
     u8g2_SetFont(&_u8g2, u8g2_font_helvR08_tr);
     draw_centered_text(&_u8g2, SCREEN_W / 2, INSTRUCTION_L1_Y, "Use AirGradient app");
     draw_centered_text(&_u8g2, SCREEN_W / 2, INSTRUCTION_L2_Y, "to continue");
   } else {
     u8g2_SetFont(&_u8g2, u8g2_font_helvR08_tr);
     const char *ssid = (provisioning.ap_ssid != nullptr) ? provisioning.ap_ssid : "airgradient";
-    draw_centered_text(&_u8g2, SCREEN_W / 2, INSTRUCTION_L1_Y, ssid);
+    draw_centered_text(&_u8g2, SCREEN_W / 2 + 2, INSTRUCTION_L1_Y, ssid);
     u8g2_SetFont(&_u8g2, u8g2_font_helvB08_tf);
     char pwd_buf[40];
     const char *password =
@@ -2179,7 +2176,7 @@ void DisplayService::_draw_provisioning(const ProvisioningContent &provisioning,
   // --- Helper text + action rows ---
   u8g2_SetFont(&_u8g2, u8g2_font_6x10_tr);
   draw_centered_text(&_u8g2, SCREEN_W / 2, ACTION_HELPER_Y,
-                     ble_active ? "Setup without app?" : "Prefer the app?");
+                     provisioning.app_setup ? "Setup without app?" : "Prefer the app?");
 
   // Action labels come from UIManager via list.rows[0..1].  Selection drives
   // which row gets the filled rectangle.

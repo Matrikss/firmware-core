@@ -193,14 +193,12 @@ mutation overwrites its backing buffers. Software rendering runs in the caller;
 the worker consumes the resulting pixels, so borrowed data need not survive the
 later SPI refresh. See [Framebuffer Ownership](#framebuffer-ownership).
 
-UIManager owns provisioning decisions and formats their presentation. The
-renderer receives a status string and confirmation question, with `list.selected_row`
-selecting No (0) or Yes (1). `ProvisioningContent::ap_ssid` and `ap_password`
-are the temporary captive-portal access-point credentials displayed for manual
-phone connection. UIManager encodes the matching Wi-Fi QR separately; the
-shared `qr` pointer also serves Getting Started. See
-[Provisioning Page Layout](ui_manager.md#provisioning-page-layout) for the
-transport-specific content and [the header](../main/go_display.h) for all fields.
+UIManager supplies the encoded QR and sets `ProvisioningContent::app_setup`
+to select the matching caption, instructions, and helper text. Both BLE modes
+set this flag and leave `ap_ssid` and `ap_password` null. Portal setup clears
+the flag and supplies the temporary network credentials for manual connection.
+See [Provisioning Page Layout](ui_manager.md#provisioning-page-layout) for
+the text and actions shown in each mode.
 
 ## Architecture
 
@@ -406,20 +404,14 @@ Session screens skip `_draw_status_bar()` and `_draw_snackbar()`:
   `u8g2_font_helvB12_tf`. Multi-line text honours explicit `\n` as
   hard breaks and word-wraps each paragraph at the last space
   boundary that fits.
-- `_draw_provisioning()` renders the title (`Connect to Wi-Fi`),
-  transport-specific QR code (drawn from `v.qr` —
-  encoded by UIManager: companion-app URL for BLE, Wi-Fi `WIFI:` join
-  descriptor for the captive-portal AP), caption, instructions
-  (SSID + password from `provisioning.ap_ssid` /
-  `provisioning.ap_password` in Wi-Fi), status line (auto-wrapped to
-  at most 2 lines via the same word-wrap helper), helper text, and
-  two action rows. Labels switch on `provisioning.transport`. Module
-  pixel size and quiet zone are product-local; the QR matrix data
-  comes from `airgradient-provisioning`.
+- `_draw_provisioning()` draws the title, QR from `v.qr`, caption,
+  instructions, status, helper text, and two action rows using the
+  [frame data](#displayvalues). The status wraps to at most two lines.
+  Go controls the QR module size and quiet zone. The QR matrix comes
+  from `airgradient-provisioning`.
 - `_draw_provisioning_confirm()` renders the question text from
   `list.rows[0].text` (provided by `UIManager::populate_provisioning_confirm_rows()`)
-  and two filled / framed buttons (`No` index 0, `Yes` index 1)
-  driven by `list.selected_row`.
+  and two buttons. `list.selected_row` highlights No (0) or Yes (1).
 
 ### Display Update Suppression
 

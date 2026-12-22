@@ -198,7 +198,7 @@ struct AboutContent {
 struct ProvisioningContent {
   /// Borrowed, already-formatted status/instructions from UIManager.
   const char *status = nullptr;
-  uint8_t transport = 0; ///< ProvisioningTransport value
+  bool app_setup = true;
   /// Borrowed captive-portal credentials. Null -> renderer placeholder.
   const char *ap_ssid = nullptr;
   const char *ap_password = nullptr;

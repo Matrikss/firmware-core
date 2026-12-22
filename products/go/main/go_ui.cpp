@@ -424,13 +424,15 @@ DisplayValues UIManager::build_values(const BuildContext &ctx) const {
   // Provisioning-screen status surfaces here so the renderer can show
   // it on Screen::Provisioning. Home conveys network state purely via
   // the status-bar Wi-Fi icon (spec: no persistent Home status line).
-  v.provisioning.transport = static_cast<uint8_t>(_provisioning_transport);
+  v.provisioning.app_setup = provisioning_uses_app();
   v.provisioning.status = provisioning_status_text();
 
   // Captive-portal SSID/password for Provisioning instruction lines.
   // SSID is null when no serial was configured -> renderer placeholder.
-  v.provisioning.ap_ssid = (_ap_ssid_buf[0] != '\0') ? _ap_ssid_buf : nullptr;
-  v.provisioning.ap_password = _config.ap_password;
+  if (!v.provisioning.app_setup) {
+    v.provisioning.ap_ssid = (_ap_ssid_buf[0] != '\0') ? _ap_ssid_buf : nullptr;
+    v.provisioning.ap_password = _config.ap_password;
+  }
 
   // Only publish the QR pointer on the Provisioning screen to avoid
   // pinning stale state in frames built for other screens.
@@ -726,14 +728,12 @@ const char *UIManager::provisioning_status_text() const {
     return _provisioning_connected_text;
   }
 
-  const bool ble = (_provisioning_transport == ProvisioningTransport::BleOnly ||
-                    _provisioning_transport == ProvisioningTransport::BleAttached);
   switch (_provisioning_ui_state) {
   case ProvisioningUiState::WaitingForCredentials:
-    return ble ? "Waiting for app..." : "Waiting for setup...";
+    return provisioning_uses_app() ? "Waiting for app..." : "Waiting for setup...";
   case ProvisioningUiState::SwitchingTransport:
     // Active transport is the source; the text names the target.
-    return ble ? "Switching to Wi-Fi..." : "Switching to BLE...";
+    return provisioning_uses_app() ? "Switching to Wi-Fi..." : "Switching to BLE...";
   case ProvisioningUiState::Connecting:
     return "Connecting...";
   case ProvisioningUiState::ConnectFailed:
@@ -750,10 +750,8 @@ const char *UIManager::provisioning_status_text() const {
 }
 
 void UIManager::_encode_provisioning_qr() {
-  // BleOnly -> companion-app URL; WifiOnly -> WIFI: join descriptor.
   // On failure the QR stays zeroed and the renderer no-ops.
-  if ((_provisioning_transport == ProvisioningTransport::BleOnly ||
-       _provisioning_transport == ProvisioningTransport::BleAttached)) {
+  if (provisioning_uses_app()) {
     (void)AirgradientProvisioning::encode_go_to_app_qr(&_qr);
     return;
   }
@@ -767,6 +765,11 @@ void UIManager::_encode_provisioning_qr() {
 // ---------------------------------------------------------------------------
 
 bool UIManager::snackbar_active() const { return _snackbar_text[0] != '\0'; }
+
+bool UIManager::provisioning_uses_app() const {
+  return _provisioning_transport == ProvisioningTransport::BleOnly ||
+         _provisioning_transport == ProvisioningTransport::BleAttached;
+}
 
 // ---------------------------------------------------------------------------
 // Navigation helpers
@@ -2127,9 +2130,7 @@ void UIManager::populate_tag_list_rows(DisplayValues &v) const {
 void UIManager::populate_provisioning_rows(DisplayValues &v) const {
   // Two action rows.  Labels depend on the active transport — row 0 is
   // always the switch-transport button, row 1 is always cancel-setup.
-  const bool ble_active = (_provisioning_transport == ProvisioningTransport::BleOnly ||
-                           _provisioning_transport == ProvisioningTransport::BleAttached);
-  copy_row(v, 0, ble_active ? "Use portal" : "Use app", false);
+  copy_row(v, 0, provisioning_uses_app() ? "Use portal" : "Use app", false);
   copy_row(v, 1, "Cancel setup", false);
   v.list.row_count = 2;
   v.list.selected_row = _provisioning_row_index;
@@ -2142,10 +2143,7 @@ void UIManager::populate_provisioning_confirm_rows(DisplayValues &v) const {
   const char *question = "Confirm?";
   if (_provisioning_confirm_kind == 0) {
     // Switch transport — name the target transport, not the source.
-    question = ((_provisioning_transport == ProvisioningTransport::BleOnly ||
-                 _provisioning_transport == ProvisioningTransport::BleAttached))
-                   ? "Switch to Wi-Fi setup?"
-                   : "Switch to app setup?";
+    question = provisioning_uses_app() ? "Switch to Wi-Fi setup?" : "Switch to app setup?";
   } else {
     question = "Cancel setup?";
   }

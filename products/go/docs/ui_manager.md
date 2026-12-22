@@ -453,12 +453,16 @@ opens directly: `Info` (bring-up narration), `Provisioning` (transport
 status + actions), and `ProvisioningConfirm` (Yes / No overlay). The
 UIManager owns the per-session sub-state for these screens.
 
+`UIManager::provisioning_uses_app()` selects app setup for both standalone
+BLE (`BleOnly`) and an existing BLE service (`BleAttached`). The captive
+portal uses `WifiOnly`. This decision keeps the status, QR code, instructions,
+actions, and confirmation question in sync.
+
 ### ProvisioningUiState
 
-Drives the Provisioning page status line. `UIManager` maps each state
-to display text using the currently-active transport:
+The status line reflects the current state and setup method.
 
-| State | BleOnly Text | WifiOnly Text |
+| State | App Setup | Portal Setup |
 |---|---|---|
 | `Idle` | (no status line) | (no status line) |
 | `WaitingForCredentials` | `Waiting for app...` | `Waiting for setup...` |
@@ -492,22 +496,21 @@ before each overlay open.
 
 ### Provisioning Page Layout
 
-The Provisioning page renders:
+The page shows `Connect to Wi-Fi` above the QR code. The status appears
+between two horizontal separators below the instructions. The first action
+switches setup methods and the second always reads `Cancel setup`.
 
-- Title (`Connect to Wi-Fi`, two lines, `logisoso16`)
-- Transport-specific QR code with caption:
-  - BleOnly: companion-app URL — `Scan to get the app`
-  - WifiOnly: `WIFI:` join descriptor built from
-    `airgradient-<MAC>` SSID + `_config.ap_password` —
-    `Scan to auto-join`
-- Transport-specific instruction lines (`Use AirGradient app` / `to
-  continue` in BLE; `airgradient-<MAC>` SSID and the matching
-  `Password: <ap_password>` in Wi-Fi)
-- Status band between two horizontal separators with the
-  auto-wrapped status text
-- Helper text (`Setup without app?` / `Prefer the app?`)
-- Two action rows: row 0 is the switch-transport button
-  (`Use portal` / `Use app`), row 1 is `Cancel setup`
+| Element | App Setup | Portal Setup |
+|---|---|---|
+| QR code | Companion-app URL | `WIFI:` join descriptor for the setup network |
+| Caption | `Scan to get the app` | `Scan to auto-join` |
+| Instructions | `Use AirGradient app` / `to continue` | `airgradient-<serial>` / `Password: <ap_password>` |
+| Helper | `Setup without app?` | `Prefer the app?` |
+| First action | `Use portal` | `Use app` |
+
+`build_values()` passes the setup method to the renderer through
+[`ProvisioningContent::app_setup`](display_service.md#displayvalues).
+Only portal setup includes the SSID and password used to encode the Wi-Fi QR.
 
 The QR matrix lives in a single `AirgradientProvisioning::QrCode` member
 (`_qr`) shared by `Screen::Provisioning` and `Screen::GettingStarted`
@@ -516,18 +519,14 @@ The QR matrix lives in a single `AirgradientProvisioning::QrCode` member
 a borrowed pointer via `DisplayValues::qr` only while one of those screens
 is active.
 
-`Screen::ProvisioningConfirm` reuses the same canvas with a centered
-question line and two buttons. Question text is derived from
-`_provisioning_confirm_kind` and the active transport:
+`Screen::ProvisioningConfirm` shows a centered question with No and Yes
+buttons. The switch question names the destination.
 
-| Kind | Active Transport | Question |
+| Kind | Current Setup | Question |
 |---|---|---|
-| 0 (switch) | BleOnly | `Switch to Wi-Fi setup?` |
-| 0 (switch) | WifiOnly | `Switch to app setup?` |
+| 0 (switch) | App | `Switch to Wi-Fi setup?` |
+| 0 (switch) | Portal | `Switch to app setup?` |
 | 1 (cancel) | any | `Cancel setup?` |
-
-The switch question describes the action the user is about to take
-(switch to the _other_ transport), not the source.
 
 ### Snackbar Suppression on Session Screens
 
@@ -587,6 +586,8 @@ See [Home Charts](display_service.md#home-charts) for the visible layout.
 [`go_ui.tests.cpp`](../tests/go_ui.tests.cpp) covers navigation, settings
 round-trips, display preferences, unavailable frame inputs, board capabilities,
 provisioning questions and selection, snackbar timing, and chart selection.
+It checks the QR, setup method, credentials, status, and actions for both
+BLE modes and after switching to the portal.
 [`go_app.tests.cpp`](../tests/go_app.tests.cpp) covers boot-frame restoration and
 timer-wake charts. [Orchestrator tests](../tests/go_orchestrator.tests.cpp) cover
 action execution, settings rollback and synchronization before intermediate
