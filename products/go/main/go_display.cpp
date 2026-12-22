@@ -2130,7 +2130,7 @@ void DisplayService::_draw_provisioning(const ProvisioningContent &provisioning,
   } else {
     u8g2_SetFont(&_u8g2, u8g2_font_helvR08_tr);
     const char *ssid = (provisioning.ap_ssid != nullptr) ? provisioning.ap_ssid : "airgradient";
-    draw_centered_text(&_u8g2, SCREEN_W / 2, INSTRUCTION_L1_Y, ssid);
+    draw_centered_text(&_u8g2, SCREEN_W / 2 + 2, INSTRUCTION_L1_Y, ssid);
     u8g2_SetFont(&_u8g2, u8g2_font_helvB08_tf);
     char pwd_buf[40];
     const char *password =
