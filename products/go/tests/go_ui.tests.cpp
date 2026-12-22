@@ -28,6 +28,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <cstring>
 #include <string>
 #include <initializer_list>
 #include <limits>
@@ -2566,7 +2567,8 @@ TEST_CASE("UIManager: open_provisioning resets per-session state", "[UIManager][
 
   DisplayValues v = ui.build_values(make_default_ctx());
   CHECK(ui.current_screen() == Screen::Provisioning);
-  CHECK(v.provisioning.transport == static_cast<uint8_t>(ProvisioningTransport::WifiOnly));
+  CHECK(ui.provisioning_transport() == ProvisioningTransport::WifiOnly);
+  CHECK_FALSE(v.provisioning.app_setup);
   REQUIRE(v.provisioning.status != nullptr);
   CHECK(std::string(v.provisioning.status) == "Waiting for setup...");
   CHECK(v.list.selected_row == 0);
@@ -2580,18 +2582,37 @@ TEST_CASE("UIManager: open_provisioning resets per-session state", "[UIManager][
   CHECK(v.list.selected_row == 0); // No, even though the previous session selected Yes.
 }
 
-TEST_CASE("UIManager: provisioning rows are two action rows with transport-aware labels",
+TEST_CASE("UIManager: setup instructions and actions match the QR when switching to the portal",
           "[UIManager][provisioning]") {
   UIManager ui(DEFAULT_UI_CONFIG);
+  const auto transport =
+      GENERATE(ProvisioningTransport::BleOnly, ProvisioningTransport::BleAttached);
+  AirgradientProvisioning::QrCode expected{};
 
-  ui.open_provisioning(ProvisioningTransport::BleOnly);
+  ui.open_provisioning(transport);
   DisplayValues v = ui.build_values(make_default_ctx());
+  REQUIRE(v.qr != nullptr);
+  REQUIRE(AirgradientProvisioning::encode_go_to_app_qr(&expected));
+  CHECK(std::memcmp(v.qr->buffer, expected.buffer, sizeof(expected.buffer)) == 0);
+  CHECK(v.provisioning.app_setup);
+  CHECK(v.provisioning.ap_ssid == nullptr);
+  CHECK(v.provisioning.ap_password == nullptr);
+  CHECK(std::string(v.provisioning.status) == "Waiting for app...");
   REQUIRE(v.list.row_count == 2);
   CHECK(std::string(v.list.rows[0].text) == "Use portal");
   CHECK(std::string(v.list.rows[1].text) == "Cancel setup");
 
-  ui.open_provisioning(ProvisioningTransport::WifiOnly);
+  ui.set_provisioning_transport(ProvisioningTransport::WifiOnly);
   v = ui.build_values(make_default_ctx());
+  REQUIRE(v.qr != nullptr);
+  CHECK_FALSE(v.provisioning.app_setup);
+  REQUIRE(v.provisioning.ap_ssid != nullptr);
+  REQUIRE(v.provisioning.ap_password != nullptr);
+  REQUIRE(
+      AirgradientProvisioning::encode_wifi_qr(v.provisioning.ap_ssid, v.provisioning.ap_password,
+                                              AirgradientProvisioning::WifiAuth::Wpa, &expected));
+  CHECK(std::memcmp(v.qr->buffer, expected.buffer, sizeof(expected.buffer)) == 0);
+  CHECK(std::string(v.provisioning.status) == "Waiting for setup...");
   CHECK(std::string(v.list.rows[0].text) == "Use app");
   CHECK(std::string(v.list.rows[1].text) == "Cancel setup");
 }
@@ -2638,7 +2659,8 @@ TEST_CASE("UIManager: ProvisioningConfirm question is transport- and kind-aware"
           "[UIManager][provisioning][confirm]") {
   UIManager ui(DEFAULT_UI_CONFIG);
 
-  ui.open_provisioning(ProvisioningTransport::BleOnly);
+  ui.open_provisioning(
+      GENERATE(ProvisioningTransport::BleOnly, ProvisioningTransport::BleAttached));
   ui.open_provisioning_confirm(0); // switch transport
   DisplayValues v = ui.build_values(make_default_ctx());
   REQUIRE(v.list.row_count >= 1);

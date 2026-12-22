@@ -17,5 +17,8 @@ set(EXTRA_COMPONENT_DIRS
 )
 set(COMPONENTS main)
 
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/firmware_version.cmake")
+ag_resolve_firmware_version(oneopenair)
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(airgradient-oneopenair)
