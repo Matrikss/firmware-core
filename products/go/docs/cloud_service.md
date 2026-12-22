@@ -139,6 +139,13 @@ before the worker observes the disarmed state can preserve the old schedule.
 Each POST copies the latest measurement snapshot; there is no queued history or
 replay of measurements missed while offline.
 
+### Battery Percentage
+
+Cloud currently interprets Go's `volt` field as battery percentage (0–100%).
+`_do_post()` maps the percentage to `volt` only on the outgoing copy and omits
+the field if the percentage is unavailable or out of range. The cached snapshot
+retains the measured battery voltage in volts.
+
 ### RSSI Translation
 
 `WIFI_RSSI_INVALID` (0) is translated to `-127` before posting so the

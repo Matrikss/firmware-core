@@ -698,6 +698,11 @@ void CloudService::_do_post(uint32_t now_ms) {
   const uint32_t post_started_at = now_ms;
   MeasuresAGo snap = _snapshot_copy();
 
+  // Remove this workaround when Cloud stops interpreting Go's "volt" as a percentage.
+  snap.power.battery_voltage = snap.power.is_battery_percentage_valid()
+                                   ? snap.power.battery_percentage
+                                   : MeasuresInvalid::VOLT;
+
   const int raw_rssi = _wifi.rssi();
   const int rssi = (raw_rssi == WIFI_RSSI_INVALID) ? RSSI_UNAVAILABLE : raw_rssi;
   const uint32_t boot = retained_uptime::completed_minutes();

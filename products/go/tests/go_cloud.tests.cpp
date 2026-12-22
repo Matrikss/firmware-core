@@ -13,6 +13,7 @@
  */
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <trompeloeil.hpp>
 
 #include <cstdint>
@@ -1186,6 +1187,29 @@ TEST_CASE("First POST sees a default-constructed snapshot", "[CloudService][firs
   REQUIRE_FALSE(s.tvoc_nox.is_valid());
   REQUIRE_FALSE(s.power.is_valid());
   REQUIRE_FALSE(s.pressure.is_valid());
+}
+
+TEST_CASE("Go Cloud POST uses battery percentage for volt only on the outgoing copy",
+          "[CloudService][battery]") {
+  CloudFixture f;
+  MeasuresAGo measures{};
+  measures.power.battery_voltage = 3.82f;
+  measures.power.charging_voltage = 5.1f;
+  measures.power.battery_percentage =
+      GENERATE(0.0f, 73.0f, 100.0f, MeasuresInvalid::BATTERY_PERCENT, 101.0f);
+  f.cloud.update_measures_snapshot(measures);
+  f.cloud.arm(true);
+  A::run_once(f.cloud, 1000);
+
+  REQUIRE(cloud_spy::post_call_count == 1);
+  const auto &posted = cloud_spy::last_post_snapshot.power;
+  if (measures.power.is_battery_percentage_valid()) {
+    CHECK(posted.battery_voltage == measures.power.battery_percentage);
+  } else {
+    CHECK_FALSE(posted.is_battery_voltage_valid());
+  }
+  CHECK(posted.charging_voltage == measures.power.charging_voltage);
+  CHECK(A::snapshot_copy(f.cloud).power.battery_voltage == measures.power.battery_voltage);
 }
 
 TEST_CASE("Cloud POST samples uptime without a new measurement", "[CloudService][boot]") {
