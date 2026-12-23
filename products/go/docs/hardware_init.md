@@ -189,6 +189,9 @@ compiler configuration; callers must satisfy prerequisites regardless of it.
 | `new_accel_sensor()` | `AccelSensor *` | Buses | Probes LIS2DH12 on both boards; returns null on failure |
 
 `input_config()` supplies board-specific touch wiring and channel mapping.
+`new_touch_sensor()` uses that mapping to apply the board's
+[sensitivity and pad thresholds](input_service.md#board-configuration).
+
 `accel_interrupt_pin()` returns GPIO3 on V1 and `INVALID_PIN` on V2, keeping
 the accelerometer available for diagnostics without shake polling.
 

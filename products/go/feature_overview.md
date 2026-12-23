@@ -143,6 +143,9 @@ User navigation is handled through three touch areas and physical buttons.
 Common actions include opening the menu, changing settings, starting or stopping
 tracking, confirming actions, and locking or unlocking the interface.
 
+Hold Up or Down to scroll through menu items. If scrolling stops after a
+few seconds, release and press again to continue.
+
 **Pinned Chart** keeps a chosen measurement chart on Home, including while
 locked. It starts as PM2.5; None disables it. Unlocked Up/Down browsing shows
 each available metric with its value, units, Min/Max, and history without

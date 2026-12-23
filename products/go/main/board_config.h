@@ -117,7 +117,16 @@ inline constexpr gpio_num_t PIN_BUTTON_POWER = GPIO_NUM_5; // QON, active-low
 inline constexpr gpio_num_t PIN_CAP_INT = GPIO_NUM_1; // active-low
 inline constexpr int V2_EXPANDER_CAP_INT = 4;
 inline constexpr uint32_t V2_TOUCH_POLL_MS = 20;
-inline constexpr uint8_t TOUCH_DELTA_SENSE = 0; // 0-7, 0 = 128x max sensitivity
+
+struct TouchTuning {
+  uint8_t delta_sense; // 0–7, 0 = 128x, 1 = 64x, 2 = 32x, 3 = 16x, 4 = 8x
+  uint8_t threshold_select;
+  uint8_t threshold_up;
+  uint8_t threshold_down;
+};
+
+inline constexpr TouchTuning V1_TOUCH_TUNING{1, 64, 64, 64};
+inline constexpr TouchTuning V2_TOUCH_TUNING{4, 20, 28, 25};
 
 // ---------------------------------------------------------------------------
 // Accelerometer (LIS2DH12, I2C) — INT1 line

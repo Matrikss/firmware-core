@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "5dcbcf8",
+  "rev": "b77cc2e",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -447,6 +447,55 @@
       "references": [
         "products/go/docs/ui_manager.md",
         "products/go/docs/input_service.md"
+      ]
+    },
+    {
+      "id": "go.ui.touch-recovery",
+      "title": "Touch controls ignore hovering and respond after a long hold",
+      "objective": "Verify that hovering causes no navigation, a prolonged hold stops moving the highlight, and the next tap works.",
+      "category": "Display & Controls",
+      "sub_category": "Navigation",
+      "applicability": [
+        "V1",
+        "V2"
+      ],
+      "setup": [],
+      "steps": [
+        {
+          "action": "Stop tracking if active. Record Settings > Operations > Auto Lock, set it to Off and return Home.",
+          "expected_result": "The original Auto Lock setting is recorded and Home is unlocked."
+        },
+        {
+          "action": "Tap Menu and open Settings. Tap right (Down) once, then left (Up) once. Wait for each screen refresh to finish.",
+          "expected_result": "Settings opens with Operations highlighted. The highlight moves to Wi-Fi and then back to Operations."
+        },
+        {
+          "action": "Hold a fingertip just above Up, Menu and Down in turn for two seconds each. Keep a visible gap and lift away between controls.",
+          "expected_result": "Settings stays open with Operations highlighted throughout. No other screen opens."
+        },
+        {
+          "action": "Press and hold Down continuously for 10 seconds. Watch the highlight throughout the hold.",
+          "expected_result": "The highlight moves down repeatedly, then stops while Down is still held. It stays on one row for the final two seconds."
+        },
+        {
+          "action": "Release Down, wait one second, then tap Down once and observe the completed refresh.",
+          "expected_result": "The highlight stays in place on release and moves down exactly one row on the tap, wrapping from Clear Data to Exit if needed."
+        },
+        {
+          "action": "Press and hold Up continuously for 10 seconds. Watch the highlight throughout the hold.",
+          "expected_result": "The highlight moves up repeatedly, then stops while Up is still held. It stays on one row for the final two seconds."
+        },
+        {
+          "action": "Release Up, wait one second, then tap Up once and observe the completed refresh.",
+          "expected_result": "The highlight stays in place on release and moves up exactly one row on the tap, wrapping from Exit to Clear Data if needed."
+        }
+      ],
+      "cleanup": [
+        "Release any held control. Restore the recorded Auto Lock setting and return Home, including after interruption."
+      ],
+      "references": [
+        "products/go/docs/input_service.md",
+        "products/go/docs/ui_manager.md"
       ]
     },
     {
