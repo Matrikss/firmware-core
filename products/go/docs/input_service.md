@@ -10,13 +10,14 @@ channels and either native interrupts or expander polling.
 |---|---|
 | [go_input.h](../main/go_input.h) | `GoInputConfig`, `InputService`, gesture state |
 | [go_input.cpp](../main/go_input.cpp) | Interrupts, polling, gestures, health checks |
-| [go_hardware_board.cpp](../main/go_hardware_board.cpp) | Board-specific wiring and CAP1203 repeat configuration |
+| [board_config.h](../main/board_config.h) | Per-board sensitivity and pad thresholds |
+| [go_hardware_board.cpp](../main/go_hardware_board.cpp) | Channel mapping and CAP1203 configuration |
 
 ## Dependencies
 
 | Dependency | Source | Usage |
 |---|---|---|
-| `CapTouchSensor` | `airgradient-touch` | Read CAP1203 state, acknowledge interrupts, recalibrate |
+| `CapTouchSensor` | [airgradient-touch](../../../components/airgradient-touch/README.md) | Read pad and noise flags, acknowledge interrupts, reinitialize the controller |
 | `gpio::Hal` | `airgradient-gpio` | Native button interrupts and selected touch-INT backend |
 | `RTOS` | `airgradient-common` | Worker, queues, timing, stop handshake |
 | `go_events.h` | product | `InputPress` event and payload |
@@ -39,10 +40,16 @@ outlive the service.
 |---|---|---|
 | Touch INT | GPIO1, falling-edge interrupt | TCA6408A P4, polled every 20 ms |
 | `touch_gpio` | `nullptr` (native backend) | Borrowed expander HAL |
-| Enter channel | CH1 | CH3 |
-| Up channel | CH2 | CH1 |
-| Down channel | CH3 | CH2 |
+| `delta_sense` (gain) | `1` (64×) | `4` (8×) |
+| Select (`TouchEnter`) channel and threshold | CH1, 64 | CH3, 20 |
+| Up channel and threshold | CH2, 64 | CH1, 28 |
+| Down channel and threshold | CH3, 64 | CH2, 25 |
 | Physical buttons | Power GPIO5, Boot GPIO28 | Same as V1 |
+
+`V1_TOUCH_TUNING` and `V2_TOUCH_TUNING` specify one gain for all three pads
+and a detection threshold in delta counts for each pad. Thresholds follow
+the Select, Up, Down order. `new_touch_sensor()` maps them to physical
+channels using `input_config()`.
 
 `touch_poll_ms = 0` selects interrupts. A nonzero value caps the worker's
 queue wait and enables touch-INT level reads in task context. V2 requires
@@ -55,9 +62,9 @@ handler; physical buttons continue to use native interrupts on both boards.
 |---|---|---|
 | `debounce_ms` | `500` | Debounce directional touches and physical-button presses |
 | `long_press_ms` | `2000` | Physical-button long press |
-| `touch_long_press_ms` | `1000` | Enter long press |
-| `touch_double_tap_window_ms` | `100` | Enter double-tap window |
-| `touch_watchdog_ms` | `5000` | Touch-INT health check interval |
+| `touch_long_press_ms` | `1000` | Select long press |
+| `touch_double_tap_window_ms` | `100` | Select double-tap window |
+| `touch_watchdog_ms` | `5000` | INT health checks and release checks after retry exhaustion |
 | `suppress_button_wake` | `false` | Discard the wake press of the Power button |
 
 See [GoInputConfig](../main/go_input.h) for pin, channel, and worker settings.
@@ -66,22 +73,53 @@ See [GoInputConfig](../main/go_input.h) for pin, channel, and worker settings.
 
 ### Touch Processing
 
-V1's interrupt handler queues a notification; V2 processes touch when a polled
-INT level is LOW. Both paths read CAP1203 state, acknowledge the interrupt,
-mask noisy channels, and classify gestures in task context. No I2C runs in an
-ISR. CAP1203 repeat is enabled only for the board's Up and Down channels.
+V1's interrupt handler queues a notification. V2 processes touch when the
+polled INT level is LOW. On both boards the worker reads the latched state
+and acknowledges the interrupt in task context. It discards samples from
+noisy channels, so a noisy Select sample still allows a clean Up or Down
+event. The worker skips manual recalibration on noise to avoid recalibrating
+a pad under a finger.
 
-Up and Down emit debounced `ShortPress` events. Enter emits `ShortPress`,
-`LongPress`, or `DoublePress`, independently of directional debounce:
+Only Up and Down have hardware repeat enabled. They emit debounced
+`ShortPress` events. Select uses separate gesture timers.
 
-- A single tap waits for the double-tap window before emitting `ShortPress`.
-- A second tap within that window emits `DoublePress`.
-- A held touch emits `LongPress` at the threshold; release emits no extra event.
+### Select Gestures
 
-When Enter is involved, a second read after interrupt acknowledgement obtains
-the settled state: the first read can still contain the latched press after
-release. Timer checks recover missed releases and resolve pending gestures.
-The queue timeout accounts for gestures, button holds, polling, and health checks.
+The latched state can still show a press after the finger lifts. When Select
+is involved, the worker checks the settled state after acknowledgement.
+Only a clean press starts the hold timer.
+
+- The worker buffers a tap on release. If no second press starts within
+  100 ms, it emits `ShortPress`.
+- A second press starting within that window qualifies for `DoublePress`
+  on release. Holding the second press can still produce a long press.
+- At one second the worker checks whether Select is still pressed. A clean
+  hold emits one `LongPress` and consumes any buffered tap. Release is silent.
+  A clean release on the first check recovers a missed release interrupt
+  using the usual single- or double-tap rules.
+
+### Uncertain Select Readings
+
+A failed I2C read, failed acknowledgement, or noise on Select leaves its
+state unknown. The worker never substitutes a latched press for a failed
+settled read. If acknowledgement failed, it must succeed before the worker
+can use a fresh reading.
+
+If a gesture is active or a latched press needs confirmation, the worker
+schedules up to three retries 70 ms apart. The queue wait tracks the next
+retry even when the hold deadline has passed. A clean interrupt can resolve
+the state sooner. The 20 ms V2 polling cycle does not consume retries early.
+
+| Result | Action |
+|---|---|
+| Clean reading before the hold deadline | Continue the gesture or process the release normally |
+| Still pressed at or after the deadline | Emit `LongPress` once |
+| Released after uncertainty spans the deadline | Discard the gesture and any buffered tap because the release time is unknown |
+| All three retries fail | Discard the gesture and any buffered tap, then wait for a clean release |
+
+After a long press or cancellation, only a clean release allows a new
+gesture. If the release interrupt is lost after retry exhaustion, the worker
+checks again at the watchdog interval.
 
 ### Physical Buttons
 
@@ -93,10 +131,15 @@ Power GPIO5 also connects to charger `/QON`; see
 
 ### Touch Recovery
 
-Every five seconds, the worker checks INT through the selected GPIO backend.
-If LOW, it clears the CAP1203 latch and checks again; if still LOW, it
-reinitializes the controller. V2's check uses I2C through the expander.
-Noisy channels are excluded from events and recalibrated when supported.
+Both boards enable [maximum-duration recalibration](../../../components/airgradient-touch/README.md#cap1203-maximum-duration-recalibration).
+The CAP1203 recalibrates a continuously active pad after about 5.6 seconds.
+This limits repeats from a stuck touch. Holding Up or Down can therefore
+stop scrolling until the user lifts their finger and presses again.
+
+Separately, the worker checks INT every five seconds through the selected
+GPIO backend. If INT is LOW, it clears the CAP1203 latch and checks again.
+If INT stays LOW, it reinitializes the controller. V2 reads INT through
+the I2C expander.
 
 ### Sleep and Wake
 
@@ -111,14 +154,18 @@ later press. Touch events are never suppressed by this flag.
 
 ## Edge Cases / Errors
 
-- A failed initial CAP1203 read is acknowledged and discarded without an event.
+- If the initial CAP1203 read fails, the worker still attempts to clear INT.
+  It emits no event from that sample and retries an active Select gesture.
 - A failed expander level read does not count as an asserted touch interrupt.
 - Event posting is nonblocking; a full queue drops the event.
 - `pause()` suppresses event delivery while the worker continues processing.
 
 ## Verification
 
-[Host tests](../tests/go_input.tests.cpp) cover gesture timing, board mappings,
-polling, wake suppression, and touch recovery with mocked hardware. See the
-[host-test workflow](../../../tests/README.md). Physical touch sensitivity,
-interrupt wiring, and expander timing require device verification.
+[Host tests](../tests/go_input.tests.cpp) cover both channel mappings, gesture
+timing, polling, wake suppression, and touch recovery with mocked hardware.
+They exercise noisy and failed reads around the hold deadline, cancellation
+during a second tap, and missed releases after retry exhaustion. See the
+[host-test workflow](../../../tests/README.md). Physical sensitivity,
+prolonged-contact recalibration, interrupt wiring, and expander timing
+require device verification.

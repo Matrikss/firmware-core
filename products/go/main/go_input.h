@@ -99,12 +99,15 @@ private:
   // a quick second tap within the double-tap window emits a double-press.  Enter
   // has its repeat rate disabled at the chip, so it produces only press/release
   // edges; gesture resolution is timer-driven via check_pending_touch_gesture().
-  bool _enter_down = false;           // between a press-down and its release edge
-  uint64_t _enter_press_start_ms = 0; // press-down timestamp
-  bool _enter_long_fired = false;     // LongPress already emitted for current hold
-  bool _enter_tap_pending = false;    // one short tap buffered, awaiting a second
-  uint64_t _enter_first_tap_ms = 0;   // first-tap release timestamp
-  bool _enter_second_tap = false;     // second press-down qualified within window
+  enum class EnterSample : uint8_t { Released, Pressed, Unknown };
+  enum class EnterPhase : uint8_t { Idle, Held, AwaitRelease };
+  EnterPhase _enter_phase = EnterPhase::Idle;
+  uint64_t _enter_long_deadline_ms = 0;
+  uint64_t _enter_retry_at_ms = 0;
+  uint8_t _enter_retries = 0;
+  bool _touch_ack_pending = false;
+  // Nonzero while waiting for the second press or its matching release.
+  uint64_t _enter_tap_deadline_ms = 0;
 
   // Touch watchdog: timestamp of the last periodic health check.
   uint64_t _last_touch_check_ms = 0;
@@ -132,12 +135,7 @@ protected:
   /// ShortPress events for valid (non-noisy) directional channels.
   void process_touch_interrupt();
 
-  /// Advance the TouchEnter gesture FSM for one read.  enter_now is the
-  /// current debounced Enter touch state; now_ms is the read timestamp.
-  void update_enter_gesture(bool enter_now, uint64_t now_ms);
-
-  /// Resolve pending Enter gestures: fire LongPress at the threshold (confirmed
-  /// via peek()), or a single ShortPress once the double-tap window expires.
+  /// Confirm holds, retry uncertain reads, and resolve buffered single taps.
   void check_pending_touch_gesture();
 
   /// Debounce a physical button event and start a long-press timer.
@@ -168,6 +166,9 @@ private:
 
   static void task_entry(void *arg);
   void run();
+
+  EnterSample read_enter_state();
+  void update_enter_gesture(EnterSample sample, uint64_t now_ms);
 
   /// Map a button index (0=Power, 1=Boot) to its GPIO pin number.
   int pin_for_button_index(int idx) const;

@@ -54,6 +54,9 @@ public:
 
     // I2C transaction timeout.
     int timeout_ms = 1000;
+
+    // Recalibrate a pad held beyond MAX_DUR (5.6 s at power-on).
+    bool max_duration_recalibration = false;
   };
 
   static constexpr uint8_t PRODUCT_ID = 0x6D;
@@ -100,6 +103,8 @@ private:
   static constexpr uint8_t REG_SENSOR_INPUT_STATUS = 0x03;
   static constexpr uint8_t REG_NOISE_FLAG_STATUS = 0x0A;
   static constexpr uint8_t REG_SENSITIVITY_CONTROL = 0x1F;
+  static constexpr uint8_t REG_CONFIGURATION = 0x20;
+  static constexpr uint8_t MAX_DUR_EN = 1u << 3;
   static constexpr uint8_t REG_SENSOR_INPUT_ENABLE = 0x21;
   static constexpr uint8_t REG_CALIBRATION_ACTIVATE = 0x26;
   static constexpr uint8_t REG_INTERRUPT_ENABLE = 0x27;
