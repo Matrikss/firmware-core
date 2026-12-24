@@ -192,7 +192,7 @@ uses the stack defaults.
 
 ### Sleep-Cycle Broadcast Lifecycle
 
-`GoApp::execute_fast_path()` encodes raw measurements and the latest battery
+[`GoFastPath::refresh()`](../main/go_fast_path.cpp) encodes raw measurements and the latest battery
 percentage in the 9-byte v1 payload. It advertises the broadcast service UUID
 list and manufacturer data at a **50 ms** interval during synchronous display
 refresh, with no additional wait. The display's 10 ms BUSY-poll delays allow
@@ -200,8 +200,10 @@ NimBLE to run. BLE stops and deinitializes before the final sleep decision,
 which includes BLE setup and teardown time.
 
 Broadcasting is skipped when deep sleep is not expected, promotion is already
-required, a button press is latched, or a shutdown request is pending. Setup
-failures release BLE and allow display and sleep handling to continue. These
+required, a button press is latched, or a shutdown request is pending.
+If Power arrives during a locked refresh, Go finishes the refresh and releases
+BLE before [opening unlocked Home](hardware_init.md#promotion-handoff).
+Setup failures release BLE and allow display and sleep handling to continue. These
 public advertisements require no bond and contain no GPS data. See the
 [client guide](../go_ble_client.md#sleep-cycle-measurement-broadcasts) for the payload
 format, deduplication guidance, and listener command.

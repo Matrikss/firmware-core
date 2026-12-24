@@ -186,6 +186,9 @@ it is being carried.
 
 - A short press on the power button locks or unlocks the interface, except
   during startup and setup screens.
+- Press Power once to unlock Go during a scheduled measurement, even while
+  sensors warm up. If a reading or screen refresh is already in progress,
+  it can finish before the unlocked Home screen appears.
 - Touch navigation is ignored while locked.
 - A long press powers the device off on battery or enters charging-only
   operation with USB attached.

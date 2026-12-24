@@ -17,7 +17,7 @@ measurement transports retain raw sensor values.
 | [`serial_command.cpp`](../main/serial_command/serial_command.cpp) | Manufacturing USB command parser and typed correction requests |
 | [`go_settings.cpp`](../main/go_settings.cpp) | Grouped correction persistence, boot-time loading, and runtime correction policy |
 | [`go_orchestrator.cpp`](../main/go_orchestrator.cpp) | Persist-before-activate updates and raw/corrected consumer routing |
-| [`go_app.cpp`](../main/go_app.cpp) | Timer-wake fast-path correction |
+| [`go_fast_path.cpp`](../main/go_fast_path.cpp) | Timer-wake fast-path correction |
 
 ## Dependencies
 
@@ -215,9 +215,10 @@ Go corrections to a copy for the e-paper frame. Temperature and humidity bypass 
 least five minutes under the sleep policy, including chart history. PM2.5 keeps
 its configured correction.
 
-If the fast path promotes to interactive operation, its boot handoff carries
-the raw measurement. The orchestrator derives a fresh corrected view from that
-raw value. A separate RTC display snapshot contains corrected presentation
+If the fast path promotes after completing a measurement, its boot handoff
+carries the raw sample. The orchestrator derives a fresh corrected view from
+that value. An [earlier unlock](hardware_init.md#promotion-handoff) starts a
+new measurement. A separate RTC display snapshot contains corrected presentation
 state and can seed the display after wake, but it never seeds the authoritative
 raw snapshot. See [`go_app.tests.cpp`](../tests/go_app.tests.cpp) for fast-path
 presentation coverage and [`go_orchestrator.tests.cpp`](../tests/go_orchestrator.tests.cpp)

@@ -15,7 +15,8 @@ Boot path logic lives in `GoApp`. Pin assignments are in `board_config.h`.
 | [`main/go_hardware_board.h`](../main/go_hardware_board.h) | `GoHardwareBoard` class declaration |
 | [`main/go_hardware_board.cpp`](../main/go_hardware_board.cpp) | Real ESP-IDF init calls, driver creation, bus management |
 | [`main/go_app.h`](../main/go_app.h) | `GoApp` class, `select_boot_path()`, pure utility functions |
-| [`main/go_app.cpp`](../main/go_app.cpp) | Boot path logic, `execute_fast_path()`, service wiring |
+| [`main/go_app.cpp`](../main/go_app.cpp) | Boot routing, Power interrupt lifetime, service wiring, and sleep entry |
+| [`main/go_fast_path.h`](../main/go_fast_path.h) / [`go_fast_path.cpp`](../main/go_fast_path.cpp) | Timer-wake state machine, cleanup, and result |
 | [`main/board_config.h`](../main/board_config.h) | Pin assignments and peripheral constants |
 | [`main/go_types.h`](../main/go_types.h) | `BootHandoff`, `RtcAppState`, `WakeCause`, `LockState` |
 
@@ -30,6 +31,7 @@ flowchart TD
     Orch["Orchestrator<br/>event loop, tested separately"]
 
     Main --> GoApp
+    GoApp --> GoFastPath["GoFastPath<br/>locked timer wake"] --> GoBoard
     GoApp --> GoBoard
     GoBoard --> HwBoard
     GoApp --> Orch
@@ -38,7 +40,8 @@ flowchart TD
 | Layer | Responsibility | Host-Testable? |
 |---|---|---|
 | **main.cpp** | Construct board, construct app, call `run()` | No |
-| **GoApp** | Boot path selection, fast-path logic, service construction, orchestrator launch | **Yes** |
+| **GoApp** | Boot path selection, service construction, orchestrator launch, sleep and shutdown | **Yes** |
+| **GoFastPath** | Run one measurement cycle and return Sleep, Promote, or Shutdown | **Yes** |
 | **GoBoard** | Abstract interface for hardware object creation | N/A (interface) |
 | **GoHardwareBoard** | All ESP-IDF init, driver creation, bus management | No |
 
@@ -164,6 +167,7 @@ process lifetime (never freed — the app never returns).
 | `load_settings()` | Loads GoSettings from NVS | NVS (via config_store) |
 | `bms()` | Returns the initialized `BmsDevice`, or `nullptr` after failed initialization | BMS init attempted |
 | `sensors(warm)` | All sensor drivers + SensorManager | Buses, BMS attempted, PowerService constructed |
+| `gps_driver()` | Board-owned `GpsDriver` and UART shared by boot probes and interactive GPS | — |
 | `storage()` | PayloadCache + NAND + StorageService | SPI; buses on V2 |
 | `display()` | DisplayService | SPI; buses on V2 |
 | `led_service()` | LedService with LP5036 driver | Buses |
@@ -184,7 +188,6 @@ compiler configuration; callers must satisfy prerequisites regardless of it.
 
 | Factory | Returns | Prerequisites | Notes |
 |---|---|---|---|
-| `new_gps_driver()` | `GpsDriver *` | — | Allocates serial + driver (process lifetime) |
 | `new_touch_sensor()` | `CapTouchSensor *` | Buses | Allocates + calls `init()`, logs failure |
 | `new_accel_sensor()` | `AccelSensor *` | Buses | Probes LIS2DH12 on both boards; returns null on failure |
 
@@ -251,7 +254,7 @@ has completed and which lock state to apply.
 | `wifi_ssid` | `char[33]` | Empty | Selected saved SSID, not a completed connection |
 | `measurement_started_ms` | `uint32_t` | `0` | Baseline for the measurement completed before promotion |
 | `measurement_completed` | `bool` | `false` | A measurement was completed during boot |
-| `suppress_wake_press` | `bool` | `false` | Suppress first ButtonPower short-press |
+| `suppress_wake_press` | `bool` | `false` | Enable one-shot [Power press suppression](input_service.md#sleep-and-wake) |
 | `initial_lock_state` | `LockState` | `Locked` | Initial lock state for orchestrator |
 | `display_snapshot` | `const RtcDisplaySnapshot *` | `nullptr` | Stale display values for seeding |
 | `fast_path_measures` | `const MeasuresAGo *` | `nullptr` | Fresh measurement from fast path |
@@ -263,10 +266,11 @@ Non-timer interactive boots set `BootHandoff::initial_lock_state` to
 charging screen. Timer boots preserve the supplied handoff. A background
 promotion starts locked, and a Power press during the fast path promotes
 unlocked.
-Except during a silent tracking restart, if the fast path has not painted a
-frame, it starts a deferred snapshot or `Getting Ready` splash refresh before completing core initialization.
-V2 initializes I2C and the expander before painting; V1 can initialize I2C while
-the display refreshes. Initialization is idempotent:
+
+On a timer unlock, the first frame shows [unlocked Home](#promotion-handoff).
+Ordinary power-on shows `Getting Ready`. A silent tracking restart keeps the
+existing image. V2 initializes I2C and the expander before painting. V1 can
+initialize I2C while the display refreshes. Board initialization is idempotent.
 
 | # | What | GoBoard Call |
 |---|---|---|
@@ -276,13 +280,13 @@ the display refreshes. Initialization is idempotent:
 | 4 | Settings | `_board.load_settings()` |
 | 5 | LED service | `_board.led_service()` → `init()` + `start()` + boot animation on `PowerOn` unless tracking restart |
 | 6 | Sensors | `_board.sensors()` |
-| 7 | GPS + touch | `_board.new_gps_driver()`, `_board.new_touch_sensor()` |
+| 7 | Touch and input | Create the touch sensor, event queue, and `InputService`. On a timer unlock, start input here so events can queue during the display refresh. |
 | 8 | Storage | `_board.display().flush()` → `_board.storage()`; waits for the early display refresh before NAND uses SPI |
-| 9 | Event queue, BLE, Wi-Fi | `BleService` borrows `_board.ble_server()`; `WifiService` borrows `_board.wifi_manager()`, `_board.ble_server()`, `_board.http_server()` |
-| 10 | Producer services | SensorProducer, GpsService, InputService |
+| 9 | BLE and Wi-Fi | `BleService` and `WifiService` borrow the board's BLE server. Wi-Fi also uses the Wi-Fi manager and HTTP server. |
+| 10 | Producer services | Construct `SensorProducer`, `GpsService` with `_board.gps_driver()`, and `AccelService` |
 | 11 | Power | Reuses the `PowerService` constructed before sensor initialization |
 | 12 | UIManager, OTA, Cloud | Construct `OtaService` before `CloudService`, which borrows `_board.ag_client()`, `WifiService`, and `OtaService` |
-| 13 | Start tasks + Orchestrator | `orchestrator->init()` + `run()` |
+| 13 | Start tasks and orchestrator | Start remaining producers, including input if still stopped, then call `orchestrator->init()` and `run()` |
 
 On an onboarded `PowerOn` boot with Buzzer enabled or back LED brightness above
 Off, startup delays 500 ms after queuing the boot melody and LED animation,
@@ -291,53 +295,86 @@ and the LED chase time to progress before radio initialization; the final white
 hold can overlap startup. With both outputs disabled, there is no delay. Silent
 tracking restarts skip the boot feedback and its delay.
 
-## Fast-Path Boot (GoApp::execute_fast_path)
+## Fast-Path Boot
 
-Timer wake while locked. Minimal initialization — no event loop, no producer
-tasks, no input handling. Returns a `FastPathResult` for testability.
+On a locked timer wake, `GoApp::run_fast_path()` arms the Power interrupt,
+stops the watchdog ULP, and initializes the core and battery devices.
+[`GoFastPath::run()`](../main/go_fast_path.cpp) then runs on the main task
+without an orchestrator, event queue, or GPS worker.
 
-| Step | Behavior |
-|---|---|
-| Initialize | Initialize core, battery devices, and sensors; release GPIO holds and enable PM. BMS gets two attempts before continuing degraded. |
-| Wi-Fi scan | If enabled with saved credentials, start an asynchronous recovery scan before GPS and warmup. See [scan timing](power_management.md#fast-path-timer-wake). |
-| GPS | After onboarding, preserve an unexpired receiver sleep deadline or probe at 9600 baud and request Idle-interval sleep. This overlaps PM warmup. See [GPS sleep policy](gps_service.md#sleep-policy). |
-| Gas | Start SGP41 conditioning, use timer-only light sleep, discard the first raw sample, wait 500 ms, retain the second, then turn the heater off. |
-| Measure | Wait out any remaining cold PM warmup, then read PM and other sensors once. No PM discard reads run during fast-path warmup. |
-| Store and display | Sleep PM early if a long sleep is expected; cache measurements, poll battery, append/close the measurement log when enabled, and paint the dashboard. No route points are written. |
-| BLE during display | If deep sleep is expected with no saved network found, latched button, or shutdown request, broadcast raw measurements during refresh, then stop and deinitialize BLE. See [broadcast lifecycle](ble_service.md#sleep-cycle-broadcast-lifecycle). |
-| Decide | If sleep is planned and the early GPS request failed, retry it. Recalculate remaining sleep afterward, then check the latched button and return Sleep or Promote. Thermal Shutdown returns before this step. |
+```mermaid
+flowchart TD
+    Warmup["Prepare sensors, probe GPS, and sample gas"]
+    Warmup -->|Power| Early["Clean up and unlock with saved values or dashes"]
+    Early --> New["Request a fresh reading"]
+    Warmup -->|Ready| Measure["Read PM and other sensors once"]
+    Measure --> Store["Cache sample and poll battery"]
+    Store --> Safety{"Temperature shutdown?"}
+    Safety -->|Yes| Shutdown["Paint warning and shut down"]
+    Safety -->|No| Press{"Power latched?"}
+    Press -->|Yes| Unlock["Unlock with completed reading"]
+    Press -->|No| Refresh["Refresh locked Home"]
+    Refresh --> Decide{"Final checks"}
+    Decide -->|Power| Unlock
+    Decide -->|Saved network or too little time| Locked["Promote locked"]
+    Decide -->|Sleep eligible| Sleep["Return to deep sleep"]
+```
 
-GoApp owns acquisition timing. The gas window is 10 s, with wake scheduled
-100 ms before its end; it normally covers the cold PM warmup too. Warm PM
-skips only the PM wait, not gas conditioning. Any remaining PM wait below
-1 s uses an RTOS delay; longer waits use timer-only light sleep. Light-sleep
-failure falls back to a delay without promoting to interactive mode.
+The [Wi-Fi scan](power_management.md#fast-path-timer-wake) runs asynchronously.
+PM warms during the [GPS probe](gps_service.md#fast-path-sleep-probing) and
+gas conditioning. The gas heater runs even on a warm PM wake. Go schedules
+the first raw read 100 ms before the 10 s conditioning window ends, discards
+it, then waits 500 ms for the second read. Any remaining PM wait below 1 s
+runs awake. Longer waits use light sleep. PM needs no discard reads.
 
-The caller (`run_fast_path`) manages the button ISR and saves PM warm state,
-the current measurement-log sequence, and the GPS wake deadline. Before deep
-sleep it stops the display and starts the watchdog ULP. Timer wakes leave
-CAP1203 active and untouched. Before
-interactive promotion, missing BMS initialization is retried; failure restarts
-the device. See [GPS sleep probing](gps_service.md#fast-path-sleep-probing).
+When a long sleep is likely, Go can put PM to sleep before storage. An
+eligible [BLE broadcast](ble_service.md#sleep-cycle-broadcast-lifecycle)
+overlaps the locked display refresh. The final sleep decision accounts for
+time spent refreshing the display and retrying GPS sleep if still due.
 
 ### Button Detection During Fast Path
 
-GoBoard's `install_button_isr()` / `remove_button_isr()` manage a
-falling-edge ISR that latches presses while the CPU is awake. Gas and PM
-light sleep use timer wake only. Acquisition, storage, and display finish
-before the final promotion check, including any final GPS sleep retry needed
-when deep sleep is still planned.
-The ISR is removed before `InputService` construction.
+The board configures Power as a digital input with a pull-up and a falling-edge
+ISR. `GoApp` also reads the pin immediately so a button already held low counts.
+The ISR sets a flag that stays set after release. `GoFastPath` checks it between
+phases and during waits, so a press can skip directly to cleanup.
+
+| When Power Is Pressed | What Happens |
+|---|---|
+| Gas or PM light sleep | Both the timer and Power (EXT1) can wake the CPU. An EXT1 wake counts even if the user releases Power before the CPU resumes. A still-low pin also counts. |
+| Wi-Fi wait, GPS probe, or short sensor delay | The wait checks the flag at 20 ms intervals and exits early. |
+| Before the PM and other sensor read starts | Skip the remaining acquisition. No partial sample enters the cache, log, or BLE broadcast. |
+| During the synchronous read | Finish the read, cache and back up the sample, then poll the battery. A temperature shutdown takes priority over unlocking. |
+| During storage, display refresh, or the final GPS probe | Keep the completed sample. Skip any pending log append, broadcast, locked frame, and GPS retry. |
+
+The 20 ms polling interval does not bound unlock time. Blocking calls can
+finish first, including an e-paper refresh already underway. If light-sleep
+entry fails, the fallback delay runs for the requested duration.
+
+Before returning, the fast path stops any active scan and removes its callback,
+closes the GPS UART after probing, and stops the gas heater if conditioning
+started, retrying heater shutdown once on failure. It closes any measurement
+log it opened and tears down any broadcast. `GoApp` removes the ISR and checks
+the flag once more for a press that arrived as the state machine finished.
 
 ### Promotion Handoff
 
-On button press: unlocked, suppress wake press, display snapshot from RTC
-(stale values + "Unlocked" snackbar), fresh measures if available.
+| Reason | Home Screen on Handoff | Measurement Schedule |
+|---|---|---|
+| Power before the read | Unlocked Home with the RTC snapshot, or dashes if unavailable | Start a normal interactive measurement |
+| Power during or after the read | Unlocked Home with the completed reading | Keep the original measurement start time |
+| Saved network or too little time for sleep | Locked Home with the completed reading | Keep the original measurement start time |
 
-On sleep too short: locked, display painted with locked dashboard,
-measurement completed. On a saved network found: include `NetworkFound` and its
-SSID so the orchestrator can connect without repeating the recovery scan.
-All completed-measurement handoffs preserve the acquisition baseline.
+Both Power cases show `Unlocked` and enable [wake press suppression](input_service.md#sleep-and-wake).
+If a locked frame already initialized the display worker, the unlocked frame
+uses that worker. A selected SSID survives either kind of promotion.
+The [orchestrator](orchestrator.md#measurement-completed) reuses a completed
+sample without requesting a duplicate.
+
+`GoApp` saves PM warm state, the measurement-log sequence, and the GPS wake
+deadline before sleep or promotion. Promotion retries missing BMS initialization
+and restarts if it still fails. Before deep sleep, Go stops the display and
+starts the watchdog ULP. The fast path leaves CAP1203 untouched.
 
 ## Button-Wake Path (GoApp::run_button_wake_path)
 
@@ -515,17 +552,15 @@ Host-testable free functions co-located with GoApp:
 | Function | Purpose |
 |---|---|
 | `select_boot_path()` | Determine ChargingOnly / FastPath / ButtonWake / Interactive |
-| `is_gps_active_at_boot()` | Saved GPS preference with Idle boot state → bool |
-| `measures_to_ago()` | Convert shared `Measures` → product `MeasuresAGo` |
-| `build_fast_path_display()` | Build `DisplayValues` for locked dashboard |
 | `build_wake_values()` | Build `DisplayValues` from RTC snapshot |
+| `build_boot_splash_values()` | Build the startup information screen |
 
 ## Verification
 
 [`go_app.tests.cpp`](../tests/go_app.tests.cpp) covers boot routing, initialization
-ordering through a fake board, fast-path acquisition, promotion, board
-capabilities, and display handoff. Shared driver tests cover individual
-peripheral protocols; see the component READMEs linked from
+ordering through a fake board, interrupted warmup and GPS probes, scan timing,
+cleanup, thermal shutdown, and display handoff after a completed read.
+For individual peripheral protocols, see the component READMEs linked from
 [`components/README.md`](../../../components/README.md) and the
 [host-test workflow](../../../tests/README.md).
 The concrete `GoHardwareBoard` uses ESP-IDF and is not exercised by fake-board

@@ -114,10 +114,10 @@ On interactive power-on, `init()` starts the inactivity timer and silently
 applies the unlocked state. BLE can advertise while sensors warm up.
 The boot splash and silent tracking restart both skip the “Unlocked” snackbar.
 
-On a button wake, the early frame already shows “Unlocked”, so `init()`
-arms its snackbar timer. A Power press during a timer measurement also
-arrives unlocked. If its frame still needs painting, `unlock()` submits it.
-An unattended timer handoff starts locked.
+On a button wake or [timer unlock](hardware_init.md#promotion-handoff), the
+early frame already shows “Unlocked”, so `init()` arms its snackbar timer.
+If the frame still needs painting, `unlock()` submits it. An unattended timer
+handoff starts locked.
 
 **Cold-boot splash:**
 
@@ -163,6 +163,10 @@ correction update is persisted before activation and immediately recomputes
 the current corrected snapshot without rewriting raw storage.
 
 ### Measurement Completed
+
+When Power interrupts warmup, the wake cause stays `Timer` and
+`handoff.measurement_completed` stays false. The orchestrator starts the
+normal measurement schedule even if Home shows a retained display snapshot.
 
 When `handoff.measurement_completed == true`, the orchestrator sets
 `_first_measurement_done = true` and skips the initial measurement request.
@@ -723,11 +727,12 @@ Closing retains the selected sequence; finishing clears it. Neither deletes
 the file. File creation, rotation, resume recovery, and automatic deletion belong
 to [StorageService](storage_service.md#measurement-log-lifecycle).
 
-The timer-wake fast path in `GoApp` bypasses this event loop. It resumes the
-retained log, appends its acquired sample with freshly polled battery state,
-and closes before returning. `run_fast_path()` retains the resulting sequence,
-including rotation, before sleep or promotion. The existing measurement handoff
-avoids writing that sample a second time during interactive initialization.
+`GoFastPath` handles enabled logging directly. It resumes the retained log,
+appends the raw sample with freshly polled battery state, and closes the log.
+Power can skip an append even after the sample reaches the chart cache.
+Any opened log still closes. `GoApp` retains the current sequence across sleep
+or promotion. Interactive initialization never appends the handed-off sample
+again, even if the fast path skipped logging it.
 
 Append and sync failures are logged without a snackbar. They do not roll back
 the saved preference, prevent tracking start, or block sleep/shutdown. Buffered

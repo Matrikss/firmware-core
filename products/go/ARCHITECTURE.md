@@ -117,7 +117,7 @@ flowchart TD
     Select --> Charge{"Charging-only eligible or requested?"}
     Charge -->|Yes| Charging["Static charging display and light-sleep polling"]
     Charge -->|No| Fast{"Eligible locked timer wake?"}
-    Fast -->|Yes| Measure["Fast path: acquire, cache, paint, broadcast if eligible"]
+    Fast -->|Yes| Measure["GoFastPath runs the interruptible measurement cycle"]
     Fast -->|No| Button{"Button wake?"}
     Button -->|Yes| Early["Early unlocked paint and button-wake composition"]
     Button -->|No| Interactive["Interactive composition"]
@@ -125,13 +125,17 @@ flowchart TD
     Interactive --> Loop
     Measure --> Result{"Fast-path result"}
     Result -->|Sleep| Sleep["Save RTC state and deep-sleep"]
-    Result -->|Promote| Interactive
+    Result -->|Power pressed| Unlocked["Show unlocked Home"] --> Interactive
+    Result -->|Saved network or too little sleep time| Interactive
     Result -->|Thermal shutdown| Off["Protective shutdown"]
 ```
 
-The fast path avoids the full orchestrator and producer tasks. It returns a
-`BootHandoff` when interactive operation is needed so already acquired data
-and painted frames can be reused. It never appends tracking routes.
+`GoFastPath` runs on the main task before the orchestrator and producer tasks
+start. On a [Power press during a timer wake](docs/hardware_init.md#button-detection-during-fast-path),
+Go reuses a completed sample or schedules a fresh reading after unlocking.
+Background promotion keeps the controls locked. The fast path never appends
+tracking routes.
+
 Button wake paints retained display values early, then initializes services
 while the display worker refreshes. Display and NAND share SPI; startup orders
 their access to avoid redundant refreshes and storage contention.
@@ -346,8 +350,10 @@ cadence, including during PM preparation after startup. The timer fast path
 does not retain the gas algorithm across deep sleep and uses raw gas placeholders
 instead. See [Timer-Wake Fast Path](docs/sensor_producer.md#timer-wake-fast-path).
 
-GpsService owns receiver access and a protected latest fix, including time
-synchronization. Inactive receiver sleep has its own deadline; requesting GPS
+During interactive operation, GpsService owns receiver access, the latest fix,
+and time synchronization. Boot paths use the board's driver directly for
+[sleep requests](docs/gps_service.md#fast-path-sleep-probing).
+Inactive receiver sleep has its own deadline. Requesting GPS
 does not necessarily make it available immediately. AccelService owns both V1
 shake capture and diagnostic access on either board; V2 has no background shake
 polling. See [GPS Service](docs/gps_service.md) and
@@ -477,8 +483,8 @@ the corrected local API snapshot.
 The cloud worker posts independently on its transport schedule. A snapshot
 update is not itself a network POST.
 
-The timer-wake path logs its sample directly because the orchestrator is not
-running. Both paths close the log before deep sleep and retain its sequence in
+The timer-wake path handles optional logging directly. A Power press can
+skip the append. Both paths close the log before deep sleep and retain its sequence in
 RTC for resume. StorageService owns the two writers, rotation, and
 reclamation. See [Measurement Logging](docs/orchestrator.md#measurement-logging)
 for lifecycle and [Storage Service](docs/storage_service.md#measurement-log-lifecycle)

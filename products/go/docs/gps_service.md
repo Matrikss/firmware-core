@@ -1,6 +1,6 @@
 # GPS Service
 
-AirGradient Go's GPS service owns acquisition and timed sleep of the TAU1113.
+AirGradient Go uses the TAU1113 receiver for location and time.
 `GpsDriver` handles CASIC commands and NMEA parsing; `GpsService` manages the
 worker, wake deadline, latest fix, clock sync, and `GpsFixUpdate` events.
 
@@ -50,7 +50,6 @@ and aiding-data updates use mutex-protected copies.
 | `Config::baud_rate` | `115200` | Baud used for active acquisition |
 | `Config::expected_baud` | `9600` | First baud tried when connecting |
 | `Config::wake_deadline_ms` | `0` | Restore a scheduled wake from `RtcAppState` |
-| `Config::fast_path_sleep_probe` | `false` | Use the repeated 9600-only probe for fast-path sleep requests |
 | `Config::posting_interval_ms` | `5000` | Fix event interval |
 | `Config::task_stack_size` | `4096` | Worker stack bytes |
 | `Config::task_priority` | `3` | Worker priority, below display |
@@ -85,9 +84,8 @@ remains in force until it expires or power is cycled.
 Explicit GPS tests can start acquisition and wait for that deadline.
 
 The absolute `uint64_t` wake deadline uses `RTOS::get_retained_time_ms()` and is
-stored in `RtcAppState::gps_wake_deadline_ms`; it is not UTC. Baud is not retained:
-boot starts in Idle and expects 9600 baud; normal probing permits an alternate
-baud. Timer-wake sleep probing uses only 9600.
+stored in `RtcAppState::gps_wake_deadline_ms`. Boot starts in Idle and expects
+9600 baud. The baud rate is not retained.
 
 Interactive callers and timer wakes preserve an unexpired sleep deadline. Once
 it expires, timer wakes probe before issuing another interval sleep command.
@@ -106,9 +104,10 @@ Before onboarding and during manufacturing it releases the worker instead.
 
 ### Connection and Acquisition
 
-A fresh or sleep-woken receiver is expected at 9600 baud. Normal connection tries the
-expected baud, then the other supported baud, using a MON-VER response to
-identify the module. Sending sleep does not switch the module to 115200.
+`GpsDriver::connect()` listens for a valid NMEA sentence with a checksum.
+It allows 3 s at the expected baud, then 3 s at the other supported baud
+(9600 or 115200). A fresh or sleep-woken receiver is expected at 9600.
+Detection needs no position fix. Sending sleep leaves the baud unchanged.
 Active acquisition for tracking or GPS Test switches to 115200 when needed.
 Receiver configuration polls MON-VER, enables ephemeris saving, and sets/polls
 the constellation mask before GNSS start.
@@ -128,17 +127,22 @@ the lock. Aiding time can seed the system clock until GPS supplies valid time.
 
 ### Fast-Path Sleep Probing
 
-The timer-wake fast path does no GPS acquisition or route recording.
-After starting the Wi-Fi recovery scan and initializing sensors, it probes an
-inactive receiver whose sleep deadline expired at 9600 baud, sending MON-VER
-every 300 ms for up to five seconds. A response ends probing and triggers an Idle-interval sleep
-command; 115200 is never tried on this path.
+The [timer-wake fast path](hardware_init.md#fast-path-boot) and charging-only
+boot use the board's `GpsDriver` directly. Neither starts a GPS worker.
+After onboarding, an inactive receiver with no pending sleep time is probed
+at 9600 baud, then at 115200 if needed. On detection, Go requests `CFG-SLEEP`
+for the full Idle Interval. A zero interval skips the probe. Go closes the
+UART afterward. Interactive `GpsService` can reuse the same driver.
 
-If the early request fails and deep sleep is still planned, the app repeats
-this sequence after measurement, storage, and display. It calculates remaining
-ESP sleep time after that retry, so probing is included in the measurement
-interval. A successful early request skips the retry. Normal interactive probing
-still tries the expected baud and then the alternate baud.
+On a timer wake, the probe runs synchronously during PM warmup. It checks
+the Power flag before each baud and after each 20 ms polling delay. A press
+ends probing, and the fast path checks again before sending `CFG-SLEEP`.
+Only confirmed UART transmission advances the retained deadline. The receiver
+can already be asleep, so the driver does not wait for an acknowledgement.
+
+If the deadline is still due when Go plans to return to deep sleep, it probes
+once more after display refresh. Power can cancel this attempt too. Go then
+recalculates the remaining MCU sleep time, including time spent on the retry.
 
 ### Starting Tracking While GPS Sleeps
 
@@ -193,6 +197,8 @@ jobs, retained wake deadlines, stop/wake behavior, and sleep maintenance.
 [`go_gps_driver.tests.cpp`](../tests/go_gps_driver.tests.cpp) covers NMEA parsing,
 CASIC commands, baud changes, aiding data, and transport failures;
 [`go_gps_types.tests.cpp`](../tests/go_gps_types.tests.cpp) covers field validity.
+[Boot tests](../tests/go_app.tests.cpp) cover probe cancellation, UART cleanup,
+driver reuse, and the final retry.
 [Orchestrator tests](../tests/go_orchestrator.tests.cpp) cover reset admission,
 persistence failures, and restoring Home readings before the first measurement.
 See the [host-test workflow](../../../tests/README.md). Receiver sleep, RF fix

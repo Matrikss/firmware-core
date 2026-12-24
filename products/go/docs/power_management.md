@@ -234,8 +234,8 @@ The remaining steps run when `decide_sleep()` returns `Deep`:
      the caller left PM measuring
 2. Calls `configure_wake_sources(sleep_duration_ms)`:
    - Timer: `esp_sleep_enable_timer_wakeup()` (µs)
-   - Buttons: `esp_sleep_enable_ext1_wakeup()` with a combined bitmask for
-     both button pins (ESP32-C5 target uses EXT1; no EXT0 support on this chip)
+   - `esp_sleep_enable_ext1_wakeup()` enables active-low wake on Power
+     (GPIO5). Go excludes the Boot button from the wake mask.
 3. Calls `esp_deep_sleep_start()` — does **not** return.
 
 The caller must set `RtcAppFlag::SensorsWarm` using `set_flag()` from PM's actual
@@ -328,7 +328,7 @@ STCC4 already detects retained continuous measurement during initialization.
 For sleeps ≥ 20 s, active PM receives SPS30's sleep command; already-asleep PM
 needs no further command. The app prepares PM again
 on wake. Gas conditioning still runs on warm PM wakes because its heater was
-turned off before sleep. See [Fast-Path Boot](hardware_init.md#fast-path-boot-goappexecute_fast_path)
+turned off before sleep. See [Fast-Path Boot](hardware_init.md#fast-path-boot)
 for acquisition timing.
 
 `should_hold_pm_sensor(duration_ms)` is pure logic (testable on host):
@@ -550,13 +550,13 @@ start is consumed by the next application boot, after charging-only routing.
 
 ### Fast-Path Timer Wake
 
-A timer wake with retained Locked state selects `run_fast_path()`. It either
-sleeps or promotes to interactive operation. `execute_fast_path()` returns a
-host-testable result carrying completed measurement and display state.
+On a locked timer wake, [`GoFastPath`](hardware_init.md#fast-path-boot)
+runs one measurement cycle. Power can [interrupt the cycle](hardware_init.md#button-detection-during-fast-path)
+and open unlocked Home. Thermal shutdown takes priority.
 
-When Wi-Fi is enabled, credentials exist, and the button is not already pressed,
-one asynchronous scan starts before GPS sleep preparation and sensor warmup.
-Go chooses the scan bands from every saved SSID's last successful band:
+With Wi-Fi enabled and credentials saved, Go starts one asynchronous recovery
+scan before sensor initialization unless Power is already latched. The last
+successful band of each saved SSID determines which bands to scan.
 
 | Saved Bands | Timer-Wake Scan |
 |---|---|
@@ -573,29 +573,29 @@ band. Normal-startup selection and provisioning scans keep the default of both
 bands, subject to the same shared channel limits.
 
 The callback selects the strongest visible saved SSID, breaking RSSI ties by
-saved order, and delivers it through a queue. The scan retains its 10-second
-budget overlapping warmup; there is no scan polling. The warmup wait can wait
-on that result, then stops Wi-Fi before using light sleep for the remaining
-warmup time. The pre-broadcast check collects an already-ready result without
-adding another scan wait. BLE starts only after the scan is stopped. A failed
-radio stop is logged and does not prevent sleep.
+saved order. It stores the SSID and sets an atomic completion flag. The scan
+itself never connects.
 
-A saved SSID found by the scan promotes to the orchestrator, which starts a fresh
-30-second connection attempt. The scan does not connect. The completed measurement
-is reused. A latched button also promotes unlocked and suppresses the wake press;
-insufficient remaining sleep promotes locked. Either promotion allows a fresh
-Wi-Fi connection window when enabled with saved credentials, even without a
-scan-selected SSID, subject to BLE ownership. See
-[orchestrator startup](orchestrator.md#runtime-initialization). No route points
-are written here.
+The **10 s scan budget starts when the scan starts**. Sensor initialization,
+PM warmup, the initial GPS probe, and gas conditioning can all overlap it.
+For example, if setup and GPS take 3 s, at most 7 s of scan wait remain.
 
-When measurement logging is enabled, the fast path appends its raw sample and
-closes the log before returning. Sleep and promotion retain the current file
-sequence. See [Measurement Logging](orchestrator.md#measurement-logging).
+- At the first warmup wait, Go checks for completion or Power every 20 ms.
+  Waiting ends by the earlier of the scan and warmup deadlines.
+- Go stops Wi-Fi and clears the callback before entering light sleep for
+  any remaining warmup. A failed radio stop is logged.
+- With no warmup wait, Go collects an available result after the read without
+  waiting longer. A blocking call can delay radio teardown past the deadline.
 
-Inactive GPS sleep probing can be retried before final sleep calculation; probe
-and teardown time count against the interval. See
-[fast-path initialization](hardware_init.md#fast-path-boot-goappexecute_fast_path).
+A saved SSID or insufficient remaining sleep time promotes to interactive
+operation with controls locked unless Power was pressed. The orchestrator
+can start a fresh 30 s connection window with saved credentials, subject to
+BLE ownership, even if the scan found no match. See
+[orchestrator startup](orchestrator.md#runtime-initialization).
+
+If deep sleep is still possible, any [GPS sleep retry](gps_service.md#fast-path-sleep-probing)
+counts against the remaining interval. Sleep and promotion both preserve the
+[measurement log sequence](orchestrator.md#measurement-logging).
 
 ### Button-Wake Path
 
@@ -610,7 +610,7 @@ for the four-phase sequence.
 
 ### All Other Cases
 
-`GoApp::run_interactive(cause, {})` is called with a default `BootHandoff`.
+`GoApp::run_interactive(cause, state, {})` is called with a default `BootHandoff`.
 All init runs via idempotent GoBoard methods.
 
 ## RTC State Persistence
