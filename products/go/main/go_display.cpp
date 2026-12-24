@@ -814,7 +814,7 @@ void format_humidity_value(char *out, size_t out_size, float humidity) {
   snprintf(out, out_size, "%.0f %%", humidity);
 }
 
-// Integer index or raw reading for TVOC/NOx grid cells.
+// Integer index display for TVOC/NOx grid cells.
 void format_int_index_value(char *out, size_t out_size, int value) {
   if (value < 0) {
     snprintf(out, out_size, "-");
@@ -948,10 +948,10 @@ void format_chart_current(char *out, size_t out_size, const DisplayValues &v) {
     value = v.home.readings.humidity_pct;
     break;
   case Metric::Tvoc:
-    value = static_cast<float>(v.home.readings.tvoc_value());
+    value = static_cast<float>(v.home.readings.tvoc_index);
     break;
   case Metric::Nox:
-    value = static_cast<float>(v.home.readings.nox_value());
+    value = static_cast<float>(v.home.readings.nox_index);
     break;
   case Metric::Pressure:
     value = v.home.readings.pressure_hpa;
@@ -1860,9 +1860,9 @@ void DisplayService::_draw_home(const DisplayValues &v) {
 
   const int gas_cell = v.home.show_temp_hum ? 2 : 0;
   char value[24];
-  format_int_index_value(value, sizeof(value), v.home.readings.tvoc_value());
+  format_int_index_value(value, sizeof(value), v.home.readings.tvoc_index);
   draw_cell(&_u8g2, gas_cell, "TVOC", value, false);
-  format_int_index_value(value, sizeof(value), v.home.readings.nox_value());
+  format_int_index_value(value, sizeof(value), v.home.readings.nox_index);
   draw_cell(&_u8g2, gas_cell + 1, "NOx", value, false);
   if (!v.home.show_temp_hum || !chart_visible) {
     format_pressure_value(value, sizeof(value), v.home.readings.pressure_hpa);

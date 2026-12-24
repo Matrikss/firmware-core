@@ -40,6 +40,15 @@ namespace test_spy {
 uint32_t buzzer_play_count = 0;
 uint32_t led_animation_count = 0;
 bool led_preserve_output = false;
+bool led_service_started = false;
+uint32_t led_update_co2_count = 0;
+int led_last_co2_ppm = 0;
+uint32_t led_update_aqi_count = 0;
+float led_last_pm25_ugm3 = 0.0f;
+uint32_t led_clear_aqi_count = 0;
+uint32_t led_back_off_count = 0;
+uint32_t led_restore_brightness_count = 0;
+LedBrightness led_last_restored_brightness = LedBrightness::Off;
 uint32_t synced_melody_count = 0;
 WifiScanCompleteCallback wake_wifi_scan_callback;
 WifiScanConfig wake_wifi_scan_config;
@@ -206,6 +215,15 @@ void reset() {
   buzzer_play_count = 0;
   led_animation_count = 0;
   led_preserve_output = false;
+  led_service_started = false;
+  led_update_co2_count = 0;
+  led_last_co2_ppm = 0;
+  led_update_aqi_count = 0;
+  led_last_pm25_ugm3 = 0.0f;
+  led_clear_aqi_count = 0;
+  led_back_off_count = 0;
+  led_restore_brightness_count = 0;
+  led_last_restored_brightness = LedBrightness::Off;
   synced_melody_count = 0;
   wake_wifi_scan_callback = nullptr;
   wake_wifi_scan_config = {};
@@ -1180,21 +1198,33 @@ bool LedService::init(bool preserve_output) {
   test_spy::led_preserve_output = preserve_output;
   return true;
 }
-bool LedService::start() { return true; }
+bool LedService::start() {
+  test_spy::led_service_started = true;
+  return true;
+}
 
 void LedService::back_solid(Rgb /*color*/) {}
 void LedService::back_blink(Rgb /*color*/, uint32_t /*period_ms*/) {}
 void LedService::back_breathe(Rgb /*color*/, uint32_t /*period_ms*/) {}
 void LedService::back_fade_to(Rgb /*color*/, uint32_t /*duration_ms*/) {}
 void LedService::back_chase(Rgb /*color*/, uint32_t /*step_ms*/) {}
-void LedService::back_off() {}
+void LedService::back_off() { ++test_spy::led_back_off_count; }
 void LedService::back_set_brightness(LedBrightness /*brightness*/) {}
-void LedService::back_restore_brightness(LedBrightness /*brightness*/) {}
+void LedService::back_restore_brightness(LedBrightness brightness) {
+  ++test_spy::led_restore_brightness_count;
+  test_spy::led_last_restored_brightness = brightness;
+}
 void LedService::back_play(const BackStep * /*steps*/, uint8_t /*count*/) {}
 void LedService::back_animate(BackAnimation /*animation*/) { ++test_spy::led_animation_count; }
-void LedService::back_update_aqi(float /*pm25_ugm3*/) {}
-void LedService::back_update_co2(int /*ppm*/) {}
-void LedService::back_clear_aqi() {}
+void LedService::back_update_aqi(float pm25_ugm3) {
+  ++test_spy::led_update_aqi_count;
+  test_spy::led_last_pm25_ugm3 = pm25_ugm3;
+}
+void LedService::back_update_co2(int ppm) {
+  ++test_spy::led_update_co2_count;
+  test_spy::led_last_co2_ppm = ppm;
+}
+void LedService::back_clear_aqi() { ++test_spy::led_clear_aqi_count; }
 
 void LedService::touch_flash(TouchPad /*pad*/) {}
 void LedService::touch_set_all(bool /*on*/) {}

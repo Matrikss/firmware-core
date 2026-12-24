@@ -622,15 +622,18 @@ triggers.
 | CO2 | Integer ppm; >9999: "9999+" |
 | Temperature | One decimal, °C or °F; conversion: `F = C * 9/5 + 32` |
 | Humidity | Integer percent |
-| TVOC/NOx | Valid index, otherwise valid raw signal; no unit suffix |
+| TVOC/NOx | Index only; no unit suffix. Raw SGP41 ticks are never rendered |
 | Pressure | Integer hPa; >9999: "9999+ hPa" |
 | Altitude | Integer meters by default; `preferences.use_feet` converts with `m × 3.28084` and renders the full rounded value with `ft`; meters >9999 render `9999+ m` |
 | Invalid | "-" for any metric |
 
-The gas fallback applies independently to each dashboard cell and the current
-value in chart browsing. `DisplayReadings` and the RTC display snapshot carry
-separate raw and index fields. Chart samples and Min/Max use the valid index
-fields from cached measurements.
+Each dashboard cell and the current value in chart browsing render the gas
+index and a dash whenever that index is unavailable, for example in
+[sleep-cycle measurements](sensor_producer.md#timer-wake-fast-path) before the
+continuous index algorithm produces a value. `DisplayReadings` and the RTC
+display snapshot still carry the raw gas fields for BLE and local API
+consumers. Chart samples and Min/Max use the valid index fields from cached
+measurements.
 
 ## Edge Cases / Errors
 

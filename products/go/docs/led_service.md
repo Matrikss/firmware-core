@@ -142,6 +142,21 @@ Interactive [shutdown](orchestrator.md#shutdownreason) queues a back-LED off
 command when brightness is enabled, before its settle delay and transition to
 charging-only mode or power-off.
 
+### Sleep-Cycle Fast Path
+
+A timer-wake locked measurement cycle updates the indicator the same way an
+interactive reading does. After a completed [fast-path
+measurement](sensor_producer.md#timer-wake-fast-path), `refresh()` initializes
+the service with preserved output, loads the persisted brightness through
+`back_restore_brightness()`, and enqueues the selected indicator for that
+reading: a CO₂ or AQI color for valid data, off when its reading is invalid.
+The controller retains the color through the following deep sleep, so a locked
+device keeps showing the current indicator color across sleep cycles at the
+persisted brightness, including Off. The update happens after the
+[`GoFastPath`](../main/go_fast_path.cpp) button check, so a promotion to
+interactive leaves the indicator to the interactive startup and its first
+reading. [Fast-path update](../main/go_fast_path.cpp)
+
 ### Composite LED Test
 
 The orchestrator provides a blocking diagnostic that exercises every mapped

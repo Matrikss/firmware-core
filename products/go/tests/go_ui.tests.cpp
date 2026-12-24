@@ -1719,45 +1719,40 @@ TEST_CASE("UIManager: build_values uses synchronized display preferences",
   }
 }
 
-TEST_CASE("UIManager: gas display prefers each index and falls back to its raw reading",
+TEST_CASE("UIManager: gas display uses each index and hides unavailable readings",
           "[UIManager][build][gas]") {
   UIManager ui(DEFAULT_UI_CONFIG);
   Measures sensors{};
+  sensors.tvoc_nox.tvoc_index = MeasuresInvalid::TVOC;
+  sensors.tvoc_nox.nox_index = MeasuresInvalid::NOX;
   sensors.tvoc_nox.tvoc_raw = 21000;
   sensors.tvoc_nox.nox_raw = 22000;
   const BuildContext ctx{.sensor_data = sensors};
 
-  const auto raw = ui.build_values(ctx).home.readings;
-  CHECK(raw.tvoc_index == MeasuresInvalid::TVOC);
-  CHECK(raw.nox_index == MeasuresInvalid::NOX);
-  CHECK(raw.tvoc_value() == 21000);
-  CHECK(raw.nox_value() == 22000);
-  CHECK(raw.tvoc_uses_raw());
-  CHECK(raw.nox_uses_raw());
+  // Raw ticks never reach the display; unavailable indices render as dashes.
+  const auto raw_only = ui.build_values(ctx).home.readings;
+  CHECK(raw_only.tvoc_index == MeasuresInvalid::TVOC);
+  CHECK(raw_only.nox_index == MeasuresInvalid::NOX);
+  CHECK(raw_only.tvoc_raw == 21000);
+  CHECK(raw_only.nox_raw == 22000);
 
   sensors.tvoc_nox.tvoc_index = 120;
   const auto mixed = ui.build_values(ctx).home.readings;
-  CHECK(mixed.tvoc_value() == 120);
-  CHECK_FALSE(mixed.tvoc_uses_raw());
-  CHECK(mixed.nox_value() == 22000);
-  CHECK(mixed.nox_uses_raw());
+  CHECK(mixed.tvoc_index == 120);
+  CHECK(mixed.nox_index == MeasuresInvalid::NOX);
 
   sensors.tvoc_nox.tvoc_index = 0;
   sensors.tvoc_nox.nox_index = 5;
   const auto indices = ui.build_values(ctx).home.readings;
-  CHECK(indices.tvoc_value() == 0);
-  CHECK(indices.nox_value() == 5);
-  CHECK_FALSE(indices.tvoc_uses_raw());
-  CHECK_FALSE(indices.nox_uses_raw());
+  CHECK(indices.tvoc_index == 0);
+  CHECK(indices.nox_index == 5);
   CHECK(indices.tvoc_raw == 21000);
   CHECK(indices.nox_raw == 22000);
 
   sensors.tvoc_nox = {};
   const auto unavailable = ui.build_values(ctx).home.readings;
-  CHECK(unavailable.tvoc_value() == MeasuresInvalid::TVOC);
-  CHECK(unavailable.nox_value() == MeasuresInvalid::NOX);
-  CHECK_FALSE(unavailable.tvoc_uses_raw());
-  CHECK_FALSE(unavailable.nox_uses_raw());
+  CHECK(unavailable.tvoc_index == MeasuresInvalid::TVOC);
+  CHECK(unavailable.nox_index == MeasuresInvalid::NOX);
 }
 
 TEST_CASE("UIManager: minimal build context renders unavailable inputs safely",

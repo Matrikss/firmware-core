@@ -9,6 +9,7 @@
 #include "go_storage.h"
 #include "go_type_helpers.hpp"
 #include "gps/gps_driver.h"
+#include "led/go_led.h"
 #include "measurement_corrections.h"
 #include "rtos.h"
 #include "services/sensor_manager.h"
@@ -92,12 +93,6 @@ DisplayValues GoFastPath::build_fast_path_display(const MeasuresAGo &measures,
   }
   if (corrected.tvoc_nox.is_nox_index_valid()) {
     v.home.readings.nox_index = corrected.tvoc_nox.nox_index;
-  }
-  if (corrected.tvoc_nox.is_tvoc_raw_valid()) {
-    v.home.readings.tvoc_raw = corrected.tvoc_nox.tvoc_raw;
-  }
-  if (corrected.tvoc_nox.is_nox_raw_valid()) {
-    v.home.readings.nox_raw = corrected.tvoc_nox.nox_raw;
   }
   if (corrected.pressure.is_pressure_valid()) {
     v.home.readings.pressure_hpa = corrected.pressure.pressure;
@@ -278,6 +273,9 @@ void GoFastPath::refresh(Result &result, const GoSettings &settings, bool broadc
   if (_button) {
     return;
   }
+  // Sensor-event contract: the back LED shows the selected indicator for the
+  // completed reading. The controller retains it through the following sleep.
+  update_back_led_indicator(settings, ago);
   // Rendering is synchronous even when panel refresh is deferred. Keep the
   // sample buffer alive through init() and the saved display snapshot.
   float chart_samples[DISPLAY_CHART_BUF_SIZE]{};
@@ -321,6 +319,37 @@ void GoFastPath::refresh(Result &result, const GoSettings &settings, bool broadc
       AG_LOGW(TAG, "fast-path: BLE broadcast stop failed");
     }
     broadcast->deinit();
+  }
+}
+
+// Interactive `Orchestrator::update_back_led_indicator()` equivalent for the
+// sleep-broadcast wake cycle: apply the persisted indicator selection to the
+// completed reading and load the persisted brightness without an extra
+// render, mirroring the timer-wake boot restore. The controller keeps the
+// color while the device sleeps.
+void GoFastPath::update_back_led_indicator(const GoSettings &settings,
+                                           const MeasuresAGo &measures) {
+  LedService &led = _board.led_service();
+  if (!led.init(/*preserve_output=*/true) || !led.start()) {
+    AG_LOGW(TAG, "fast-path: back LED service unavailable");
+    return;
+  }
+  led.back_restore_brightness(settings.back_led_brightness);
+  switch (settings.back_led_indicator) {
+  case BackLedIndicator::Aqi:
+    if (measures.pm_a.is_pm_25_valid()) {
+      led.back_update_aqi(measures.pm_a.pm_25);
+    } else {
+      led.back_clear_aqi();
+    }
+    return;
+  case BackLedIndicator::Co2:
+    if (measures.co2.is_valid()) {
+      led.back_update_co2(measures.co2.co2);
+    } else {
+      led.back_off();
+    }
+    return;
   }
 }
 

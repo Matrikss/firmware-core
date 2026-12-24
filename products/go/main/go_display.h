@@ -146,19 +146,12 @@ struct DisplayReadings {
   float humidity_pct = MeasuresInvalid::HUMIDITY;
   int tvoc_index = MeasuresInvalid::TVOC;
   int nox_index = MeasuresInvalid::NOX;
+  // Raw gas ticks ride along for the RTC snapshot handoff to BLE and local
+  // API consumers; the display renders the index fields only.
   int tvoc_raw = MeasuresInvalid::TVOC;
   int nox_raw = MeasuresInvalid::NOX;
   float pressure_hpa = MeasuresInvalid::PRESSURE;
   float altitude_m = MeasuresInvalid::ALTITUDE;
-
-  bool tvoc_uses_raw() const {
-    return tvoc_index < MeasuresRange::MIN_VALID_TVOC && tvoc_raw >= MeasuresRange::MIN_VALID_TVOC;
-  }
-  bool nox_uses_raw() const {
-    return nox_index < MeasuresRange::MIN_VALID_NOX && nox_raw >= MeasuresRange::MIN_VALID_NOX;
-  }
-  int tvoc_value() const { return tvoc_uses_raw() ? tvoc_raw : tvoc_index; }
-  int nox_value() const { return nox_uses_raw() ? nox_raw : nox_index; }
 };
 
 struct DisplayChartData {

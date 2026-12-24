@@ -83,6 +83,15 @@ namespace test_spy {
 extern uint32_t buzzer_play_count;
 extern uint32_t led_animation_count;
 extern bool led_preserve_output;
+extern bool led_service_started;
+extern uint32_t led_update_co2_count;
+extern int led_last_co2_ppm;
+extern uint32_t led_update_aqi_count;
+extern float led_last_pm25_ugm3;
+extern uint32_t led_clear_aqi_count;
+extern uint32_t led_back_off_count;
+extern uint32_t led_restore_brightness_count;
+extern LedBrightness led_last_restored_brightness;
 extern uint32_t synced_melody_count;
 extern WifiScanCompleteCallback wake_wifi_scan_callback;
 extern WifiScanConfig wake_wifi_scan_config;
@@ -1405,16 +1414,15 @@ TEST_CASE("build_fast_path_display: valid sensors -> values populated") {
   CHECK(v.preferences.pm_use_usaqi == true);
 }
 
-TEST_CASE("build_fast_path_display: gas indices take priority over available raw readings") {
+TEST_CASE("build_fast_path_display: gas indices display and raw ticks are ignored") {
   MeasuresAGo m{};
   m.tvoc_nox = {.tvoc_index = 120, .tvoc_raw = 21000, .nox_index = 5, .nox_raw = 22000};
   const auto readings = GoFastPathTestAccess::display(m, {}, {}).home.readings;
-  CHECK(readings.tvoc_value() == 120);
-  CHECK(readings.nox_value() == 5);
-  CHECK_FALSE(readings.tvoc_uses_raw());
-  CHECK_FALSE(readings.nox_uses_raw());
-  CHECK(readings.tvoc_raw == 21000);
-  CHECK(readings.nox_raw == 22000);
+  CHECK(readings.tvoc_index == 120);
+  CHECK(readings.nox_index == 5);
+  // Raw ticks are never promoted into the displayed readings.
+  CHECK(readings.tvoc_raw == MeasuresInvalid::TVOC);
+  CHECK(readings.nox_raw == MeasuresInvalid::NOX);
 }
 
 TEST_CASE("build_fast_path_display: invalid sensors -> sentinels preserved") {
@@ -1509,26 +1517,22 @@ TEST_CASE("build_wake_values: restores external power only from a valid snapshot
   CHECK(values.header.battery.is_charging == (snapshot_valid && snapshot.is_battery_charging));
 }
 
-TEST_CASE("build_wake_values: restores raw gas fallback only from a valid snapshot") {
+TEST_CASE("build_wake_values: restores indices without the raw gas fallback") {
   RtcDisplaySnapshot snapshot{};
   snapshot.tvoc_index = MeasuresInvalid::TVOC;
   snapshot.nox_index = MeasuresInvalid::NOX;
   snapshot.tvoc_raw = 21000;
   snapshot.nox_raw = 22000;
 
+  // The snapshot keeps raw ticks for BLE and local API consumers, but the
+  // display shows dashes until an index is measured again.
   const auto readings = build_wake_values(snapshot, true).home.readings;
   CHECK(readings.tvoc_index == MeasuresInvalid::TVOC);
   CHECK(readings.nox_index == MeasuresInvalid::NOX);
-  CHECK(readings.tvoc_value() == 21000);
-  CHECK(readings.nox_value() == 22000);
-  CHECK(readings.tvoc_uses_raw());
-  CHECK(readings.nox_uses_raw());
 
   const auto invalid = build_wake_values(snapshot, false).home.readings;
-  CHECK(invalid.tvoc_value() == MeasuresInvalid::TVOC);
-  CHECK(invalid.nox_value() == MeasuresInvalid::NOX);
-  CHECK_FALSE(invalid.tvoc_uses_raw());
-  CHECK_FALSE(invalid.nox_uses_raw());
+  CHECK(invalid.tvoc_index == MeasuresInvalid::TVOC);
+  CHECK(invalid.nox_index == MeasuresInvalid::NOX);
 }
 
 TEST_CASE("build_wake_values: snapshot valid -> values seeded") {
@@ -1914,14 +1918,93 @@ TEST_CASE("fast path: gas finishes before other sampling and PM stops before sto
   const auto display = GoFastPathTestAccess::display(result.measures, {}, board.settings);
   CHECK(display.home.readings.tvoc_index == MeasuresInvalid::TVOC);
   CHECK(display.home.readings.nox_index == MeasuresInvalid::NOX);
-  CHECK(display.home.readings.tvoc_value() == 21000);
-  CHECK(display.home.readings.nox_value() == 22000);
-  CHECK(display.home.readings.tvoc_uses_raw());
-  CHECK(display.home.readings.nox_uses_raw());
   CHECK_FALSE(result.sensors_warm);
   CHECK(test_spy::light_sleep_count == 1);
   CHECK_FALSE(test_spy::fast_path_timer_only);
   CHECK(test_spy::ext_watchdog_feed_count == 0);
+}
+
+TEST_CASE("fast path: back LED shows the selected indicator for the completed reading") {
+  test_spy::reset();
+  test_spy::gas_begin_ok = true;
+  test_spy::gas_sample.tvoc_raw = 21000;
+  test_spy::gas_sample.nox_raw = 22000;
+  test_spy::measures_to_return.co2.co2 = 1500;
+  test_spy::measures_to_return.pm_a.pm_25 = 12;
+  MockBoard board;
+  board.settings.onboarding_done = true;
+  board.settings.wifi_enabled = false;
+  GoApp app(board);
+  GoAppTestAccess access(app);
+  RtcAppState state{};
+  volatile bool button = false;
+
+  SECTION("CO2 indicator") {
+    board.settings.back_led_indicator = BackLedIndicator::Co2;
+    board.settings.back_led_brightness = LedBrightness::Mid;
+    const auto result = access.execute_fast_path(state, button);
+    CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
+    CHECK(test_spy::led_service_started);
+    CHECK(test_spy::led_preserve_output);
+    CHECK(test_spy::led_restore_brightness_count == 1);
+    CHECK(test_spy::led_last_restored_brightness == LedBrightness::Mid);
+    CHECK(test_spy::led_update_co2_count == 1);
+    CHECK(test_spy::led_last_co2_ppm == 1500);
+    CHECK(test_spy::led_back_off_count == 0);
+    CHECK(test_spy::led_update_aqi_count == 0);
+  }
+  SECTION("AQI indicator maps the PM2.5 reading") {
+    board.settings.back_led_indicator = BackLedIndicator::Aqi;
+    board.settings.back_led_brightness = LedBrightness::Dim;
+    const auto result = access.execute_fast_path(state, button);
+    CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
+    CHECK(test_spy::led_service_started);
+    CHECK(test_spy::led_preserve_output);
+    CHECK(test_spy::led_restore_brightness_count == 1);
+    CHECK(test_spy::led_last_restored_brightness == LedBrightness::Dim);
+    CHECK(test_spy::led_update_aqi_count == 1);
+    CHECK(test_spy::led_last_pm25_ugm3 == 12.0f);
+    CHECK(test_spy::led_update_co2_count == 0);
+    CHECK(test_spy::led_clear_aqi_count == 0);
+  }
+  SECTION("an invalid CO2 reading turns the back LEDs off") {
+    board.settings.back_led_indicator = BackLedIndicator::Co2;
+    test_spy::measures_to_return.co2.co2 = MeasuresInvalid::CO2;
+    const auto result = access.execute_fast_path(state, button);
+    CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
+    CHECK(test_spy::led_back_off_count == 1);
+    CHECK(test_spy::led_update_co2_count == 0);
+  }
+  SECTION("unavailable PM2.5 clears the AQI indication") {
+    board.settings.back_led_indicator = BackLedIndicator::Aqi;
+    test_spy::measures_to_return.pm_a.pm_25 = MeasuresInvalid::PM;
+    const auto result = access.execute_fast_path(state, button);
+    CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
+    CHECK(test_spy::led_clear_aqi_count == 1);
+    CHECK(test_spy::led_update_aqi_count == 0);
+  }
+}
+
+TEST_CASE("fast path: promotion skips the scheduled back LED update") {
+  test_spy::reset();
+  test_spy::gas_begin_ok = true;
+  test_spy::measures_to_return.co2.co2 = 1500;
+  test_spy::measures_to_return.pm_a.pm_25 = 12;
+  MockBoard board;
+  board.settings.onboarding_done = true;
+  board.settings.wifi_enabled = false;
+  GoApp app(board);
+  GoAppTestAccess access(app);
+  RtcAppState state{};
+  volatile bool button = true; // One Power press unlocks and promotes instead.
+
+  const auto result = access.execute_fast_path(state, button);
+
+  CHECK(result.outcome == GoAppTestAccess::Outcome::Promote);
+  CHECK_FALSE(test_spy::led_update_co2_count);
+  CHECK_FALSE(test_spy::led_update_aqi_count);
+  CHECK_FALSE(test_spy::led_back_off_count);
+  CHECK_FALSE(test_spy::led_clear_aqi_count);
 }
 
 TEST_CASE("Power interrupts gas and PM warmup even when released before the CPU wakes",

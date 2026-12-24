@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "f71fb20",
+  "rev": "6c235d3",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -3102,8 +3102,8 @@
     },
     {
       "id": "go.sleep.interval-300",
-      "title": "Go refreshes readings across two five-minute sleep cycles",
-      "objective": "Verify Go automatically wakes, refreshes Home and returns to sleep for two consecutive cycles with Log Measurement enabled.",
+      "title": "Go refreshes readings, dashes and rear LEDs across two five-minute sleep cycles",
+      "objective": "Verify Go automatically wakes, refreshes Home including TVOC/NOx and the rear LED indicator, and returns to sleep for two consecutive cycles with Log Measurement enabled.",
       "category": "Sleep",
       "sub_category": "Timer Wake",
       "applicability": [
@@ -3126,23 +3126,23 @@
           "expected_result": "Device logs are visible."
         },
         {
-          "action": "Record Idle Interval and Log Measurement under Settings > Operations. Set Idle Interval to 5 minutes and Log Measurement to On, then return Home.",
-          "expected_result": "Idle Interval is set to five minutes and Log Measurement is On."
+          "action": "Record Idle Interval and Log Measurement under Settings > Operations. Set Idle Interval to 5 minutes and Log Measurement to On. Under Settings > Display & Touch, record LED Indicator and LED Brightness, then set LED Indicator to CO2 and LED Brightness to Mid. Return Home and allow up to six minutes for readings.",
+          "expected_result": "Idle Interval is five minutes, Log Measurement is On, LED Indicator is CO2 and LED Brightness is Mid. Home shows numeric readings and the rear LEDs show the selected CO2 color."
         },
         {
           "action": "If Home is unlocked, short-press Power to lock it. Watch the logs until the sleep marker appears, allowing up to one minute.",
           "expected_result": "The log shows PowerService: enter_sleep: entering deep sleep for <duration> ms. The duration may vary. The retained Home screen is complete and readable, with no leftover snackbar text or rectangle."
         },
         {
-          "action": "Leave the controls untouched and watch Home and the logs until two consecutive wake-and-sleep cycles complete, allowing up to 11 minutes. Reconnect the logging tool after wake if needed.",
-          "expected_result": "Each cycle logs app: run_fast_path: entering fast-path boot (sensors_warm=<value>), Home refreshes with numeric PM2.5 and CO2 readings, and the sleep marker appears again. The sensors_warm value may vary. Text and icons remain complete and readable, with no leftover snackbar. The hollow logging ring remains visible after each refresh.",
+          "action": "Leave the controls untouched and watch Home, the rear LEDs and the logs until two consecutive wake-and-sleep cycles complete, allowing up to 11 minutes. Reconnect the logging tool after wake if needed.",
+          "expected_result": "Each cycle logs app: run_fast_path: entering fast-path boot (sensors_warm=<value>), Home refreshes with numeric PM2.5 and CO2 readings, TVOC and NOx show dashes without leftover digits, and the sleep marker appears again. The rear LEDs show the CO2 color for the displayed reading at Mid brightness: green at 0–800 ppm, yellow at 801–1000, orange at 1001–1500, red at 1501–2000, purple at 2001–3000, or brown at 3001–10000. The color changes with the reading and keeps showing between cycles. The sensors_warm value may vary. Text and icons remain complete and readable, with no leftover snackbar. The hollow logging ring remains visible after each refresh.",
           "evidence": [
             "Save the logs covering both cycles and a Home photo after each refresh."
           ]
         }
       ],
       "cleanup": [
-        "Wake and unlock with Power. Restore Idle Interval and Log Measurement and confirm both recorded choices, including after interruption. Return Home, save the captured device logs and disconnect the logging tool. Record any restoration failure.",
+        "Wake and unlock with Power. Restore Idle Interval, Log Measurement, LED Indicator and LED Brightness and confirm each recorded choice, including after interruption. Return Home, save the captured device logs and disconnect the logging tool. Record any restoration failure.",
         "Restore the recorded Wi-Fi choice, including after interruption. If restoring On opens setup, reconnect using the original network credentials; record any restoration failure.",
         "Leave generated measurement logs in place. Do not use Clear Data for cleanup; any automatically deleted logs cannot be restored."
       ],
@@ -3152,7 +3152,9 @@
         "products/go/docs/orchestrator.md#sleep-cycle",
         "products/go/docs/ui_manager.md",
         "products/go/docs/orchestrator.md#measurement-logging",
-        "products/go/docs/display_service.md#status-bar--tracking-and-logging-indicators"
+        "products/go/docs/led_service.md",
+        "products/go/docs/display_service.md#status-bar--tracking-and-logging-indicators",
+        "products/go/docs/display_service.md#value-formatting"
       ]
     },
     {

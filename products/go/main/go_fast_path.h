@@ -52,6 +52,7 @@ private:
   TVOCNOxData sample_gas(SensorManager &sm);
   void store(Result &result, const GoSettings &settings);
   void refresh(Result &result, const GoSettings &settings, bool broadcast_allowed);
+  void update_back_led_indicator(const GoSettings &settings, const MeasuresAGo &measures);
 
 #ifdef TEST_HOST
   friend class GoFastPathTestAccess;

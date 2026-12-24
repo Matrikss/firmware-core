@@ -917,8 +917,6 @@ DisplayValues build_wake_values(const RtcDisplaySnapshot &snapshot, bool snapsho
     v.home.readings.humidity_pct = snapshot.humidity_pct;
     v.home.readings.tvoc_index = snapshot.tvoc_index;
     v.home.readings.nox_index = snapshot.nox_index;
-    v.home.readings.tvoc_raw = snapshot.tvoc_raw;
-    v.home.readings.nox_raw = snapshot.nox_raw;
     v.home.readings.pressure_hpa = snapshot.pressure_hpa;
     v.home.readings.altitude_m = snapshot.altitude_m;
     v.header.battery.pct = snapshot.battery_pct;

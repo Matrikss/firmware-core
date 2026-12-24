@@ -252,9 +252,16 @@ conditioning and two raw gas reads (first discarded), turns the heater off,
 then reads `PM | Other` once. Successful gas reads populate `tvoc_raw` and
 `nox_raw`. Both index fields are invalid because this path acquires raw signals
 without running the continuous index algorithm. Failed raw readings are also
-invalid. See [Value Formatting](display_service.md#value-formatting) for display
-selection and [Fast-Path Boot](hardware_init.md#fast-path-boot) for acquisition
-timing and heater cleanup when Power interrupts conditioning.
+invalid. The display therefore shows dashes for TVOC and NOx in this cycle
+while the raw signals stay available to the sleep-cycle BLE broadcast and the
+local API. See [Value Formatting](display_service.md#value-formatting) for
+display selection and [Fast-Path
+Boot](hardware_init.md#fast-path-boot) for acquisition timing and heater
+cleanup when Power interrupts conditioning.
+
+After a completed cycle, `refresh()` also renders the back LED with the
+persisted indicator selection and brightness for the reading. See the
+[LED service](led_service.md) for that contract.
 
 ### Request Delivery
 
