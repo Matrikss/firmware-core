@@ -2,6 +2,7 @@ idf_component_register(
     SRCS "main.cpp"
          "efuse/esp_efuse_custom_table.c"
          "go_app.cpp"
+         "go_fast_path.cpp"
          "go_hardware_board.cpp"
          "go_ble.cpp"
          "go_ble_advertisement.cpp"

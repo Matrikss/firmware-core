@@ -559,9 +559,11 @@ catch_discover_tests(go_gps_types_tests)
 # ---------------------------------------------------------------------------
 
 add_library(go_app_test_support
+    "${AIRGRADIENT_REPO_ROOT}/components/airgradient-serial/airgradient_serial.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/accel/accel_service.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/accel/shake_detector.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_app.cpp"
+    "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_fast_path.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/sensor/go_sensor_lifecycle.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_ble_advertisement.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_local_api.cpp"

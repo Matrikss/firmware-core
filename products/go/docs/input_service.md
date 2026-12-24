@@ -145,10 +145,14 @@ the I2C expander.
 
 `start()` and `stop()` do not change CAP1203 power mode. Touch remains active
 in ESP sleep but is not a wake source. Interactive boot initializes CAP1203
-and clears stale interrupts; timer wakes leave it alone.
+and clears stale interrupts. The timer-wake fast path leaves it alone.
 
-Button-wake boot enables one-shot Power press suppression for a 500 ms window
-after interrupt setup. A suppressed press arms no long-press timer, so its
+On a [timer unlock](hardware_init.md#button-detection-during-fast-path),
+Go removes the temporary Power ISR before starting `InputService`. Input
+events can queue while interactive boot waits for the display to finish.
+
+Button wake and timer unlock both enable one-shot Power press suppression
+for 500 ms after interrupt setup. A suppressed press arms no long-press timer, so its
 release also emits no event. Expiry prevents a stale flag from swallowing a
 later press. Touch events are never suppressed by this flag.
 

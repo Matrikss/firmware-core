@@ -130,6 +130,8 @@ struct GoBoard {
   /// Return the initialized charger, or nullptr when BMS initialization failed.
   virtual BmsDevice *bms() = 0;
   virtual SensorManager &sensors(bool warm = false) = 0;
+  /// The sleep probe and interactive service use the same driver and UART in sequence.
+  virtual GpsDriver &gps_driver() = 0;
   virtual StorageService &storage() = 0;
   virtual DisplayService &display() = 0;
   virtual LedService &led_service() = 0;
@@ -158,7 +160,6 @@ struct GoBoard {
   // Per-call factories (caller owns the returned object)
   // -----------------------------------------------------------------
 
-  virtual GpsDriver *new_gps_driver() = 0;
   virtual CapTouchSensor *new_touch_sensor() = 0;
   virtual GoInputConfig input_config() = 0;
 

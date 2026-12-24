@@ -63,6 +63,7 @@ TVOCNOxData gas_sample{};
 int gas_read_count = 0;
 int gas_fail_read = 0;
 int gas_cancel_count = 0;
+bool gas_stop_fails_once = false;
 bool light_sleep_failure = false;
 int light_sleep_fallback_count = 0;
 bool fast_path_timer_only = true;
@@ -81,17 +82,20 @@ Co2AbcPeriodResult co2_abc_period_result = Co2AbcPeriodResult::Success;
 bool sensor_started = false;
 bool sensor_stopped = false;
 
-// --- GpsService ---
+// --- GPS ---
+GpsDriver *gps_probe_driver = nullptr;
+GpsDriver *gps_interactive_driver = nullptr;
 bool gps_started = false;
 bool gps_stopped = false;
 bool gps_sleep_requested = false;
 bool gps_sleeping_started = false;
 uint32_t gps_sleep_interval_ms = 0;
 uint32_t gps_sleep_request_count = 0;
-uint32_t gps_remaining_ms = 0;
 int gps_initial_baud = 0;
 uint64_t gps_initial_deadline_ms = 0;
-bool gps_fast_path_sleep_probe = false;
+int gps_probe_baud = 0;
+bool gps_uart_open = false;
+std::function<bool(const volatile bool *)> on_gps_connect;
 uint32_t gps_sleep_duration_ms = 0;
 bool gps_sleep_ok = true;
 std::function<void()> on_gps_sleep_request;
@@ -224,6 +228,7 @@ void reset() {
   gas_read_count = 0;
   gas_fail_read = 0;
   gas_cancel_count = 0;
+  gas_stop_fails_once = false;
   light_sleep_failure = false;
   light_sleep_fallback_count = 0;
   fast_path_timer_only = true;
@@ -241,16 +246,19 @@ void reset() {
   sensor_started = false;
   sensor_stopped = false;
 
+  gps_probe_driver = nullptr;
+  gps_interactive_driver = nullptr;
   gps_started = false;
   gps_stopped = false;
   gps_sleep_requested = false;
   gps_sleeping_started = false;
   gps_sleep_interval_ms = 0;
   gps_sleep_request_count = 0;
-  gps_remaining_ms = 0;
   gps_initial_baud = 0;
   gps_initial_deadline_ms = 0;
-  gps_fast_path_sleep_probe = false;
+  gps_probe_baud = 0;
+  gps_uart_open = false;
+  on_gps_connect = nullptr;
   gps_sleep_duration_ms = 0;
   gps_sleep_ok = true;
   on_gps_sleep_request = nullptr;
@@ -431,7 +439,7 @@ bool SensorManager::read_tvoc_nox_raw(TVOCNOxData &out) {
 bool SensorManager::stop_tvoc_nox_measurement() {
   ++test_spy::gas_cancel_count;
   test_spy::fast_path_events.push_back("gas_stop");
-  return true;
+  return !test_spy::gas_stop_fails_once || test_spy::gas_cancel_count > 1;
 }
 void SensorManager::pm_wake() {}
 Co2CalibrationResult SensorManager::calibrate_co2() { return Co2CalibrationResult::Unsupported; }
@@ -488,15 +496,44 @@ void SensorProducer::request_tvoc_nox_learning_offsets(int /*tvoc_learning_offse
                                                        int /*nox_learning_offset*/) {}
 
 // ============================================================================
+// GPS driver stubs for synchronous boot probes
+// ============================================================================
+
+GpsDriver::GpsDriver(AirgradientSerial &serial) : _serial(serial) {}
+GpsDriver::~GpsDriver() = default;
+
+int GpsDriver::connect(int expected_baud, const volatile bool *cancel) {
+  test_spy::gps_probe_driver = this;
+  test_spy::gps_probe_baud = expected_baud;
+  test_spy::gps_uart_open = !test_spy::on_gps_connect || test_spy::on_gps_connect(cancel);
+  return test_spy::gps_uart_open ? expected_baud : 0;
+}
+
+bool GpsDriver::request_sleep(uint32_t duration_ms) {
+  test_spy::fast_path_events.push_back("gps_sleep");
+  test_spy::gps_sleep_requested = true;
+  ++test_spy::gps_sleep_request_count;
+  test_spy::gps_sleep_duration_ms = duration_ms;
+  if (test_spy::on_gps_sleep_request) {
+    test_spy::on_gps_sleep_request();
+  }
+  return test_spy::gps_uart_open && duration_ms != 0 && test_spy::gps_sleep_ok;
+}
+
+void GpsDriver::end() { test_spy::gps_uart_open = false; }
+
+// ============================================================================
 // GpsService stubs
 // ============================================================================
 
 GpsService::GpsService(GpsDriver &driver, RtosQueueHandle event_queue, const Config &config)
     : _driver(driver), _event_queue(event_queue), _config(config), _baud_rate(config.expected_baud),
       _wake_deadline_ms(config.wake_deadline_ms) {
+  if (event_queue) {
+    test_spy::gps_interactive_driver = &driver;
+  }
   test_spy::gps_initial_baud = config.expected_baud;
   test_spy::gps_initial_deadline_ms = config.wake_deadline_ms;
-  test_spy::gps_fast_path_sleep_probe = config.fast_path_sleep_probe;
 }
 
 GpsService::~GpsService() = default;
@@ -517,25 +554,6 @@ bool GpsService::maintain_sleep(uint32_t interval_ms) {
 }
 
 void GpsService::stop() { test_spy::gps_stopped = true; }
-
-bool GpsService::request_sleep(uint32_t duration_ms) {
-  test_spy::fast_path_events.push_back("gps_sleep");
-  test_spy::gps_sleep_requested = true;
-  ++test_spy::gps_sleep_request_count;
-  test_spy::gps_sleep_duration_ms = duration_ms;
-  if (test_spy::on_gps_sleep_request) {
-    test_spy::on_gps_sleep_request();
-  }
-  if (duration_ms == 0 || _wake_deadline_ms > RTOS::get_retained_time_ms() ||
-      !test_spy::gps_sleep_ok) {
-    return false;
-  }
-  test_spy::gps_remaining_ms = duration_ms;
-  _wake_deadline_ms = RTOS::get_retained_time_ms() + duration_ms;
-  return true;
-}
-uint32_t GpsService::sleep_remaining_ms() const { return test_spy::gps_remaining_ms; }
-uint64_t GpsService::sleep_deadline_ms() const { return _wake_deadline_ms; }
 
 GpsData GpsService::get_latest_fix() const { return GpsData{}; }
 
@@ -753,13 +771,14 @@ void PowerService::enter_sleep(uint32_t sleep_duration_ms) {
 bool PowerService::enter_light_sleep(uint32_t sleep_duration_ms, bool wake_on_button) {
   ++test_spy::light_sleep_count;
   test_spy::light_sleep_duration_ms = sleep_duration_ms;
-  if (!wake_on_button) {
+  if (test_spy::pm_power_enabled) {
+    test_spy::fast_path_timer_only = !wake_on_button;
     test_spy::fast_path_events.push_back("sleep");
     if (test_spy::light_sleep_failure) {
       ++test_spy::light_sleep_fallback_count;
       RTOS::delay_ms(sleep_duration_ms);
     } else if (test_spy::light_sleep_callback) {
-      (void)test_spy::light_sleep_callback();
+      return test_spy::light_sleep_callback() && wake_on_button;
     } else {
       RTOS::delay_ms(sleep_duration_ms);
     }
