@@ -60,7 +60,8 @@ public:
   /// Listen for valid NMEA at the expected baud, then try the other baud.
   /// Returns the responding baud, or zero if neither responds. Leaves UART open
   /// on success. Does not change receiver configuration or baud.
-  int connect(int expected_baud);
+  /// Cancellation stops polling, closes the UART and skips the alternate baud.
+  int connect(int expected_baud, const volatile bool *cancel = nullptr);
 
   /// Send the 115200 command over the currently open UART, drain TX, allow
   /// processing, then reopen the host UART at MODULE_ACTIVE_BAUD. Requires an

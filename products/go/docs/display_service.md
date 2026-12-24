@@ -70,7 +70,7 @@ expander-controlled NAND CS.
 |---|---|---|
 | `init(initial, defer_refresh=false)` | Depends | Init driver + u8g2, render initial frame. See below. |
 | `update(values, wait)` | No* | Render frame, signal worker. `wait=true` blocks until any prior worker job clears so the new frame queues without being dropped (does **not** wait for the new frame to finish painting; use `flush()` for that). |
-| `update_sync(values)` | Yes | Render + SPI inline; used by fast-path and factory rendering |
+| `update_sync(values)` | Yes | Render and transfer inline for charging-only and factory screens |
 | `flush()` | Yes | Spin until `_worker_busy` clears so the queued refresh has finished attempting to paint. It does not report hardware success. Cheap polling with `RTOS::delay_ms(1)`, mirroring `clear()` / `stop()`. Used by every session transition that gates a fixed-duration on-screen dwell (the 500 ms STA `Connected!` hold, the 1.5 s provisioning `Connected!` hold, the `SwitchingTransport` ack, both leave-session renders) and by shutdown before the post-paint power-off dwell. MUST NOT be called from the display worker task itself. |
 | `clear()` | Yes | Clear display to white via full refresh |
 | `deep_sleep()` | Yes | Put SSD1680 into deep sleep mode 1 |
@@ -84,8 +84,12 @@ bool init(const DisplayValues &initial, bool defer_refresh = false);
 
 | `defer_refresh` | Behavior |
 |---|---|
-| `false` (default) | Synchronous: renders frame, performs full SPI refresh (~3 s), then starts worker. Used by the timer-wake path when initializing its frame. |
-| `true` | Deferred: renders and reserves the framebuffer, marks a full refresh pending, starts the worker, and immediately signals it to run the initial refresh in the background. Returns after worker creation and notification without waiting for painting. Used by button-wake and interactive boots with no painted frame. |
+| `false` (default) | Render the frame, perform a full SPI refresh (~3 s), then start the worker. Used for the locked timer-wake frame. |
+| `true` | Render and reserve the framebuffer, then start and signal the worker to refresh in the background. Used for the first unlocked frame on button wake or timer unlock, and for the cold-boot splash. |
+
+If Power arrives during a locked timer-wake refresh, the refresh finishes
+first. The [unlocked frame](hardware_init.md#promotion-handoff) then uses
+`update(home, true)` on the existing worker.
 
 When `defer_refresh=true`, `init()` does not wait for the SPI refresh to finish;
 the worker may already be running when it returns.

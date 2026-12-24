@@ -103,8 +103,9 @@ Before writing a point, `append_route_point()` checks `is_fix_valid()`. If the
 fix is `NoFix`, it stores `GPS_LATITUDE_INVALID`, `GPS_LONGITUDE_INVALID`, and
 `GPS_ALTITUDE_INVALID` instead of any coordinates retained by the GPS driver.
 The timestamp, sensor readings, battery, and GPS fix metadata are preserved.
-Valid 2D/3D fixes keep their coordinates. Timer wakes update the chart cache and,
-when enabled, measurement logs; they do not record route points.
+Valid 2D/3D fixes keep their coordinates. Completed timer-wake readings enter
+the chart cache. Power can skip the [optional log append](orchestrator.md#measurement-logging).
+Timer wakes never record route points.
 
 Existing records are unchanged. BLE History continues exporting stored fields
 through its existing encoder; newly written no-fix points contain invalid

@@ -4,7 +4,6 @@
 #include "go_display.h"
 #include "go_power.h"
 #include "go_types.h"
-#include "measures_types.h"
 
 class GoApp {
 public:
@@ -20,8 +19,7 @@ private:
   void run_charging_only(const BmsStatus &initial_status);
   void run_fast_path(const RtcAppState &state);
   void run_button_wake_path(const RtcAppState &state);
-  void run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff handoff,
-                       const char *boot_message = nullptr);
+  void run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff handoff);
 
   /// Dedicated factory fuel-gauge learning path. Entered from run() before
   /// select_boot_path() when a learning run is armed/resumed. Brings up the
@@ -30,23 +28,7 @@ private:
 
   /// Try BMS initialization twice to recover transient communication failures.
   bool init_bms_with_retry();
-  bool prepare_gps_for_sleep(RtcAppState &state, bool probe_receiver = false);
-
-  // --- Testable fast-path core ---
-
-  struct FastPathResult {
-    enum class Outcome { Sleep, Promote, Shutdown };
-    Outcome outcome;
-    BootHandoff handoff;
-    MeasuresAGo measures;
-    bool has_measures;
-    uint32_t sleep_duration_ms;    ///< Valid when outcome == Sleep
-    bool sensors_warm;             ///< RTC persistence before sleep
-    uint64_t gps_wake_deadline_ms; ///< Updated by either inactive GPS sleep request
-  };
-
-  FastPathResult execute_fast_path(const RtcAppState &state, const volatile bool &button_flag,
-                                   const RtcDisplaySnapshot *snapshot, bool snapshot_valid);
+  bool prepare_gps_for_sleep(RtcAppState &state);
 
   GoBoard &_board;
 
@@ -67,14 +49,6 @@ BootPath select_boot_path(WakeCause cause, const RtcAppState &state, bool chargi
 // Pure utility functions
 // ---------------------------------------------------------------------------
 
-/// Convert shared Measures to product-specific MeasuresAGo.
-MeasuresAGo measures_to_ago(const Measures &m);
-
-/// Build DisplayValues for the fast-path locked dashboard.
-DisplayValues build_fast_path_display(const MeasuresAGo &measures, const PowerSnapshot &bms,
-                                      const GoSettings &settings, bool wifi_fallback = false,
-                                      int64_t utc_seconds = 0);
-
 /// Build DisplayValues for button-wake early paint (snapshot-based).
 DisplayValues build_wake_values(const RtcDisplaySnapshot &snapshot, bool snapshot_valid,
                                 int64_t utc_seconds = 0);
@@ -85,7 +59,3 @@ DisplayValues build_boot_splash_values(LockState lock_state);
 
 /// Splash text. Kept in sync with the UIManager seed via show_info().
 inline constexpr const char *BOOT_SPLASH_TEXT = "Getting Ready";
-
-/// Determine whether GPS should be active based on settings and RTC state.
-/// Used when preparing GPS sleep and starting interactive services.
-bool is_gps_active_at_boot(const GoSettings &settings, const RtcAppState &state);

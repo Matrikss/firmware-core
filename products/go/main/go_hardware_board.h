@@ -7,6 +7,7 @@
 #include <driver/i2c_master.h>
 
 class AgClient;
+class AirgradientUART;
 class BQ25629Bms;
 class FuelGaugeDevice;
 class SPS30;
@@ -38,6 +39,7 @@ public:
   GoSettings load_settings() override;
   BmsDevice *bms() override;
   SensorManager &sensors(bool warm) override;
+  GpsDriver &gps_driver() override;
   StorageService &storage() override;
   DisplayService &display() override;
   LedService &led_service() override;
@@ -52,7 +54,6 @@ public:
   AgClient &ag_client() override;
 
   // --- Per-call factories ---
-  GpsDriver *new_gps_driver() override;
   CapTouchSensor *new_touch_sensor() override;
   GoInputConfig input_config() override;
   AccelSensor *new_accel_sensor() override;
@@ -102,6 +103,8 @@ private:
   SPS30 *_pm_fan = nullptr; // dedicated PM-fan load for factory learning discharge
   bool _pm_fan_inited = false;
   SensorManager *_sensor_manager = nullptr;
+  AirgradientUART *_gps_uart = nullptr;
+  GpsDriver *_gps_driver = nullptr;
   StorageService *_storage = nullptr;
   DisplayService *_display = nullptr;
   LP5036 *_lp5036 = nullptr;

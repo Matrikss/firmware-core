@@ -11,7 +11,6 @@
  */
 
 #include "go_app.h"
-#include "go_display_chart.h"
 
 #include <cstdio>
 
@@ -30,7 +29,6 @@ enum esp_reset_reason_t { ESP_RST_UNKNOWN = 0 };
 inline esp_reset_reason_t esp_reset_reason() { return ESP_RST_UNKNOWN; }
 #endif
 #include "go_ble.h"
-#include "go_ble_advertisement.h"
 #include "accel/accel_service.h"
 #include "go_buzzer.h"
 #include "go_cloud.h"
@@ -38,6 +36,7 @@ inline esp_reset_reason_t esp_reset_reason() { return ESP_RST_UNKNOWN; }
 #include "fg_learning/fg_learning_runner.h"
 #endif
 #include "go_events.h"
+#include "go_fast_path.h"
 #include "go_input.h"
 #include "go_local_api.h"
 #include "go_melody_sync.h"
@@ -54,29 +53,19 @@ inline esp_reset_reason_t esp_reset_reason() { return ESP_RST_UNKNOWN; }
 #include "go_wifi.h"
 #include "services/wifi_manager.h"
 
+#include "gps/gps_driver.h"
 #include "gps/gps_service.h"
-#include "measurement_corrections.h"
 #include "retained_uptime.h"
 #include "rtos.h"
 #include "serial_command/serial_command.h"
 #include "services/local_server.h"
 #include "services/sensor_manager.h"
 
-static constexpr uint32_t WIFI_RECOVERY_SCAN_TIMEOUT_MS = 10000;
-
 static constexpr const char *TAG = "app";
 
 // HTTP host for WiFi pull OTA. Mirrors AgClient's (private) default cloud
 // domain; keep in sync with the Cloud service host.
 static constexpr const char *OTA_HTTP_DOMAIN = "hw.airgradient.com";
-
-// Offline SGP41 acquisition timing belongs to Go.
-static constexpr uint32_t FAST_PATH_GAS_CONDITIONING_MS = 10000;
-static constexpr uint32_t FAST_PATH_GAS_SAMPLE_INTERVAL_MS = 500;
-static constexpr uint32_t FAST_PATH_LIGHT_SLEEP_MIN_MS = 1000;
-// Leave room for waking and issuing the raw command before conditioning expires.
-static constexpr uint32_t FAST_PATH_GAS_WAKE_MARGIN_MS = 100;
-static constexpr uint32_t FAST_PATH_BLE_ADVERTISING_INTERVAL_US = 50000;
 
 /// A transient BMS communication failure gets one same-boot retry.
 static constexpr uint8_t BMS_INIT_MAX_ATTEMPTS = 2;
@@ -88,68 +77,6 @@ static constexpr uint32_t CHARGING_ONLY_POLL_INTERVAL_MS = 2000;
 static constexpr uint32_t BOOT_FEEDBACK_DELAY_MS = 500;
 
 namespace {
-struct FastPathWifiScan {
-  WifiManager *manager = nullptr;
-  RtosQueueHandle result = nullptr;
-  char ssid[33] = {};
-  uint64_t deadline_ms = 0;
-};
-
-WifiScanBand saved_network_scan_band(WifiManager &manager) {
-  WifiSavedNetwork saved[WIFI_MAX_SAVED_NETWORKS];
-  const uint8_t count = manager.list_saved_networks(saved, WIFI_MAX_SAVED_NETWORKS);
-  bool has_2g = false;
-  bool has_5g = false;
-  for (uint8_t i = 0; i < count; ++i) {
-    switch (saved[i].last_band) {
-    case WifiBand::Ghz2_4:
-      has_2g = true;
-      break;
-    case WifiBand::Ghz5:
-      has_5g = true;
-      break;
-    default:
-      return WifiScanBand::Both;
-    }
-  }
-  if (has_2g == has_5g) {
-    return WifiScanBand::Both;
-  }
-  return has_2g ? WifiScanBand::Ghz2_4 : WifiScanBand::Ghz5;
-}
-
-void finish_wifi_scan(FastPathWifiScan &scan, const volatile bool &button_pressed,
-                      uint32_t max_wait_ms) {
-  if (scan.manager == nullptr) {
-    return;
-  }
-  if (scan.result != nullptr) {
-    const uint64_t now = RTOS::get_time_ms();
-    uint32_t remaining_ms = 0;
-    if (!button_pressed && scan.deadline_ms > now) {
-      remaining_ms = static_cast<uint32_t>(scan.deadline_ms - now);
-    }
-    (void)RTOS::queue_receive(scan.result, scan.ssid, std::min(max_wait_ms, remaining_ms));
-  }
-  if (scan.manager->set_mode(WifiMode::Off) != WifiStatus::Ok) {
-    AG_LOGW(TAG, "fast-path: Wi-Fi stop failed; continuing");
-  }
-  scan.manager->set_on_scan_complete(nullptr);
-  RTOS::queue_delete(scan.result);
-  scan.result = nullptr;
-  scan.manager = nullptr;
-}
-
-void wait_for_warmup(PowerService &power, FastPathWifiScan &scan,
-                     const volatile bool &button_pressed, uint32_t duration_ms) {
-  const uint64_t until = RTOS::get_time_ms() + duration_ms;
-  finish_wifi_scan(scan, button_pressed, duration_ms);
-  const uint64_t now = RTOS::get_time_ms();
-  if (now < until) {
-    power.enter_light_sleep(static_cast<uint32_t>(until - now), false);
-  }
-}
-
 Screen charging_screen(const BmsStatus &status, Screen current) {
   if (!status.is_charging_state_valid()) {
     return current;
@@ -217,12 +144,11 @@ bool GoApp::init_bms_with_retry() {
   return false;
 }
 
-static int expected_gps_baud_at_boot(WakeCause cause, const GoSettings &settings,
-                                     const RtcAppState &state) {
+static int expected_gps_baud_at_boot(WakeCause cause, const GoSettings &settings) {
   if (cause == WakeCause::PowerOn) {
     return GpsDriver::MODULE_DEFAULT_BAUD;
   }
-  if (is_gps_active_at_boot(settings, state)) {
+  if (GoRuntimePolicy{settings}.gps_active()) {
     return GpsDriver::MODULE_ACTIVE_BAUD;
   }
   return GpsDriver::MODULE_DEFAULT_BAUD;
@@ -318,6 +244,36 @@ bool GoApp::detect_charging_only_boot(BmsStatus &status, bool requested) {
   return false;
 }
 
+bool GoApp::prepare_gps_for_sleep(RtcAppState &state) {
+  const auto settings = _board.load_settings();
+  if (!settings.onboarding_done) {
+    return false; // Leave the receiver available for manufacturing diagnostics.
+  }
+  if (GoRuntimePolicy{settings}.gps_active()) {
+    state.gps_wake_deadline_ms = 0;
+    return false;
+  }
+  const uint64_t now = RTOS::get_retained_time_ms();
+  if (state.gps_wake_deadline_ms > now) {
+    return true;
+  }
+  const auto interval_ms = static_cast<uint32_t>(settings.idle_interval_seconds) * 1000;
+  auto &gps = _board.gps_driver();
+  if (interval_ms == 0 || !gps.connect(GpsDriver::MODULE_DEFAULT_BAUD)) {
+    AG_LOGW(TAG, "GPS sleep request failed");
+    return false;
+  }
+  const bool sent = gps.request_sleep(interval_ms);
+  if (sent) {
+    state.gps_wake_deadline_ms = RTOS::get_retained_time_ms() + interval_ms;
+    AG_LOGI(TAG, "GPS sleep command sent");
+  } else {
+    AG_LOGW(TAG, "GPS sleep request failed");
+  }
+  gps.end();
+  return sent;
+}
+
 void GoApp::run_charging_only(const BmsStatus &initial_status) {
   AG_LOGI(TAG, "charging-only boot");
   const auto &gpio = _board.gpio_hal();
@@ -403,42 +359,6 @@ void GoApp::run_factory_learning_path(const RtcAppState & /*state*/) {
 // Fast-path boot (timer wake, locked)
 // ===========================================================================
 
-bool GoApp::prepare_gps_for_sleep(RtcAppState &state, bool probe_receiver) {
-  const auto settings = _board.load_settings();
-  if (!settings.onboarding_done) {
-    return false; // Leave the receiver available for manufacturing diagnostics.
-  }
-  if (is_gps_active_at_boot(settings, state)) {
-    state.gps_wake_deadline_ms = 0;
-    return false;
-  }
-  const uint64_t now = RTOS::get_retained_time_ms();
-  if (state.gps_wake_deadline_ms > now) {
-    return true;
-  }
-  const bool probe_after_wake = probe_receiver;
-  auto *driver = _board.new_gps_driver();
-  if (driver != nullptr) {
-    // The retained sleep has expired. Probe before issuing the next request.
-    GpsService service(*driver, nullptr,
-                       {.wake_deadline_ms = probe_after_wake ? 0 : state.gps_wake_deadline_ms,
-                        .fast_path_sleep_probe = probe_after_wake});
-    if (probe_after_wake) {
-      AG_LOGI(TAG, "Timer wake: probing GPS before long sleep");
-    }
-    if (service.request_sleep(static_cast<uint32_t>(settings.idle_interval_seconds) * 1000)) {
-      state.gps_wake_deadline_ms = service.sleep_deadline_ms();
-      AG_LOGI(TAG, "GPS sleep command sent");
-      return true;
-    } else if (probe_after_wake) {
-      AG_LOGI(TAG, "GPS probe/sleep not completed; retaining previous deadline");
-    } else {
-      AG_LOGW(TAG, "GPS sleep request failed");
-    }
-  }
-  return false;
-}
-
 void GoApp::run_fast_path(const RtcAppState &state) {
   AG_LOGI(TAG, "run_fast_path: entering fast-path boot (sensors_warm=%d)",
           state.has_flag(RtcAppFlag::SensorsWarm));
@@ -447,32 +367,47 @@ void GoApp::run_fast_path(const RtcAppState &state) {
   // ISR for button detection during blocking operations.
   volatile bool button_pressed = false;
   _board.install_button_isr(PIN_BUTTON_POWER, &button_pressed);
+  if (_board.gpio_hal().get_level(PIN_BUTTON_POWER) == 0) {
+    button_pressed = true;
+  }
 
   _board.ulp_stop();
 
   // Load snapshot here so it stays on this (non-returning) stack.
-  // execute_fast_path may reference it via pointer in the handoff.
   RtcDisplaySnapshot snapshot{};
-  bool snapshot_valid = load_rtc_display_snapshot(&snapshot);
+  const auto *saved_display = load_rtc_display_snapshot(&snapshot) ? &snapshot : nullptr;
 
-  auto result = execute_fast_path(state, button_pressed, &snapshot, snapshot_valid);
+  const uint32_t boot_ms = static_cast<uint32_t>(RTOS::get_time_ms());
+
+  // NVS must be ready before loading settings.
+  _board.init_core();
+  _board.init_fuel_gauge();
+  if (!init_bms_with_retry()) {
+    AG_LOGW(TAG, "fast-path continuing without BMS");
+  }
+  _board.release_gpio_holds();
+
+  GoFastPath path(_board, button_pressed);
+  auto result = path.run(state, boot_ms, saved_display);
 
   _board.remove_button_isr(PIN_BUTTON_POWER);
 
-  if (result.outcome == FastPathResult::Outcome::Shutdown) {
+  if (result.outcome == GoFastPath::Result::Outcome::Shutdown) {
     _board.power().shutdown();
     return;
   }
 
+  // Include an edge that arrived between the last state and ISR removal.
+  if (button_pressed && !result.handoff.suppress_wake_press) {
+    result.unlock(saved_display);
+  }
   RtcAppState save = state;
   save.set_flag(RtcAppFlag::SensorsWarm, result.sensors_warm);
   save.gps_wake_deadline_ms = result.gps_wake_deadline_ms;
-  if (result.has_measures) {
-    save.measurement_log_sequence = _board.storage().current_measurement_log();
-  }
+  save.measurement_log_sequence = result.measurement_log_sequence;
 
-  if (result.outcome == FastPathResult::Outcome::Sleep) {
-    if (result.has_measures) {
+  if (result.outcome == GoFastPath::Result::Outcome::Sleep) {
+    if (result.handoff.measurement_completed) {
       _board.display().stop();
       _board.display().deep_sleep();
     }
@@ -486,8 +421,7 @@ void GoApp::run_fast_path(const RtcAppState &state) {
 
   _board.power().save_state(save);
 
-  if (result.outcome == FastPathResult::Outcome::Promote && _board.bms() == nullptr &&
-      !init_bms_with_retry()) {
+  if (_board.bms() == nullptr && !init_bms_with_retry()) {
     AG_LOGE(TAG, "BMS unavailable during fast-path promotion; restarting");
     _board.restart();
     return;
@@ -495,284 +429,15 @@ void GoApp::run_fast_path(const RtcAppState &state) {
 
   // Promotion to interactive — wire fast_path_measures pointer into
   // result struct (lives on this non-returning stack).
-  if (result.has_measures) {
+  if (result.handoff.measurement_completed) {
     result.handoff.fast_path_measures = &result.measures;
+    if (result.handoff.initial_lock_state == LockState::Unlocked) {
+      path.paint_unlocked(result);
+    }
   }
 
   AG_LOGI(TAG, "fast-path promoting to interactive (button=%d)", static_cast<int>(button_pressed));
   run_interactive(WakeCause::Timer, save, result.handoff);
-}
-
-// ===========================================================================
-// GoApp::execute_fast_path() — testable core
-// ===========================================================================
-
-GoApp::FastPathResult GoApp::execute_fast_path(const RtcAppState &state,
-                                               const volatile bool &button_pressed,
-                                               const RtcDisplaySnapshot *snapshot,
-                                               bool snapshot_valid) {
-  const uint32_t boot_time_ms = static_cast<uint32_t>(RTOS::get_time_ms());
-
-  // --- Core init (NVS must be ready before load_settings) ---
-  _board.init_core();
-  _board.init_fuel_gauge();
-  if (!init_bms_with_retry()) {
-    AG_LOGW(TAG, "fast-path continuing without BMS");
-  }
-  _board.release_gpio_holds();
-  GoSettings settings = _board.load_settings();
-  FastPathWifiScan wifi_scan;
-  if (settings.wifi_enabled && !button_pressed && _board.wifi_manager().has_saved_networks()) {
-    wifi_scan.manager = &_board.wifi_manager();
-    wifi_scan.result = RTOS::queue_create(1, sizeof(wifi_scan.ssid));
-    if (wifi_scan.result != nullptr && wifi_scan.manager->initialize() == WifiStatus::Ok &&
-        wifi_scan.manager->set_mode(WifiMode::Sta) == WifiStatus::Ok) {
-      WifiScanConfig scan_config;
-      scan_config.band = saved_network_scan_band(*wifi_scan.manager);
-      wifi_scan.manager->set_on_scan_complete(
-          [manager = wifi_scan.manager, result = wifi_scan.result](const WifiScanEntry *results,
-                                                                   uint16_t count) {
-            char ssid[33] = {};
-            manager->select_saved_network(results, count, ssid);
-            RTOS::queue_send(result, ssid);
-          });
-      const uint64_t scan_started_ms = RTOS::get_time_ms();
-      if (wifi_scan.manager->start_scan(scan_config) == WifiStatus::Ok) {
-        wifi_scan.deadline_ms = scan_started_ms + WIFI_RECOVERY_SCAN_TIMEOUT_MS;
-      }
-    }
-  }
-  _board.power().set_pm_power(true);
-  const bool sensors_warm = state.has_flag(RtcAppFlag::SensorsWarm);
-  SensorManager &sm = _board.sensors(sensors_warm);
-  const uint64_t pm_ready_ms =
-      sensors_warm ? 0 : RTOS::get_time_ms() + CONFIG_SENSOR_WARMUP_DURATION_MS;
-
-  bool pm_sleep_attempted = false;
-
-  // GPS sleep probing overlaps PM warmup, outside gas conditioning.
-  // Preserve an unexpired receiver sleep deadline.
-  RtcAppState gps_state = state;
-  const bool gps_sleep_sent = prepare_gps_for_sleep(gps_state, true);
-
-  PowerService &power = _board.power();
-  TVOCNOxData gas{};
-  const uint64_t conditioning_end_ms = RTOS::get_time_ms() + FAST_PATH_GAS_CONDITIONING_MS;
-  if (sm.start_tvoc_nox_conditioning()) {
-    const uint64_t wake_at_ms = conditioning_end_ms - FAST_PATH_GAS_WAKE_MARGIN_MS;
-    const uint64_t now = RTOS::get_time_ms();
-    if (now < wake_at_ms) {
-      wait_for_warmup(power, wifi_scan, button_pressed, static_cast<uint32_t>(wake_at_ms - now));
-    }
-
-    // Raw-only acquisition discards the first sample, then retains the next.
-    TVOCNOxData discard{};
-    if (RTOS::get_time_ms() < conditioning_end_ms && sm.read_tvoc_nox_raw(discard)) {
-      RTOS::delay_ms(FAST_PATH_GAS_SAMPLE_INTERVAL_MS);
-      (void)sm.read_tvoc_nox_raw(gas);
-    }
-    if (!sm.stop_tvoc_nox_measurement()) {
-      AG_LOGE(TAG, "fast-path: gas heater shutdown failed");
-    }
-  }
-
-  // Normally gas conditioning covers PM warmup too. This only waits when gas
-  // is absent or acquisition ended early, and PM was not already warm.
-  const uint64_t now = RTOS::get_time_ms();
-  if (now < pm_ready_ms) {
-    const uint32_t remaining_ms = static_cast<uint32_t>(pm_ready_ms - now);
-    if (remaining_ms < FAST_PATH_LIGHT_SLEEP_MIN_MS) {
-      RTOS::delay_ms(remaining_ms);
-    } else {
-      wait_for_warmup(power, wifi_scan, button_pressed, remaining_ms);
-    }
-  }
-
-  // --- One-shot measurement ---
-  MeasuresAGo ago{};
-  Measures measures = sm.start_measures(1, SensorGroup::PM | SensorGroup::Other);
-  measures.tvoc_nox = gas;
-  ago = measures_to_ago(measures);
-  AG_LOGI(TAG,
-          "fast-path: temp=%.1f hum=%.1f pm25=%.1f co2=%d tvoc=%d nox=%d "
-          "tvoc_raw=%d nox_raw=%d pres=%.1f",
-          ago.temp_hum_a.temperature, ago.temp_hum_a.humidity, ago.pm_a.pm_25, ago.co2.co2,
-          ago.tvoc_nox.tvoc_index, ago.tvoc_nox.nox_index, ago.tvoc_nox.tvoc_raw,
-          ago.tvoc_nox.nox_raw, ago.pressure.pressure);
-
-  const uint32_t awake_ms = static_cast<uint32_t>(RTOS::get_time_ms()) - boot_time_ms;
-  const auto preliminary_sleep = power.decide_sleep(
-      settings, LockState::Locked, TrackingState::Idle, awake_ms, settings.wifi_enabled);
-  // No extra scan wait after measurement, including cycles with no warmup wait.
-  finish_wifi_scan(wifi_scan, button_pressed, 0);
-  const bool wifi_found = wifi_scan.ssid[0] != '\0';
-  if (!wifi_found && preliminary_sleep.type == PowerService::SleepType::Deep &&
-      !power.should_hold_pm_sensor(preliminary_sleep.duration_ms)) {
-    pm_sleep_attempted = true;
-    if (!sm.pm_sleep()) {
-      AG_LOGW(TAG, "fast-path: PM sleep failed; next cycle requires full preparation");
-    }
-  }
-
-  // --- Storage + cache ---
-  StorageService &stor = _board.storage();
-  stor.cache_measurement(ago);
-  stor.backup_cache();
-
-  // --- Display + sleep decision ---
-  const PowerSnapshot power_snapshot = power.poll_bms();
-  if (settings.log_measurements) {
-    const bool resumed = state.measurement_log_sequence == 0 ||
-                         stor.resume_measurements(state.measurement_log_sequence);
-    MeasurementLogRecord record{};
-    record.timestamp = time(nullptr);
-    record.sensors = ago;
-    record.battery_percentage = power_snapshot.battery_percentage;
-    if (!resumed || !stor.append_measurement(record)) {
-      AG_LOGE(TAG, "fast-path measurement log append failed");
-    }
-    if (!stor.close_measurements()) {
-      AG_LOGE(TAG, "fast-path measurement log sync failed");
-    }
-  }
-  DisplayService &disp = _board.display();
-  DisplayValues values =
-      build_fast_path_display(ago, power_snapshot, settings, settings.wifi_enabled, time(nullptr));
-  values.header.connectivity.wifi_enabled = settings.wifi_enabled;
-  values.header.connectivity.wifi_connected = false;
-  // Rendering is synchronous even when panel refresh is deferred. Keep the
-  // sample buffer alive through init() and the saved display snapshot.
-  float chart_samples[DISPLAY_CHART_BUF_SIZE]{};
-  if (values.chart_metric() != Metric::None) {
-    MeasuresAGo cache[DISPLAY_CHART_BUF_SIZE];
-    const uint16_t count = stor.read_cache(cache, DISPLAY_CHART_BUF_SIZE);
-    const auto corrections =
-        effective_measurement_corrections(settings, TrackingState::Idle, settings.wifi_enabled);
-    for (uint16_t i = 0; i < count; ++i) {
-      cache[i] = apply_measurement_corrections(cache[i], corrections);
-    }
-    populate_display_chart(values.home.chart, values.chart_metric(), cache,
-                           static_cast<uint8_t>(count), chart_samples);
-  }
-  if (power_snapshot.ship_mode_request == ShipModeRequest::OverTemperature ||
-      power_snapshot.ship_mode_request == ShipModeRequest::UnderTemperature) {
-    values.screen = power_snapshot.ship_mode_request == ShipModeRequest::UnderTemperature
-                        ? Screen::ShutdownTemperatureLow
-                        : Screen::ShutdownTemperature;
-    disp.init(values);
-    return {
-        .outcome = FastPathResult::Outcome::Shutdown,
-        .handoff = {},
-        .measures = ago,
-        .has_measures = true,
-        .sleep_duration_ms = 0,
-        .sensors_warm = false,
-        .gps_wake_deadline_ms = gps_state.gps_wake_deadline_ms,
-    };
-  }
-  // Broadcast raw measurements, matching Portable BLE, while the
-  // synchronous display refresh runs.
-  AgBleServer *broadcast = nullptr;
-  if (!wifi_found && !button_pressed && preliminary_sleep.type == PowerService::SleepType::Deep &&
-      power_snapshot.ship_mode_request == ShipModeRequest::None) {
-    MeasuresAGo advertised = ago;
-    advertised.power.battery_percentage = power_snapshot.battery_percentage;
-    const auto payload =
-        GoBleAdvertisement::manufacturer_data(GoBleAdvertisement::encode(advertised));
-    broadcast = &_board.ble_server();
-    if (!broadcast->init("") ||
-        !broadcast->set_service_list_broadcast(GoBleAdvertisement::SERVICE_UUID, payload.data(),
-                                               payload.size()) ||
-        !broadcast->set_advertising_interval(FAST_PATH_BLE_ADVERTISING_INTERVAL_US) ||
-        !broadcast->start_advertising()) {
-      AG_LOGW(TAG, "fast-path: BLE broadcast setup failed");
-      broadcast->deinit();
-      broadcast = nullptr;
-    }
-  }
-
-  disp.init(values);
-
-  if (broadcast != nullptr) {
-    if (!broadcast->stop_advertising()) {
-      AG_LOGW(TAG, "fast-path: BLE broadcast stop failed");
-    }
-    broadcast->deinit();
-  }
-
-  uint32_t final_awake_ms = static_cast<uint32_t>(RTOS::get_time_ms()) - boot_time_ms;
-  auto decision = power.decide_sleep(settings, LockState::Locked, TrackingState::Idle,
-                                     final_awake_ms, settings.wifi_enabled);
-  if (!wifi_found && !button_pressed && decision.type == PowerService::SleepType::Deep &&
-      (!gps_sleep_sent || gps_state.gps_wake_deadline_ms <= RTOS::get_retained_time_ms())) {
-    // Retry before the final sleep calculation so probing consumes this interval.
-    prepare_gps_for_sleep(gps_state, true);
-    final_awake_ms = static_cast<uint32_t>(RTOS::get_time_ms()) - boot_time_ms;
-    decision = power.decide_sleep(settings, LockState::Locked, TrackingState::Idle, final_awake_ms,
-                                  settings.wifi_enabled);
-  }
-  bool warm = false;
-
-  if (!wifi_found && decision.type == PowerService::SleepType::Deep) {
-    warm = !pm_sleep_attempted && power.should_hold_pm_sensor(decision.duration_ms);
-    if (!warm && !pm_sleep_attempted) {
-      // Long sleep: stop the PM fan for the sleep window. Next boot's
-      // init() wakes the sensor and re-warms (sensors_warm=false).
-      if (!sm.pm_sleep()) {
-        AG_LOGW(TAG, "fast-path: PM sleep failed; next cycle requires full preparation");
-      }
-    }
-  }
-
-  // Observe the latched button once, after acquisition, storage, and display.
-  const bool button_caused = button_pressed;
-  if (!wifi_found && !button_caused && decision.type == PowerService::SleepType::Deep) {
-    return {
-        .outcome = FastPathResult::Outcome::Sleep,
-        .handoff = {},
-        .measures = ago,
-        .has_measures = true,
-        .sleep_duration_ms = decision.duration_ms,
-        .sensors_warm = warm,
-        .gps_wake_deadline_ms = gps_state.gps_wake_deadline_ms,
-    };
-  }
-
-  // --- Build promotion handoff ---
-  //
-  // NOTE: handoff.fast_path_measures is NOT set here.  The MeasuresAGo
-  // value is returned in FastPathResult::measures.  The caller
-  // (run_fast_path) sets fast_path_measures to point into the result
-  // struct, which lives on the caller's non-returning stack.
-
-  BootHandoff handoff{};
-  handoff.measurement_completed = true;
-  handoff.measurement_started_ms = boot_time_ms;
-  handoff.wifi_state = wifi_found ? BootWifiState::NetworkFound : BootWifiState::Off;
-  if (wifi_found) {
-    std::memcpy(handoff.wifi_ssid, wifi_scan.ssid, sizeof(handoff.wifi_ssid));
-  }
-  // fast_path_measures left null — caller wires the pointer (see note above)
-
-  if (button_caused) {
-    handoff.initial_lock_state = LockState::Unlocked;
-    handoff.suppress_wake_press = true;
-    handoff.display_snapshot = snapshot_valid ? snapshot : nullptr;
-    handoff.display_painted = false;
-  } else {
-    handoff.initial_lock_state = LockState::Locked;
-    handoff.display_painted = true;
-  }
-
-  return {
-      .outcome = FastPathResult::Outcome::Promote,
-      .handoff = handoff,
-      .measures = ago,
-      .has_measures = true,
-      .sleep_duration_ms = 0,
-      .sensors_warm = false,
-      .gps_wake_deadline_ms = gps_state.gps_wake_deadline_ms,
-  };
 }
 
 // ===========================================================================
@@ -833,9 +498,6 @@ void GoApp::run_button_wake_path(const RtcAppState &state) {
 
   SensorManager &sm = _board.sensors();
 
-  // GPS driver (UART — no SPI contention)
-  auto *gps_driver = _board.new_gps_driver();
-
   // Touch sensor (I2C)
   auto *touch = _board.new_touch_sensor();
 
@@ -853,15 +515,15 @@ void GoApp::run_button_wake_path(const RtcAppState &state) {
                              .nox_learning_offset = settings.nox_learning_offset,
                          });
 
-  auto *gps_service = new GpsService(
-      *gps_driver, event_queue,
-      {
-          .baud_rate = GPS_BAUD,
-          .task_stack_size = 4096,
-          .task_priority = 3,
-          .expected_baud = expected_gps_baud_at_boot(WakeCause::Button, settings, state),
-          .wake_deadline_ms = state.gps_wake_deadline_ms,
-      });
+  auto *gps_service =
+      new GpsService(_board.gps_driver(), event_queue,
+                     {
+                         .baud_rate = GPS_BAUD,
+                         .task_stack_size = 4096,
+                         .task_priority = 3,
+                         .expected_baud = expected_gps_baud_at_boot(WakeCause::Button, settings),
+                         .wake_deadline_ms = state.gps_wake_deadline_ms,
+                     });
 
   // InputService: suppress the first ButtonPower event (the wake press)
   auto input_config = _board.input_config();
@@ -991,8 +653,7 @@ void GoApp::run_button_wake_path(const RtcAppState &state) {
 // run_interactive — unified interactive entry
 // ===========================================================================
 
-void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff handoff,
-                            const char *boot_message) {
+void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff handoff) {
   // Timer promotion already distinguishes a background wake from a Power press.
   if (cause != WakeCause::Timer) {
     handoff.initial_lock_state = LockState::Unlocked;
@@ -1002,13 +663,14 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
     handoff.suppress_wake_press = true;
   }
 
-  const char *splash_text = boot_message != nullptr ? boot_message : BOOT_SPLASH_TEXT;
+  const bool timer_unlock =
+      cause == WakeCause::Timer && handoff.initial_lock_state == LockState::Unlocked;
   // --- Early display paint ---
   // Start the e-paper refresh before BMS, sensor, and NAND initialization.
   // V2 needs I2C and the expander first; V1 can defer I2C initialization.
   // The display worker owns SPI while it refreshes.
   bool boot_splash_requested = false;
-  if (!handoff.display_painted) {
+  if (!handoff.display_painted && !(timer_unlock && handoff.fast_path_measures)) {
     if (_board.variant() == BoardVariant::V2) {
       _board.init_buses();
     }
@@ -1022,9 +684,11 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
     } else {
       if (handoff.display_snapshot != nullptr) {
         initial_values = build_wake_values(*handoff.display_snapshot, true, time(nullptr));
+      } else if (timer_unlock) {
+        initial_values = build_wake_values({}, false, time(nullptr));
       } else {
         initial_values = build_boot_splash_values(handoff.initial_lock_state);
-        initial_values.info_text = splash_text;
+        initial_values.info_text = BOOT_SPLASH_TEXT;
         boot_splash_requested = true;
       }
 
@@ -1059,11 +723,17 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
 
   SensorManager &sm = _board.sensors();
 
-  // --- GPS driver for the interactive service ---
-  auto *gps_driver = _board.new_gps_driver();
-
   // --- Touch sensor (never done in fast path) ---
   auto *touch = _board.new_touch_sensor();
+
+  RtosQueueHandle event_queue = RTOS::queue_create(EVENT_QUEUE_DEPTH, sizeof(Event));
+  auto input_config = _board.input_config();
+  input_config.suppress_button_wake = handoff.suppress_wake_press;
+  auto *input_service = new InputService(*touch, _board.gpio_hal(), event_queue, input_config);
+
+  if (timer_unlock) {
+    input_service->start();
+  }
 
   // --- Storage ---
   // NAND shares the display SPI bus. Finish the early splash refresh before
@@ -1071,9 +741,6 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
   DisplayService &disp = _board.display();
   disp.flush();
   StorageService &stor = _board.storage();
-
-  // --- Event queue ---
-  RtosQueueHandle event_queue = RTOS::queue_create(EVENT_QUEUE_DEPTH, sizeof(Event));
 
   std::string serial = _board.serial_number();
   const char *firmware_version = _board.firmware_version();
@@ -1117,17 +784,12 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
                                               .tvoc_learning_offset = settings.tvoc_learning_offset,
                                               .nox_learning_offset = settings.nox_learning_offset});
 
-  auto *gps_service =
-      new GpsService(*gps_driver, event_queue,
-                     {.baud_rate = GPS_BAUD,
-                      .task_stack_size = 4096,
-                      .task_priority = 3,
-                      .expected_baud = expected_gps_baud_at_boot(cause, settings, boot_state),
-                      .wake_deadline_ms = boot_state.gps_wake_deadline_ms});
-
-  auto input_config = _board.input_config();
-  input_config.suppress_button_wake = handoff.suppress_wake_press;
-  auto *input_service = new InputService(*touch, _board.gpio_hal(), event_queue, input_config);
+  auto *gps_service = new GpsService(_board.gps_driver(), event_queue,
+                                     {.baud_rate = GPS_BAUD,
+                                      .task_stack_size = 4096,
+                                      .task_priority = 3,
+                                      .expected_baud = expected_gps_baud_at_boot(cause, settings),
+                                      .wake_deadline_ms = boot_state.gps_wake_deadline_ms});
 
   auto *accel_service = new AccelService(_board.new_accel_sensor(), _board.gpio_hal(), event_queue,
                                          {.pin_int = _board.accel_interrupt_pin()});
@@ -1143,7 +805,7 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
   // Seed UI state after the early splash paint. Orchestrator opens the guide
   // during init for fresh devices; onboarded devices wait for a measurement.
   if (boot_splash_requested) {
-    ui_manager->show_info(splash_text);
+    ui_manager->show_info(BOOT_SPLASH_TEXT);
   }
 
   // --- OtaService (borrows the shared server + PowerService; owns the writer) ---
@@ -1181,7 +843,9 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
 
   // --- Start producer tasks ---
   sensor_producer->start();
-  input_service->start();
+  if (!timer_unlock) {
+    input_service->start();
+  }
   if (!accel_service->start()) {
     AG_LOGW(TAG, "accelerometer worker not started");
   }
@@ -1231,81 +895,6 @@ BootPath select_boot_path(WakeCause cause, const RtcAppState &state, bool chargi
     return BootPath::ButtonWake;
   }
   return BootPath::Interactive;
-}
-
-bool is_gps_active_at_boot(const GoSettings &settings, const RtcAppState &) {
-  return GoRuntimePolicy{settings}.gps_active();
-}
-
-MeasuresAGo measures_to_ago(const Measures &m) {
-  MeasuresAGo ago{};
-  ago.temp_hum_a = m.temp_hum_a;
-  ago.pm_a = m.pm_a;
-  ago.co2 = m.co2;
-  ago.tvoc_nox = m.tvoc_nox;
-  ago.power = m.power;
-  ago.pressure = m.pressure;
-  return ago;
-}
-
-DisplayValues build_fast_path_display(const MeasuresAGo &measures, const PowerSnapshot &bms,
-                                      const GoSettings &settings, bool wifi_fallback,
-                                      int64_t utc_seconds) {
-  const MeasuresAGo corrected = apply_measurement_corrections(
-      measures, effective_measurement_corrections(settings, TrackingState::Idle, wifi_fallback));
-  DisplayValues v{};
-
-  if (corrected.co2.is_valid()) {
-    v.home.readings.co2_ppm = corrected.co2.co2;
-  }
-  if (corrected.pm_a.is_pm_25_valid()) {
-    v.home.readings.pm25_ugm3 = corrected.pm_a.pm_25;
-  }
-  if (corrected.temp_hum_a.is_temp_valid()) {
-    v.home.readings.temperature_c = corrected.temp_hum_a.temperature;
-  }
-  if (corrected.temp_hum_a.is_hum_valid()) {
-    v.home.readings.humidity_pct = corrected.temp_hum_a.humidity;
-  }
-  if (corrected.tvoc_nox.is_tvoc_index_valid()) {
-    v.home.readings.tvoc_index = corrected.tvoc_nox.tvoc_index;
-  }
-  if (corrected.tvoc_nox.is_nox_index_valid()) {
-    v.home.readings.nox_index = corrected.tvoc_nox.nox_index;
-  }
-  if (corrected.tvoc_nox.is_tvoc_raw_valid()) {
-    v.home.readings.tvoc_raw = corrected.tvoc_nox.tvoc_raw;
-  }
-  if (corrected.tvoc_nox.is_nox_raw_valid()) {
-    v.home.readings.nox_raw = corrected.tvoc_nox.nox_raw;
-  }
-  if (corrected.pressure.is_pressure_valid()) {
-    v.home.readings.pressure_hpa = corrected.pressure.pressure;
-  }
-  if (corrected.pressure.is_altitude_valid()) {
-    v.home.readings.altitude_m = corrected.pressure.altitude;
-  }
-
-  if (bms.battery_percentage >= 0.0f) {
-    v.header.battery.pct = static_cast<uint8_t>(bms.battery_percentage);
-  }
-  v.header.battery.is_charging = is_bms_charging(bms.charging_status);
-  v.header.battery.is_plugged_in =
-      bms_power_source_has_external_input(bms.charger_status.power_source);
-
-  v.header.locked = true;
-  v.header.datetime_valid = is_utc_time_valid(utc_seconds);
-  v.header.logging_active = settings.log_measurements;
-  v.screen = Screen::Home;
-
-  v.preferences.use_fahrenheit = settings.use_fahrenheit;
-  v.preferences.use_feet = settings.use_feet;
-  v.preferences.pm_use_usaqi = settings.pm_use_usaqi;
-  v.home.pinned_chart = settings.pinned_chart;
-  v.home.show_temp_hum = display_temp_hum_for_interval(settings.active_measure_interval_seconds());
-  v.home.display_off = false;
-
-  return v;
 }
 
 DisplayValues build_boot_splash_values(LockState lock_state) {

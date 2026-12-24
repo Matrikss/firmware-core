@@ -512,7 +512,7 @@ public:
   HttpServer &http_server() override { return *reinterpret_cast<HttpServer *>(_buf); }
   AgBleServer &ble_server() override { return *reinterpret_cast<AgBleServer *>(_buf); }
   AgClient &ag_client() override { return _ag_client; }
-  GpsDriver *new_gps_driver() override { return nullptr; }
+  GpsDriver &gps_driver() override { return _gps_driver; }
   CapTouchSensor *new_touch_sensor() override { return nullptr; }
   int accel_interrupt_pin() override { return 3; }
   InputService::Config input_config() override { return {}; }
@@ -534,6 +534,8 @@ public:
 
 private:
   alignas(8) static inline char _buf[64];
+  AirgradientSerial _gps_serial;
+  GpsDriver _gps_driver{_gps_serial};
   AgClient _ag_client;
   LedService _led{{}};       // inert mode (null driver)
   BuzzerService _buzzer{{}}; // inert mode (null driver)
@@ -897,8 +899,7 @@ struct TestFixture {
 
   // Stub hardware objects
   StubSensorManager stub_sensor_mgr;
-  AirgradientSerial stub_serial;
-  GpsDriver stub_gps{stub_serial};
+  StubGoBoard stub_board;
   StubCapTouchSensor stub_touch;
   StubBmsDevice stub_bms;
   StubNandStorage stub_nand;
@@ -923,7 +924,6 @@ struct TestFixture {
   GoLocalApiService local_api;
   StubSerialCommandChannel serial_command_channel;
   SerialCommandService serial_command;
-  StubGoBoard stub_board;
   AccelService accel_service;
 
   Orchestrator::Services services;
@@ -943,7 +943,7 @@ struct TestFixture {
         payload_cache(stub_cache_storage, 16),
         sensor_producer(reinterpret_cast<SensorManager &>(stub_sensor_mgr), nullptr,
                         SensorProducer::Config{}),
-        gps_service(stub_gps, nullptr, GpsService::Config{}),
+        gps_service(stub_board.gps_driver(), nullptr, GpsService::Config{}),
         input_service(stub_touch, test_gpio_hal, nullptr, InputService::Config{}),
         display_service(DisplayService::Config{}), storage_service(payload_cache, stub_nand),
         power_service(&stub_bms, test_gpio_hal, PowerService::Config{}),
@@ -8486,6 +8486,9 @@ TEST_CASE("init(Timer, promoted, no measures): RTC restored, measurement request
   BootHandoff handoff{};
   handoff.measurement_completed = false;
 
+  handoff.initial_lock_state = LockState::Unlocked;
+  handoff.suppress_wake_press = true;
+  handoff.display_painted = true;
   orch.init(WakeCause::Timer, handoff);
 
   // RTC state restored (Timer wake)
@@ -8494,8 +8497,8 @@ TEST_CASE("init(Timer, promoted, no measures): RTC restored, measurement request
   // First measurement NOT done
   CHECK(A::first_measurement_done(orch) == false);
 
-  // Measurement was requested
-  CHECK(test_spy::measurement_requested);
+  CHECK(test_spy::measurement_request_count == 1);
+  CHECK(A::lock_state(orch) == LockState::Unlocked);
 }
 
 TEST_CASE("init(PowerOn, default handoff): no RTC restored, locked, measurement requested",
@@ -9205,8 +9208,7 @@ TEST_CASE("background suppression: snackbar refresh on Settings does not update 
 /// Test fixture with PM power pin configured (pin_pm_power = 26).
 struct PmSleepFixture {
   StubSensorManager stub_sensor_mgr;
-  AirgradientSerial stub_serial;
-  GpsDriver stub_gps{stub_serial};
+  StubGoBoard stub_board;
   StubCapTouchSensor stub_touch;
   StubBmsDevice stub_bms;
   StubNandStorage stub_nand;
@@ -9230,7 +9232,6 @@ struct PmSleepFixture {
   GoLocalApiService local_api;
   StubSerialCommandChannel serial_command_channel;
   SerialCommandService serial_command;
-  StubGoBoard stub_board;
   AccelService accel_service;
 
   MockRTOS mock_rtos;
@@ -9251,7 +9252,7 @@ struct PmSleepFixture {
       : payload_cache(stub_cache_storage, 16),
         sensor_producer(reinterpret_cast<SensorManager &>(stub_sensor_mgr), nullptr,
                         SensorProducer::Config{}),
-        gps_service(stub_gps, nullptr, GpsService::Config{}),
+        gps_service(stub_board.gps_driver(), nullptr, GpsService::Config{}),
         input_service(stub_touch, test_gpio_hal, nullptr, InputService::Config{}),
         display_service(DisplayService::Config{}), storage_service(payload_cache, stub_nand),
         power_service(&stub_bms, test_gpio_hal,
