@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "b77cc2e",
+  "rev": "f71fb20",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -3153,6 +3153,55 @@
         "products/go/docs/ui_manager.md",
         "products/go/docs/orchestrator.md#measurement-logging",
         "products/go/docs/display_service.md#status-bar--tracking-and-logging-indicators"
+      ]
+    },
+    {
+      "id": "go.sleep.unlock-during-measurement",
+      "title": "One Power press unlocks Go during scheduled sensor warmup",
+      "objective": "Verify that a brief Power press during warmup opens unlocked Home and allows touch navigation without a second press.",
+      "category": "Sleep",
+      "sub_category": "Timer Wake",
+      "applicability": [
+        "V1",
+        "V2"
+      ],
+      "setup": [
+        "A USB data cable.",
+        "A computer with access to the AirGradient logging tool.",
+        "The saved Idle Interval is not a custom value."
+      ],
+      "steps": [
+        {
+          "action": "Stop tracking if active. Record Settings > Wi-Fi > Wi-Fi and select Off. Disconnect all Bluetooth clients. Record Settings > Operations > Idle Interval and set it to 5 minutes.",
+          "expected_result": "Tracking is stopped, Wi-Fi is Off, no Bluetooth client is connected and Idle Interval is 5 minutes."
+        },
+        {
+          "action": "Connect USB and open the AirGradient logging tool. Return Home and lock with Power if needed. Watch the logs for up to one minute.",
+          "expected_result": "Home is locked and the log shows entering deep sleep."
+        },
+        {
+          "action": "Leave Go untouched and watch the logs for the next scheduled wake, allowing up to six minutes. Reconnect the logging tool if needed.",
+          "expected_result": "The log shows run_fast_path: entering fast-path boot. If this marker is missed, the timing cannot be verified."
+        },
+        {
+          "action": "After the wake marker, watch for five seconds with no new log lines. Stop if the tool disconnects, the fast-path: temp= reading appears or Home starts refreshing.",
+          "expected_result": "The logs pause for five seconds while the tool stays connected and Home is still locked. If the pause is missed, the warmup check is incomplete."
+        },
+        {
+          "action": "At the end of those five seconds, briefly press and release Power once. Watch Home for up to 30 seconds and tap Menu as soon as Unlocked appears.",
+          "expected_result": "Home shows the unlocked icon and Unlocked message. Main Menu opens on the first tap without a second Power press or immediate relock.",
+          "evidence": [
+            "If Go misses the press or the menu fails to open, save the logs from the scheduled wake and record what stayed on screen."
+          ]
+        }
+      ],
+      "cleanup": [
+        "Even after interruption, unlock if needed, restore the recorded Idle Interval and Wi-Fi choices and confirm both. If restoring Wi-Fi opens setup, reconnect using the original credentials. Record any restoration failure.",
+        "Return Home and disconnect the logging tool and USB cable."
+      ],
+      "references": [
+        "products/go/docs/hardware_init.md#button-detection-during-fast-path",
+        "products/go/docs/input_service.md#sleep-and-wake"
       ]
     },
     {
