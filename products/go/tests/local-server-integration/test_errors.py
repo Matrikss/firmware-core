@@ -118,7 +118,7 @@ def test_invalid_enum(ago_http_client: httpx.Client) -> None:
         pytest.param(("backLedIndicator", "CO2"), id="backLedIndicator-uppercase-co2"),
         pytest.param(("backLedIndicator", 1), id="backLedIndicator-number"),
         pytest.param(("backLedIndicator", True), id="backLedIndicator-bool"),
-        pytest.param(("backLedBrightness", 4), id="backLedBrightness"),
+        pytest.param(("backLedBrightness", 5), id="backLedBrightness"),
         pytest.param(("touchLedIntensity", 3), id="touchLedIntensity"),
         pytest.param(("buzzerEnabled", 1), id="buzzerEnabled-type"),
         pytest.param(("co2AbcDays", -1), id="co2AbcDays"),

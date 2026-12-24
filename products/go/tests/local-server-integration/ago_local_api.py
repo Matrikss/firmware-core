@@ -243,7 +243,7 @@ def validate_config(payload: dict[str, Any]) -> None:
     _assert_integer(payload["trackingInterval"], 1, 3600)
     assert payload["gpsMode"] in {"off", "tracking"}
     assert payload["backLedIndicator"] in {"aqi", "co2"}
-    _assert_integer(payload["backLedBrightness"], 0, 3)
+    _assert_integer(payload["backLedBrightness"], 0, 4)
     _assert_integer(payload["touchLedIntensity"], 0, 2)
     assert isinstance(payload["buzzerEnabled"], bool)
     _assert_integer(payload["co2AbcDays"], 0, 200)

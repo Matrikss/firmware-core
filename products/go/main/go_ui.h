@@ -518,6 +518,7 @@ private:
   int editing_measure_interval_seconds(SettingId id) const;
   uint8_t setting_option_count(SettingId setting_id) const;
   uint8_t setting_current_option(SettingId setting_id) const;
+  uint8_t led_brightness_option_for(uint8_t value) const;
   void apply_setting_choice(uint8_t option_index);
   void sync_choice_scroll();
 

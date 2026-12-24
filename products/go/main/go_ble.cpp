@@ -2373,7 +2373,7 @@ BleConfigDecodeResult BleService::decode_config_write(const uint8_t *buf, size_t
       result.recognized_config_key_count++;
       uint64_t v = 0;
       if (cbor_value_is_unsigned_integer(&it) && cbor_value_get_uint64(&it, &v) == CborNoError &&
-          v <= static_cast<uint64_t>(LedBrightness::Bright)) {
+          v <= static_cast<uint64_t>(LedBrightness::Glimmer)) {
         settings.back_led_brightness = static_cast<LedBrightness>(v);
       } else {
         result.has_invalid_config_values = true;

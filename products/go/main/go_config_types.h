@@ -84,7 +84,7 @@ inline bool is_gps_mode_valid(int value) {
 
 inline bool is_led_brightness_valid(int value) {
   return value >= static_cast<int>(LedBrightness::Off) &&
-         value <= static_cast<int>(LedBrightness::Bright);
+         value <= static_cast<int>(LedBrightness::Glimmer);
 }
 
 inline bool is_back_led_indicator_valid(int value) {

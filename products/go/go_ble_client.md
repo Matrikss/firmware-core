@@ -726,7 +726,7 @@ Read the characteristic to receive the full device configuration.
 | `"gps_mode"` | text | GPS mode (see table below) |
 | `"auto_lock"` | uint | Auto-lock timeout (seconds) |
 | `"bledi"` | text | Back LED indicator: `"aqi"` (default) or `"co2"` |
-| `"bled"` | uint | Back LED brightness: 0=Off, 1=Dim, 2=Mid, 3=Bright |
+| `"bled"` | uint | Back LED brightness: 0=Off, 1=Dim, 2=Mid, 3=Bright, 4=Glimmer (a faint glow below Dim; appended value) |
 | `"tled"` | uint | Touch LED intensity: 0=Off, 1=Dim, 2=Bright |
 | `"buz"` | bool | Buzzer enabled |
 | `"abc"` | int | CO2 ABC period: `-1` disables, otherwise 1–200 days |

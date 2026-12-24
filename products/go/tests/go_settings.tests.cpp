@@ -378,8 +378,9 @@ TEST_CASE("shared Go config validation covers interface-managed fields", "[setti
 
   REQUIRE(is_led_brightness_valid(static_cast<int>(LedBrightness::Off)));
   REQUIRE(is_led_brightness_valid(static_cast<int>(LedBrightness::Bright)));
+  REQUIRE(is_led_brightness_valid(static_cast<int>(LedBrightness::Glimmer)));
   REQUIRE_FALSE(is_led_brightness_valid(-1));
-  REQUIRE_FALSE(is_led_brightness_valid(4));
+  REQUIRE_FALSE(is_led_brightness_valid(static_cast<int>(LedBrightness::Glimmer) + 1));
 
   REQUIRE(is_touch_led_intensity_valid(static_cast<int>(TouchLedIntensity::Off)));
   REQUIRE(is_touch_led_intensity_valid(static_cast<int>(TouchLedIntensity::Bright)));
@@ -1019,8 +1020,8 @@ TEST_CASE("Local Server selection is persisted and participates in settings equa
 
 TEST_CASE("back LED indicator persists independently of brightness", "[settings][led]") {
   for (const auto indicator : {BackLedIndicator::Aqi, BackLedIndicator::Co2}) {
-    for (const auto brightness :
-         {LedBrightness::Off, LedBrightness::Dim, LedBrightness::Mid, LedBrightness::Bright}) {
+    for (const auto brightness : {LedBrightness::Off, LedBrightness::Glimmer, LedBrightness::Dim,
+                                  LedBrightness::Mid, LedBrightness::Bright}) {
       FakeConfigStore store;
       GoSettings settings{};
       settings.back_led_indicator = indicator;

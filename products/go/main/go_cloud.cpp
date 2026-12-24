@@ -337,8 +337,8 @@ FetchConfigEventPayload parse_cloud_config(const char *buffer, size_t bytes) {
       cJSON_GetObjectItemCaseSensitive(root, JSON_BACK_LED_BRIGHTNESS);
   if (back_led_brightness != nullptr &&
       parse_int_range(back_led_brightness, JSON_BACK_LED_BRIGHTNESS,
-                      static_cast<int>(LedBrightness::Off), static_cast<int>(LedBrightness::Bright),
-                      led_value)) {
+                      static_cast<int>(LedBrightness::Off),
+                      static_cast<int>(LedBrightness::Glimmer), led_value)) {
     update.back_led_brightness = static_cast<LedBrightness>(led_value);
     update.update_mask |= static_cast<uint32_t>(GoConfigField::BackLedBrightness);
   }

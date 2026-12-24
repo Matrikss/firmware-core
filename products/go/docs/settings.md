@@ -53,7 +53,7 @@ See [`go_settings.h`](../main/go_settings.h) for full signatures.
 | `pm_use_usaqi` | `"pmu"` | `bool` | `false` | — | PM display format (false=µg/m³, true=USAQI) |
 | `pinned_chart` | `"pchart"` | `int` (stored) / `Metric` (in struct) | `Pm25` (1) | 0 .. 8 | Pinned Chart choice shared by UI, BLE, and Local Server; None (0) disables the automatic chart |
 | `back_led_indicator` | `"bli"` | `int` (stored) / `BackLedIndicator` (in struct) | `Aqi` (0) | 0 .. 1 | Back LED indicator: AQI / CO2 |
-| `back_led_brightness` | `"blb"` | `int` (stored) / `LedBrightness` (in struct) | `Off` (0) | 0 .. 3 | Back LED brightness: Off / Dim / Mid / Bright |
+| `back_led_brightness` | `"blb"` | `int` (stored) / `LedBrightness` (in struct) | `Off` (0) | 0 .. 4 | Back LED brightness: Off / Dim / Mid / Bright, plus Glimmer (4), a faint glow below Dim for dark rooms; its stored value is appended after Bright |
 | `touch_led_intensity` | `"tlb"` | `int` (stored) / `TouchLedIntensity` (in struct) | `Off` (0) | 0 .. 2 | Touch feedback LED intensity: Off / Dim / Bright |
 | `buzzer_enabled` | `"bv"` | `bool` | `false` | — | Enable ordinary audible feedback; diagnostics can temporarily override it |
 

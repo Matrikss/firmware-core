@@ -41,8 +41,13 @@ static constexpr uint8_t GPS_MODE_COUNT = 2;
 static const char *const AUTO_LOCK_OPTIONS[] = {"Off", "10 Seconds", "30 Seconds", "60 Seconds"};
 static constexpr uint8_t AUTO_LOCK_COUNT = 4;
 
-static const char *const LED_BRIGHTNESS_OPTIONS[] = {"Off", "Dim", "Mid", "Bright"};
-static constexpr uint8_t LED_BRIGHTNESS_COUNT = 4;
+static const char *const LED_BRIGHTNESS_OPTIONS[] = {"Off", "Glimmer", "Dim", "Mid", "Bright"};
+static constexpr uint8_t LED_BRIGHTNESS_COUNT = 5;
+// The persisted enum values are stable across firmware updates, so Glimmer
+// (value 4, appended after Bright) keeps its NVS and wire value even though
+// it renders between Off and Dim. LED_BRIGHTNESS_VALUES[option] is the
+// persisted value chosen by the option at that picker position.
+static constexpr uint8_t LED_BRIGHTNESS_VALUES[] = {0, 4, 1, 2, 3};
 static const char *const LED_INDICATOR_OPTIONS[] = {"AQI", "CO2"};
 static constexpr uint8_t LED_INDICATOR_COUNT = 2;
 
@@ -1070,6 +1075,15 @@ uint8_t UIManager::setting_option_count(SettingId setting_id) const {
   }
 }
 
+uint8_t UIManager::led_brightness_option_for(uint8_t value) const {
+  for (uint8_t option_index = 0; option_index < LED_BRIGHTNESS_COUNT; ++option_index) {
+    if (LED_BRIGHTNESS_VALUES[option_index] == value) {
+      return option_index;
+    }
+  }
+  return 0;
+}
+
 uint8_t UIManager::setting_current_option(SettingId setting_id) const {
   switch (setting_id) {
   case SettingId::Units:
@@ -1095,7 +1109,7 @@ uint8_t UIManager::setting_current_option(SettingId setting_id) const {
   case SettingId::AutoLock:
     return _setting_auto_lock;
   case SettingId::BackLedBrightness:
-    return _setting_back_led_brightness;
+    return led_brightness_option_for(_setting_back_led_brightness);
   case SettingId::BackLedIndicator:
     return _setting_back_led_indicator;
   case SettingId::TouchLed:
@@ -1158,7 +1172,8 @@ void UIManager::apply_setting_choice(uint8_t option_index) {
     _setting_auto_lock = option_index;
     break;
   case SettingId::BackLedBrightness:
-    _setting_back_led_brightness = option_index;
+    _setting_back_led_brightness =
+        option_index < LED_BRIGHTNESS_COUNT ? LED_BRIGHTNESS_VALUES[option_index] : 0;
     break;
   case SettingId::BackLedIndicator:
     _setting_back_led_indicator = option_index;

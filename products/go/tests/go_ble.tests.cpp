@@ -1900,8 +1900,8 @@ TEST_CASE("BLE: LED indicator round-trips and notifies independently of brightne
   BleServiceTestAccess::set_config_char(svc, &config_char);
   BleServiceTestAccess::set_connected(svc, true);
 
-  for (auto brightness :
-       {LedBrightness::Off, LedBrightness::Dim, LedBrightness::Mid, LedBrightness::Bright}) {
+  for (auto brightness : {LedBrightness::Off, LedBrightness::Glimmer, LedBrightness::Dim,
+                          LedBrightness::Mid, LedBrightness::Bright}) {
     for (auto indicator : {BackLedIndicator::Aqi, BackLedIndicator::Co2}) {
       CAPTURE(brightness, indicator);
       const char *wire = indicator == BackLedIndicator::Co2 ? "co2" : "aqi";
@@ -2160,8 +2160,8 @@ TEST_CASE("BLE: decode_config_write rejects invalid requested config values") {
   SECTION("GPS mode") { len = encode_set_text(buf, sizeof(buf), "gps_mode", "sometimes"); }
   SECTION("retired Always On") { len = encode_set_text(buf, sizeof(buf), "gps_mode", "always"); }
   SECTION("back LED") {
-    len =
-        encode_set_uint(buf, sizeof(buf), "bled", static_cast<uint64_t>(LedBrightness::Bright) + 1);
+    len = encode_set_uint(buf, sizeof(buf), "bled",
+                          static_cast<uint64_t>(LedBrightness::Glimmer) + 1);
   }
   SECTION("touch LED") {
     len = encode_set_uint(buf, sizeof(buf), "tled",

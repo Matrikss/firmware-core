@@ -237,8 +237,12 @@ TEST_CASE("LedService: V2 has four back LEDs and no touch LEDs", "[LedService][v
     f.svc->pump_for_test(10);
     const Rgb dim{0, 64, 0};
     check_frame({dim, dim, dim, dim});
-    f.svc->back_off();
+    f.svc->back_set_brightness(LedBrightness::Glimmer);
     f.svc->pump_for_test(20);
+    const Rgb glimmer{0, 16, 0};
+    check_frame({glimmer, glimmer, glimmer, glimmer});
+    f.svc->back_off();
+    f.svc->pump_for_test(30);
     check_frame({off, off, off, off});
   }
 

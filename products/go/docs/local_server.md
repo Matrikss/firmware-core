@@ -134,7 +134,7 @@ objects from the same subset. Device behavior fields are:
 | `logMeasurements` | Boolean | Saved raw measurement logging preference; default `false` |
 | `gpsMode` | `off`, `tracking` | Disable GPS or acquire during Recording and Paused |
 | `backLedIndicator` | `aqi`, `co2` | Select the back LED indicator; default `aqi` |
-| `backLedBrightness` | Integer 0 .. 3 | Set back LED brightness: off, dim, mid, or bright |
+| `backLedBrightness` | Integer 0 .. 4 | Set back LED brightness: off, dim, mid, or bright; 4 is Glimmer, a faint glow below Dim for dark rooms |
 | `touchLedIntensity` | Integer 0 .. 2 | V1 only: set touch LED intensity to off, dim, or bright |
 | `buzzerEnabled` | Boolean | Enable or disable buzzer playback |
 

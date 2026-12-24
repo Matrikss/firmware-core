@@ -21,6 +21,10 @@ enum class LedBrightness : uint8_t {
   Dim = 1,
   Mid = 2,
   Bright = 3,
+  // Appended, not inserted: the value is persisted in NVS and travels raw
+  // over BLE, cloud, and the local API, so existing IDs must not shift.
+  // Glimmer is numerically above Bright but visually the faintest lit level.
+  Glimmer = 4,
 };
 
 enum class TouchLedIntensity : uint8_t {

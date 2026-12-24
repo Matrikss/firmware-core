@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "6c235d3",
+  "rev": "938109b",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -842,7 +842,7 @@
     {
       "id": "go.settings.aqi-brightness",
       "title": "Rear LED brightness levels are visibly distinct",
-      "objective": "Verify that Dim, Mid and Bright produce increasing rear LED brightness and Off turns every rear LED off.",
+      "objective": "Verify that Glimmer, Dim, Mid and Bright produce increasing rear LED brightness and Off turns every rear LED off.",
       "category": "Display & Controls",
       "sub_category": "Indicators",
       "applicability": [
@@ -862,8 +862,11 @@
           "expected_result": "Home displays a PM2.5 value rather than a dash."
         },
         {
-          "action": "Open Settings > Display & Touch > LED Brightness. Select Dim, Mid, and Bright in turn, inspecting the rear LEDs after each selection. Keep the device position and room lighting unchanged. After confirming illumination at all three levels, select Off.",
-          "expected_result": "All five rear LEDs on V1 or all four on V2 illuminate at each level. Dim, Mid, and Bright produce visibly increasing brightness. Selecting Off turns every rear LED off."
+          "action": "Open Settings > Display & Touch > LED Brightness. Select Glimmer, Dim, Mid, and Bright in turn, inspecting the rear LEDs after each selection. Keep the device position and room lighting unchanged. After confirming illumination at all four levels, select Off.",
+          "expected_result": "All five rear LEDs on V1 or all four on V2 illuminate at each level. Glimmer, Dim, Mid, and Bright produce visibly increasing brightness, and the picker lists Glimmer between Off and Dim. Selecting Off turns every rear LED off.",
+          "evidence": [
+            "Photo of each level, ideally with Glimmer taken in complete darkness."
+          ]
         }
       ],
       "cleanup": [

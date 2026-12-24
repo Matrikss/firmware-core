@@ -1358,11 +1358,14 @@ TEST_CASE("UIManager: LED settings choice", "[UIManager][settings][led]") {
 
     CHECK(ui.current_screen() == Screen::SettingsChoice);
 
-    check_rows(ui, {"Exit", "Back", "Off", "Dim", "Mid", "Bright"});
+    // Picker order (Off, Glimmer, Dim, Mid, Bright) differs from the
+    // persisted enum order, which keeps Glimmer's stored value stable.
+    check_rows(ui, {"Exit", "Back", "Off", "Glimmer", "Dim", "Mid", "Bright"});
     CHECK(ui.build_values(make_default_ctx()).list.selected_row == 2);
 
     // Default brightness is Off, cursor at option 0 → logical 2.
-    // Navigate down to Bright (option 3, logical 5).
+    // Navigate down to Bright (option 4, logical 6).
+    press(ui, InputSource::TouchDown); // Glimmer
     press(ui, InputSource::TouchDown); // Dim
     press(ui, InputSource::TouchDown); // Mid
     press(ui, InputSource::TouchDown); // Bright
@@ -1378,7 +1381,26 @@ TEST_CASE("UIManager: LED settings choice", "[UIManager][settings][led]") {
     const auto values = ui.build_values(make_default_ctx());
     CHECK(std::string(values.list.rows[values.list.selected_row].text) == "LED Brightness");
     open_row(ui, "LED Brightness");
-    CHECK(ui.build_values(make_default_ctx()).list.selected_row == 5);
+    CHECK(ui.build_values(make_default_ctx()).list.selected_row == 6);
+  }
+
+  SECTION("Glimmer opens at its picker position and round-trips its value") {
+    GoSettings input{};
+    input.back_led_brightness = LedBrightness::Glimmer;
+    ui.sync_settings(input);
+
+    go_to_group(ui, "Display & Touch");
+    open_row(ui, "LED Brightness");
+
+    // Glimmer sits between Off and Dim despite its appended stored value.
+    CHECK(ui.build_values(make_default_ctx()).list.selected_row == 3);
+
+    auto result = press(ui, InputSource::TouchEnter); // Reapply the current choice.
+    CHECK(result.action == UIAction::SettingsChanged);
+
+    GoSettings s{};
+    ui.apply_to_settings(s);
+    CHECK(s.back_led_brightness == LedBrightness::Glimmer);
   }
 
   SECTION("Touch LED opens SettingsChoice and applies Dim") {

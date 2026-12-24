@@ -386,7 +386,7 @@ place while a choice is open.
 | Wi-Fi | `Wi-Fi: Off / On` under Settings → Wi-Fi | Off, On |
 | Auto Lock | `Auto Lock: Off / 10s / 30s / 60s` | Off, 10 Seconds, 30 Seconds, 60 Seconds |
 | Back LED Indicator | `LED Indicator: AQI / CO2` | AQI, CO2 |
-| Back LED Brightness | `LED Brightness` | Off, Dim, Mid, Bright |
+| Back LED Brightness | `LED Brightness` | Off, Glimmer, Dim, Mid, Bright; the picker order differs from the stored LED brightness values, where Glimmer is 4 |
 | Touch LED (V1 only) | `Touch LED: ...` | Off, Dim, Bright |
 | CO2 Calibration | Action row | Opens confirm dialog |
 | Clear Data | Action row | Opens confirm dialog |

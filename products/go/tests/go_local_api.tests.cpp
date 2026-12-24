@@ -888,7 +888,7 @@ TEST_CASE("Go local API rejects invalid interval, GPS mode, and output settings"
                  ConfigFieldId::GpsMode);
 
   partial = LocalServerConfig{};
-  partial.back_led_brightness = static_cast<int>(LedBrightness::Bright) + 1;
+  partial.back_led_brightness = static_cast<int>(LedBrightness::Glimmer) + 1;
   require_status(fixture.service->submit_config(partial), ConfigSubmitStatus::InvalidValue,
                  ConfigFieldId::BackLedBrightness);
   partial = LocalServerConfig{};
@@ -1367,6 +1367,14 @@ TEST_CASE("Go local API maps and reports both back LED indicators") {
                                          field_mask(GoConfigField::BackLedBrightness)));
     CHECK(request.config.back_led_indicator == choice.indicator);
     CHECK(request.config.back_led_brightness == LedBrightness::Bright);
+
+    partial.back_led_brightness = static_cast<int>(LedBrightness::Glimmer);
+    require_status(fixture.service->submit_config(partial), ConfigSubmitStatus::Accepted);
+    request = fixture.receive_request();
+    CHECK(request.config.update_mask == (field_mask(GoConfigField::BackLedIndicator) |
+                                         field_mask(GoConfigField::BackLedBrightness)));
+    CHECK(request.config.back_led_indicator == choice.indicator);
+    CHECK(request.config.back_led_brightness == LedBrightness::Glimmer);
   }
 }
 

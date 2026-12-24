@@ -29,6 +29,8 @@ static constexpr uint8_t BACK_SCALE_OFF = 0;
 static constexpr uint8_t BACK_SCALE_DIM = 64;
 static constexpr uint8_t BACK_SCALE_MID = 128;
 static constexpr uint8_t BACK_SCALE_BRIGHT = 255;
+// A faint night-time glow, well below Dim, readable at a glance in the dark.
+static constexpr uint8_t BACK_SCALE_GLIMMER = 16;
 
 // --- Touch PWM levels ---
 static constexpr uint8_t TOUCH_PWM_OFF = 0;
@@ -55,6 +57,8 @@ static uint8_t back_scale_for(LedBrightness b) {
   switch (b) {
   case LedBrightness::Off:
     return BACK_SCALE_OFF;
+  case LedBrightness::Glimmer:
+    return BACK_SCALE_GLIMMER;
   case LedBrightness::Dim:
     return BACK_SCALE_DIM;
   case LedBrightness::Mid:
