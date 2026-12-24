@@ -125,9 +125,7 @@ bool GpsService::send_sleep(uint32_t duration_ms, bool maintenance) {
   if (sleep_remaining_ms() != 0) {
     return false; // Sleeping GPS cannot accept a replacement interval.
   }
-  const int expected_baud =
-      _config.fast_path_sleep_probe ? GpsDriver::MODULE_DEFAULT_BAUD : _baud_rate;
-  const int baud = _driver.connect(expected_baud);
+  const int baud = _driver.connect(_baud_rate);
   if (baud == 0) {
     return false;
   }

@@ -401,9 +401,8 @@ TEST_CASE_METHOD(Fixture, "GPS service sleep uses default baud without acquisiti
   CHECK_FALSE(serial.open);
 }
 
-TEST_CASE_METHOD(Fixture, "Fast-path GPS probe uses NMEA at both bauds",
-                 "[gps_service][fast_path]") {
-  GpsService gps(driver, nullptr, {.fast_path_sleep_probe = true});
+TEST_CASE_METHOD(Fixture, "GPS service sleep probes NMEA at both bauds", "[gps_service]") {
+  GpsService gps(driver, nullptr, {});
   const uint64_t start_ms = clock.retained_ms;
   bool succeeds = true;
   uint64_t elapsed_ms = 20;

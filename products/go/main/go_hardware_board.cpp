@@ -608,6 +608,14 @@ SensorManager &GoHardwareBoard::sensors(bool warm) {
   return *_sensor_manager;
 }
 
+GpsDriver &GoHardwareBoard::gps_driver() {
+  if (!_gps_driver) {
+    _gps_uart = new AirgradientUART(UART_PORT_GPS, PIN_GPS_RX, PIN_GPS_TX);
+    _gps_driver = new GpsDriver(*_gps_uart);
+  }
+  return *_gps_driver;
+}
+
 StorageService &GoHardwareBoard::storage() {
   assert(_spi_ready && "storage() requires init_spi()");
   const bool v2 = variant() == BoardVariant::V2;
@@ -772,11 +780,6 @@ PowerService &GoHardwareBoard::power() {
 // Per-call factories
 // ===========================================================================
 
-GpsDriver *GoHardwareBoard::new_gps_driver() {
-  auto *serial = new AirgradientUART(UART_PORT_GPS, PIN_GPS_RX, PIN_GPS_TX);
-  return new GpsDriver(*serial);
-}
-
 CapTouchSensor *GoHardwareBoard::new_touch_sensor() {
   assert(_buses_ready && "new_touch_sensor() requires init_buses()");
   const auto input = input_config();
@@ -872,16 +875,19 @@ void GoHardwareBoard::ulp_start() { ulp_wdt_start(); }
 void GoHardwareBoard::restart() { esp_restart(); }
 
 void GoHardwareBoard::install_button_isr(int pin, volatile bool *flag) {
-  gpio_install_isr_service(0); // idempotent
-  gpio_set_intr_type(static_cast<gpio_num_t>(pin), GPIO_INTR_NEGEDGE);
-  gpio_isr_handler_add(
-      static_cast<gpio_num_t>(pin), [](void *arg) { *static_cast<volatile bool *>(arg) = true; },
-      const_cast<bool *>(flag));
+  const auto latch = [](void *arg) { *static_cast<volatile bool *>(arg) = true; };
+  // Reclaim the wake pad from EXT1 before using digital edge interrupts.
+  const gpio::Hal &gpio = gpio_hal();
+  if (!gpio.configure(pin, gpio::Mode::Input, gpio::PullMode::PullUp,
+                      gpio::InterruptType::FallingEdge) ||
+      !gpio.add_interrupt_handler(pin, latch, const_cast<bool *>(flag))) {
+    AG_LOGE(TAG, "Failed to arm Power interrupt on GPIO %d", pin);
+  }
 }
 
 void GoHardwareBoard::remove_button_isr(int pin) {
-  gpio_isr_handler_remove(static_cast<gpio_num_t>(pin));
-  gpio_set_intr_type(static_cast<gpio_num_t>(pin), GPIO_INTR_DISABLE);
+  gpio_hal().disable_interrupt(pin);
+  gpio_hal().remove_interrupt_handler(pin);
 }
 
 // Returns true only once a valid measurement is read back — proof the fan is

@@ -90,7 +90,8 @@ static constexpr uint32_t CASIC_ACK_TIMEOUT_MS = 300;
 static constexpr uint32_t CONNECT_PROBE_TIMEOUT_MS = 3000;
 static constexpr size_t NMEA_PROBE_MAX_LENGTH = 82;
 
-static bool wait_for_nmea(AirgradientSerial &serial, uint32_t timeout_ms) {
+static bool wait_for_nmea(AirgradientSerial &serial, uint32_t timeout_ms,
+                          const volatile bool *cancel) {
   char sentence[NMEA_PROBE_MAX_LENGTH + 1];
   size_t length = 0;
   uint32_t elapsed_ms = 0;
@@ -99,6 +100,9 @@ static bool wait_for_nmea(AirgradientSerial &serial, uint32_t timeout_ms) {
         (timeout_ms - elapsed_ms < CASIC_ACK_POLL_MS) ? timeout_ms - elapsed_ms : CASIC_ACK_POLL_MS;
     RTOS::delay_ms(wait_ms);
     elapsed_ms += wait_ms;
+    if (cancel && *cancel) {
+      return false;
+    }
     int pending = serial.available();
     while (pending-- > 0) {
       const int value = serial.read();
@@ -400,7 +404,7 @@ bool GpsDriver::open_uart(int baud_rate) {
 
 bool GpsDriver::begin_hot_resume(int baud_rate) { return open_uart(baud_rate); }
 
-int GpsDriver::connect(int expected_baud) {
+int GpsDriver::connect(int expected_baud, const volatile bool *cancel) {
   if (expected_baud != MODULE_DEFAULT_BAUD && expected_baud != MODULE_ACTIVE_BAUD) {
     return 0;
   }
@@ -408,9 +412,12 @@ int GpsDriver::connect(int expected_baud) {
       expected_baud == MODULE_DEFAULT_BAUD ? MODULE_ACTIVE_BAUD : MODULE_DEFAULT_BAUD;
   const int bauds[] = {expected_baud, alternate};
   for (const int baud : bauds) {
+    if (cancel && *cancel) {
+      return 0;
+    }
     AG_LOGI(TAG, "connection probe: baud=%d timeout_ms=%lu", baud,
             static_cast<unsigned long>(CONNECT_PROBE_TIMEOUT_MS));
-    if (open_uart(baud) && wait_for_nmea(_serial, CONNECT_PROBE_TIMEOUT_MS)) {
+    if (open_uart(baud) && wait_for_nmea(_serial, CONNECT_PROBE_TIMEOUT_MS, cancel)) {
       return baud;
     }
     end();

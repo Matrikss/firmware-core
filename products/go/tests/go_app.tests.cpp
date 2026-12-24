@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "go_app.h"
+#include "go_fast_path.h"
 #include "go_ui.h"
 #include "go_board.h"
 #include "go_input.h"
@@ -45,22 +46,6 @@ class TestClock : public FreeRTOS {
 public:
   uint64_t now = 0;
   std::function<void()> on_delay;
-  std::function<void(uint32_t)> on_queue_wait;
-  std::vector<uint32_t> queue_waits;
-  bool queue_receive_impl(RtosQueueHandle queue, void *item, uint32_t timeout_ms) override {
-    queue_waits.push_back(timeout_ms);
-    if (FreeRTOS::queue_receive_impl(queue, item, 0)) {
-      return true;
-    }
-    if (timeout_ms != 0) {
-      if (on_queue_wait) {
-        on_queue_wait(timeout_ms);
-      } else {
-        delay_ms_impl(timeout_ms);
-      }
-    }
-    return FreeRTOS::queue_receive_impl(queue, item, 0);
-  }
   uint64_t get_time_ms_impl() override { return now; }
   void delay_ms_impl(uint32_t ms) override {
     now += ms;
@@ -130,6 +115,8 @@ extern SensorGroup last_sensor_groups;
 extern int pm_sleep_count;
 extern Measures measures_to_return;
 extern bool sensor_started;
+extern GpsDriver *gps_probe_driver;
+extern GpsDriver *gps_interactive_driver;
 extern bool gps_started;
 extern bool gps_sleep_requested;
 extern bool gps_sleeping_started;
@@ -137,10 +124,12 @@ extern uint32_t gps_sleep_duration_ms;
 extern uint32_t gps_sleep_request_count;
 extern bool gps_sleep_ok;
 extern std::function<void()> on_gps_sleep_request;
-extern uint32_t gps_remaining_ms;
 extern int gps_initial_baud;
 extern uint64_t gps_initial_deadline_ms;
-extern bool gps_fast_path_sleep_probe;
+extern int gps_probe_baud;
+extern bool gps_uart_open;
+extern std::function<bool(const volatile bool *)> on_gps_connect;
+extern bool gas_stop_fails_once;
 extern bool input_started;
 extern InputService::Config input_config;
 extern UIManager::Config ui_config;
@@ -438,7 +427,6 @@ public:
   int bms_init_attempts = 0;
   int bms_failures_remaining = 0;
   std::function<void()> bms_init_callback;
-  bool core_init_called = false;
   bool sensors_warm_arg = false;
   bool sensors_called = false;
   bool restart_called = false;
@@ -452,7 +440,6 @@ public:
   bool return_null_bms = false;
 
   // GPS
-  bool new_gps_driver_called = false;
 
   // Init methods
   void init_nvs() override {
@@ -492,7 +479,6 @@ public:
   }
   void init_core() override {
     call_log.push_back("init_core");
-    core_init_called = true;
     init_nvs();
     init_buses();
     init_spi();
@@ -581,10 +567,9 @@ public:
     return _ag_client;
   }
 
-  GpsDriver *new_gps_driver() override {
-    call_log.push_back("new_gps_driver");
-    new_gps_driver_called = true;
-    return reinterpret_cast<GpsDriver *>(&_gps_driver_buf);
+  GpsDriver &gps_driver() override {
+    call_log.push_back("gps_driver");
+    return _gps_driver;
   }
   CapTouchSensor *new_touch_sensor() override {
     call_log.push_back("new_touch_sensor");
@@ -620,7 +605,7 @@ public:
     isr_flag = flag;
     isr_installed = true;
     if (press_button_on_isr_install) {
-      *flag = true;
+      press_button();
     }
   }
   void remove_button_isr(int /*pin*/) override {
@@ -657,13 +642,14 @@ private:
   Sensors _sensors_struct{};
   SensorManager _sensor_manager{_sensors_struct};
   StubTouch _touch;
+  AirgradientSerial _gps_serial;
+  GpsDriver _gps_driver{_gps_serial};
 
   // Dummy byte arrays used to create "valid" references for stub constructors.
   // The stubs never actually use these objects.
   alignas(PayloadCache) static inline char s_cache_buf[sizeof(PayloadCache)];
   alignas(NandStorage) static inline char s_nand_buf[sizeof(NandStorage)];
   EmptyConfigStore _config_store;
-  alignas(8) static inline char _gps_driver_buf[512];
   // Radio dummy buffers — never dereferenced through the abstract types.
   alignas(8) static inline char _wifi_hal_buf[64];
   alignas(8) static inline char _wifi_manager_buf[64];
@@ -684,9 +670,8 @@ private:
 
 class GoAppTestAccess {
 public:
-  // Re-export private types for test assertions
-  using FastPathResult = GoApp::FastPathResult;
-  using Outcome = GoApp::FastPathResult::Outcome;
+  using FastPathResult = GoFastPath::Result;
+  using Outcome = GoFastPath::Result::Outcome;
 
   explicit GoAppTestAccess(GoApp &app) : _app(app) {}
 
@@ -695,10 +680,12 @@ public:
     return _app.detect_charging_only_boot(status);
   }
 
-  FastPathResult execute_fast_path(const RtcAppState &state, const volatile bool &button,
-                                   const RtcDisplaySnapshot *snapshot = nullptr,
-                                   bool snapshot_valid = false) {
-    return _app.execute_fast_path(state, button, snapshot, snapshot_valid);
+  FastPathResult execute_fast_path(const RtcAppState &state, volatile bool &button,
+                                   const RtcDisplaySnapshot *snapshot = nullptr) {
+    // Direct state-machine tests need the mock display and storage buses ready.
+    _app._board.init_core();
+    GoFastPath path(_app._board, button);
+    return path.run(state, static_cast<uint32_t>(RTOS::get_time_ms()), snapshot);
   }
 
   void run_button_wake_path(const RtcAppState &state) { _app.run_button_wake_path(state); }
@@ -711,6 +698,17 @@ public:
 
 private:
   GoApp &_app;
+};
+
+class GoFastPathTestAccess {
+public:
+  static MeasuresAGo convert(const Measures &m) { return GoFastPath::measures_to_ago(m); }
+
+  static DisplayValues display(const MeasuresAGo &measures, const PowerSnapshot &bms,
+                               const GoSettings &settings, bool wifi_fallback = false,
+                               int64_t utc_seconds = 0) {
+    return GoFastPath::build_fast_path_display(measures, bms, settings, wifi_fallback, utc_seconds);
+  }
 };
 
 // ============================================================================
@@ -1004,7 +1002,7 @@ TEST_CASE("Charging-only boot: light sleep retains charger until unplug, then pa
       CHECK(board.call_index("ulp_start") == -1);
       CHECK_FALSE(board.isr_installed);
       CHECK_FALSE(board.sensors_called);
-      CHECK(board.new_gps_driver_called);
+      CHECK(board.call_index("gps_driver") >= 0);
       CHECK(test_spy::gps_sleep_requested);
       CHECK_FALSE(test_spy::gps_started);
       CHECK_FALSE(board.wifi_subsystem_init_called);
@@ -1016,6 +1014,37 @@ TEST_CASE("Charging-only boot: light sleep retains charger until unplug, then pa
       CHECK_FALSE(test_spy::enter_sleep_called); // No measurement timer sleep.
     }
   }
+}
+
+TEST_CASE("Charging-only GPS sleep saves a deadline only after transmission", "[GoApp][gps]") {
+  test_spy::reset();
+  ScopedRetainedClock clock(200000);
+  test_spy::power_on_reset = true;
+  MockBoard board;
+  board.settings.onboarding_done = true;
+  board.settings.gps_mode = GpsMode::AlwaysOff;
+  board.settings.idle_interval_seconds = 300;
+  board._bms.status.power_source = BmsPowerSource::UsbDcp;
+  bool connected = true;
+  SECTION("receiver replies") {}
+  SECTION("no receiver response") { connected = false; }
+  SECTION("transmission fails") { test_spy::gps_sleep_ok = false; }
+  test_spy::on_gps_connect = [&](const volatile bool *cancel) {
+    CHECK(cancel == nullptr);
+    return connected;
+  };
+  test_spy::on_gps_sleep_request = [&] { clock.retained_ms += 20; };
+  test_spy::light_sleep_callback = [] { return true; };
+  GoApp app(board);
+  app.run();
+
+  CHECK(board.restart_called);
+  CHECK(test_spy::gps_probe_baud == GpsDriver::MODULE_DEFAULT_BAUD);
+  CHECK(test_spy::gps_initial_baud == 0);
+  CHECK(test_spy::gps_sleep_requested == connected);
+  CHECK_FALSE(test_spy::gps_uart_open);
+  const auto expected = connected && test_spy::gps_sleep_ok ? clock.retained_ms + 300000 : 0;
+  CHECK(test_spy::last_saved_state.gps_wake_deadline_ms == expected);
 }
 
 TEST_CASE("Charging-only polling: repaint only when charging stops or resumes") {
@@ -1252,34 +1281,6 @@ TEST_CASE("Charging-only polling: failed and unknown readings keep the applicati
 }
 
 // ============================================================================
-// Tests: is_gps_active_at_boot
-// ============================================================================
-
-TEST_CASE("is_gps_active_at_boot: AlwaysOff -> false") {
-  GoSettings s{};
-  s.gps_mode = GpsMode::AlwaysOff;
-  RtcAppState state{};
-  state.tracking_state = TrackingState::Recording;
-  CHECK(is_gps_active_at_boot(s, state) == false);
-}
-
-TEST_CASE("is_gps_active_at_boot: OnWhenTracking + retained tracking -> false") {
-  GoSettings s{};
-  s.gps_mode = GpsMode::OnWhenTracking;
-  RtcAppState state{};
-  state.tracking_state = TrackingState::Recording;
-  CHECK(is_gps_active_at_boot(s, state) == false);
-}
-
-TEST_CASE("is_gps_active_at_boot: OnWhenTracking + idle -> false") {
-  GoSettings s{};
-  s.gps_mode = GpsMode::OnWhenTracking;
-  RtcAppState state{};
-  state.tracking_state = TrackingState::Idle;
-  CHECK(is_gps_active_at_boot(s, state) == false);
-}
-
-// ============================================================================
 // Tests: measures_to_ago
 // ============================================================================
 
@@ -1295,7 +1296,7 @@ TEST_CASE("measures_to_ago: maps valid fields") {
   m.tvoc_nox.nox_raw = 18000;
   m.pressure.pressure = 1013.25f;
 
-  MeasuresAGo ago = measures_to_ago(m);
+  MeasuresAGo ago = GoFastPathTestAccess::convert(m);
 
   CHECK(ago.co2.co2 == 450);
   CHECK(ago.temp_hum_a.temperature == 22.5f);
@@ -1322,7 +1323,7 @@ TEST_CASE("measures_to_ago: invalid fields preserved") {
   m.tvoc_nox.nox_raw = MeasuresInvalid::NOX;
   m.pressure.pressure = MeasuresInvalid::PRESSURE;
 
-  MeasuresAGo ago = measures_to_ago(m);
+  MeasuresAGo ago = GoFastPathTestAccess::convert(m);
 
   CHECK(ago.co2.co2 == MeasuresInvalid::CO2);
   CHECK(ago.temp_hum_a.temperature == MeasuresInvalid::TEMPERATURE);
@@ -1342,7 +1343,7 @@ TEST_CASE("measures_to_ago: invalid fields preserved") {
 TEST_CASE("Clock status uses live UTC on timer and button wake", "[status]") {
   const int64_t utc = GENERATE(int64_t{-1}, int64_t{0}, GO_MIN_VALID_UTC - 1, GO_MIN_VALID_UTC,
                                GO_MIN_VALID_UTC + 1000);
-  const auto fast = build_fast_path_display({}, {}, GoSettings{}, false, utc);
+  const auto fast = GoFastPathTestAccess::display({}, {}, GoSettings{}, false, utc);
   CHECK(fast.header.datetime_valid == (utc >= GO_MIN_VALID_UTC));
 
   RtcDisplaySnapshot snapshot{};
@@ -1355,7 +1356,7 @@ TEST_CASE("Logging status survives timer and button wake", "[status][logs]") {
   const bool logging = GENERATE(false, true);
   GoSettings settings{};
   settings.log_measurements = logging;
-  const auto fast = build_fast_path_display({}, {}, settings);
+  const auto fast = GoFastPathTestAccess::display({}, {}, settings);
   CHECK(fast.header.logging_active == logging);
 
   RtcDisplaySnapshot snapshot{};
@@ -1388,7 +1389,7 @@ TEST_CASE("build_fast_path_display: valid sensors -> values populated") {
   settings.use_feet = true;
   settings.pm_use_usaqi = true;
 
-  DisplayValues v = build_fast_path_display(m, bms, settings);
+  DisplayValues v = GoFastPathTestAccess::display(m, bms, settings);
 
   CHECK(v.home.readings.co2_ppm == 600);
   CHECK(v.home.readings.pm25_ugm3 == 15.0f);
@@ -1406,7 +1407,7 @@ TEST_CASE("build_fast_path_display: valid sensors -> values populated") {
 TEST_CASE("build_fast_path_display: gas indices take priority over available raw readings") {
   MeasuresAGo m{};
   m.tvoc_nox = {.tvoc_index = 120, .tvoc_raw = 21000, .nox_index = 5, .nox_raw = 22000};
-  const auto readings = build_fast_path_display(m, {}, {}).home.readings;
+  const auto readings = GoFastPathTestAccess::display(m, {}, {}).home.readings;
   CHECK(readings.tvoc_value() == 120);
   CHECK(readings.nox_value() == 5);
   CHECK_FALSE(readings.tvoc_uses_raw());
@@ -1430,7 +1431,7 @@ TEST_CASE("build_fast_path_display: invalid sensors -> sentinels preserved") {
   bms.battery_percentage = -1.0f; // no data
   GoSettings settings{};
 
-  DisplayValues v = build_fast_path_display(m, bms, settings);
+  DisplayValues v = GoFastPathTestAccess::display(m, bms, settings);
 
   // Invalid sensor data should NOT overwrite DisplayValues defaults
   CHECK(v.home.readings.co2_ppm == MeasuresInvalid::CO2);
@@ -1467,7 +1468,7 @@ TEST_CASE("build_fast_path_display: corrections follow sleep policy and Idle int
       const auto saved = settings.corrections;
 
       SECTION("valid readings") {
-        const auto values = build_fast_path_display(m, PowerSnapshot{}, settings);
+        const auto values = GoFastPathTestAccess::display(m, PowerSnapshot{}, settings);
         CHECK(values.home.readings.pm25_ugm3 == 21.0f);
         CHECK(values.home.readings.temperature_c == (bypass ? 20.0f : 29.0f));
         CHECK(values.home.readings.humidity_pct == (bypass ? 50.0f : 30.0f));
@@ -1477,13 +1478,13 @@ TEST_CASE("build_fast_path_display: corrections follow sleep policy and Idle int
       }
       SECTION("invalid temperature preserves valid humidity") {
         m.temp_hum_a.temperature = MeasuresInvalid::TEMPERATURE;
-        const auto values = build_fast_path_display(m, PowerSnapshot{}, settings);
+        const auto values = GoFastPathTestAccess::display(m, PowerSnapshot{}, settings);
         CHECK(values.home.readings.temperature_c == MeasuresInvalid::TEMPERATURE);
         CHECK(values.home.readings.humidity_pct == (bypass ? 50.0f : 30.0f));
       }
       SECTION("invalid humidity preserves valid temperature") {
         m.temp_hum_a.humidity = MeasuresInvalid::HUMIDITY;
-        const auto values = build_fast_path_display(m, PowerSnapshot{}, settings);
+        const auto values = GoFastPathTestAccess::display(m, PowerSnapshot{}, settings);
         CHECK(values.home.readings.temperature_c == (bypass ? 20.0f : 29.0f));
         CHECK(values.home.readings.humidity_pct == MeasuresInvalid::HUMIDITY);
       }
@@ -1640,11 +1641,10 @@ TEST_CASE("execute_fast_path: warm sensors, measure, sleep") {
   auto result = access.execute_fast_path(state, button);
 
   CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
-  CHECK(result.has_measures == true);
+  CHECK(result.handoff.measurement_completed == true);
   CHECK(result.sleep_duration_ms == 60000);
   CHECK(result.sensors_warm == true);
   CHECK(board.sensors_warm_arg == true);
-  CHECK(board.core_init_called == true);
   CHECK(test_spy::pm_sleep_count == 0); // held warm — sensor not slept
 }
 
@@ -1664,7 +1664,7 @@ TEST_CASE("execute_fast_path: cold sensors full warmup, measure, sleep") {
   auto result = access.execute_fast_path(state, button);
 
   CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
-  CHECK(result.has_measures == true);
+  CHECK(result.handoff.measurement_completed == true);
   CHECK(result.sensors_warm == false);
   CHECK(board.sensors_warm_arg == false);
   CHECK(test_spy::pm_sleep_count == 1); // long sleep — fan stopped for the window
@@ -1770,7 +1770,7 @@ TEST_CASE("fast path BLE: known promotion and shutdown paths skip broadcasting")
   access.execute_fast_path(state, button);
   CHECK(board.call_index("ble_server") == -1);
   CHECK(board.ble.calls.empty());
-  CHECK(test_spy::cache_backed_up);
+  CHECK(test_spy::cache_backed_up == !button);
 }
 
 TEST_CASE("fast path BLE: setup and stop failures preserve display storage and sleep") {
@@ -1863,14 +1863,14 @@ TEST_CASE("fast path: GoApp starts PM warmup after initialization") {
   SECTION("slow initialization does not consume the warmup budget") {
     board.sensor_init_ms = 11000;
     const auto result = access.execute_fast_path(state, button);
-    CHECK(result.has_measures);
+    CHECK(result.handoff.measurement_completed);
     CHECK(test_spy::light_sleep_count == 1);
     CHECK(test_spy::light_sleep_duration_ms == CONFIG_SENSOR_WARMUP_DURATION_MS);
   }
   SECTION("retained warm sensors skip PM warmup") {
     state.set_flag(RtcAppFlag::SensorsWarm, true);
     const auto result = access.execute_fast_path(state, button);
-    CHECK(result.has_measures);
+    CHECK(result.handoff.measurement_completed);
     CHECK(test_spy::light_sleep_count == 0);
   }
   CHECK(test_spy::warmup_step_count == 0);
@@ -1910,7 +1910,7 @@ TEST_CASE("fast path: gas finishes before other sampling and PM stops before sto
   CHECK(test_spy::last_cached_measurement.tvoc_nox.nox_raw == 22000);
   CHECK_FALSE(test_spy::last_cached_measurement.tvoc_nox.is_tvoc_index_valid());
   CHECK_FALSE(test_spy::last_cached_measurement.tvoc_nox.is_nox_index_valid());
-  const auto display = build_fast_path_display(result.measures, {}, board.settings);
+  const auto display = GoFastPathTestAccess::display(result.measures, {}, board.settings);
   CHECK(display.home.readings.tvoc_index == MeasuresInvalid::TVOC);
   CHECK(display.home.readings.nox_index == MeasuresInvalid::NOX);
   CHECK(display.home.readings.tvoc_value() == 21000);
@@ -1919,34 +1919,81 @@ TEST_CASE("fast path: gas finishes before other sampling and PM stops before sto
   CHECK(display.home.readings.nox_uses_raw());
   CHECK_FALSE(result.sensors_warm);
   CHECK(test_spy::light_sleep_count == 1);
-  CHECK(test_spy::fast_path_timer_only);
+  CHECK_FALSE(test_spy::fast_path_timer_only);
   CHECK(test_spy::ext_watchdog_feed_count == 0);
 }
 
-TEST_CASE("fast path: latched button is handled after gas sampling, storage, and display") {
+TEST_CASE("Power interrupts gas and PM warmup even when released before the CPU wakes",
+          "[GoApp][fast_path]") {
   test_spy::reset();
-  test_spy::gas_begin_ok = true;
+  ScopedRetainedClock clock(1000);
   MockBoard board;
   GoApp app(board);
-  GoAppTestAccess access(app);
   volatile bool button = false;
-  test_spy::light_sleep_callback = [&] {
-    // Model a latched interrupt observed after the timer wait, not button wake.
-    RTOS::delay_ms(test_spy::light_sleep_duration_ms);
-    button = true;
-    return false;
-  };
-  const auto result = access.execute_fast_path(RtcAppState{}, button);
+  test_spy::gas_begin_ok = GENERATE(false, true);
+  RtcDisplaySnapshot snapshot{};
+  RtcAppState state{};
+  state.gps_wake_deadline_ms = 50000;
+  SECTION("EXT1 reports a short tap without a digital edge") {
+    test_spy::light_sleep_callback = [&] {
+      clock.now += 150;
+      CHECK_FALSE(button);
+      return true;
+    };
+  }
+  SECTION("the digital edge is latched on timer wake") {
+    test_spy::light_sleep_callback = [&] {
+      button = true;
+      return false;
+    };
+  }
+  SECTION("the light sleep fallback still observes the interrupt") {
+    test_spy::light_sleep_failure = true;
+    clock.on_delay = [&] {
+      if (test_spy::light_sleep_fallback_count)
+        button = true;
+    };
+  }
+  const auto result = GoAppTestAccess(app).execute_fast_path(state, button, &snapshot);
   CHECK(result.outcome == GoAppTestAccess::Outcome::Promote);
   CHECK(result.handoff.initial_lock_state == LockState::Unlocked);
   CHECK(result.handoff.suppress_wake_press);
-  CHECK(result.has_measures);
-  CHECK(test_spy::gas_read_count == 2);
-  CHECK(test_spy::gas_cancel_count == 1);
-  CHECK(test_spy::cache_measurement_called);
-  CHECK(DisplayService::spy_init_count == 1);
-  CHECK(test_spy::fast_path_timer_only);
-  CHECK(test_spy::ext_watchdog_feed_count == 0);
+  CHECK(result.handoff.display_snapshot == &snapshot);
+  CHECK_FALSE(result.handoff.display_painted);
+  CHECK_FALSE(result.handoff.measurement_completed);
+  CHECK_FALSE(result.sensors_warm);
+  CHECK(result.gps_wake_deadline_ms == state.gps_wake_deadline_ms);
+  CHECK(test_spy::gas_read_count == 0);
+  CHECK(test_spy::gas_cancel_count == (test_spy::gas_begin_ok ? 1 : 0));
+  CHECK_FALSE(test_spy::cache_measurement_called);
+  CHECK(DisplayService::spy_init_count == 0);
+  CHECK_FALSE(test_spy::fast_path_timer_only);
+  CHECK(test_spy::light_sleep_count == 1);
+  CHECK(test_spy::pm_sleep_count == 0);
+  CHECK(test_spy::pm_power_enabled);
+  CHECK(board.ble.calls.empty());
+}
+
+TEST_CASE("Power interrupts the gas sample gap and retries a failed heater stop") {
+  test_spy::reset();
+  ScopedRetainedClock clock(1000);
+  MockBoard board;
+  GoApp app(board);
+  test_spy::gas_begin_ok = true;
+  test_spy::gas_stop_fails_once = true;
+  volatile bool button = false;
+  clock.on_delay = [&] {
+    if (test_spy::gas_read_count == 1) {
+      CHECK(clock.now == 9920);
+      button = true;
+    }
+  };
+  const auto result = GoAppTestAccess(app).execute_fast_path({}, button);
+  CHECK_FALSE(result.handoff.measurement_completed);
+  CHECK(result.handoff.suppress_wake_press);
+  CHECK(test_spy::gas_read_count == 1);
+  CHECK(test_spy::gas_cancel_count == 2);
+  CHECK_FALSE(test_spy::cache_measurement_called);
 }
 
 TEST_CASE("fast path: gas acquisition cleans up late and failed reads") {
@@ -1996,11 +2043,11 @@ TEST_CASE("fast path: failed light sleep delays and completes acquisition") {
   volatile bool button = false;
   const auto result = access.execute_fast_path(RtcAppState{}, button);
   CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
-  CHECK(result.has_measures);
+  CHECK(result.handoff.measurement_completed);
   CHECK(test_spy::light_sleep_fallback_count == 1);
   CHECK(test_spy::gas_read_count == (test_spy::gas_begin_ok ? 2 : 0));
   CHECK(test_spy::cache_measurement_called);
-  CHECK(test_spy::fast_path_timer_only);
+  CHECK_FALSE(test_spy::fast_path_timer_only);
   CHECK(test_spy::ext_watchdog_feed_count == 0);
 }
 
@@ -2012,7 +2059,12 @@ TEST_CASE("fast path: button is honored on warm entry and after early PM sleep")
   RtcAppState state{};
   state.set_flag(RtcAppFlag::SensorsWarm, true);
   volatile bool button = false;
-  SECTION("already held on warm entry") { button = true; }
+  bool measured = true;
+  bool painted = false;
+  SECTION("already held on warm entry") {
+    button = true;
+    measured = false;
+  }
   SECTION("interrupt after PM sleep") {
     test_spy::after_pm_sleep = [&] { button = true; };
   }
@@ -2020,16 +2072,17 @@ TEST_CASE("fast path: button is honored on warm entry and after early PM sleep")
     test_spy::after_cache = [&] { button = true; };
   }
   SECTION("interrupt during final PM sleep after interval changes") {
+    painted = true;
     test_spy::should_hold_pm_result = true;
     test_spy::after_cache = [] { test_spy::should_hold_pm_result = false; };
     test_spy::after_pm_sleep = [&] { button = true; };
   }
   const auto result = access.execute_fast_path(state, button);
   CHECK(result.outcome == GoAppTestAccess::Outcome::Promote);
-  CHECK(result.has_measures);
+  CHECK(result.handoff.measurement_completed == measured);
   CHECK(result.handoff.initial_lock_state == LockState::Unlocked);
   CHECK(result.handoff.suppress_wake_press);
-  CHECK_FALSE(result.handoff.display_painted);
+  CHECK(result.handoff.display_painted == painted);
   CHECK_FALSE(result.sensors_warm);
 }
 
@@ -2085,7 +2138,7 @@ TEST_CASE("Offline fast path: temperature trip paints shutdown screen and shuts 
   }
 }
 
-TEST_CASE("execute_fast_path: latched button promotes unlocked after acquisition") {
+TEST_CASE("execute_fast_path: latched button promotes unlocked before acquisition") {
   test_spy::reset();
 
   MockBoard board;
@@ -2101,7 +2154,8 @@ TEST_CASE("execute_fast_path: latched button promotes unlocked after acquisition
   CHECK(result.outcome == GoAppTestAccess::Outcome::Promote);
   CHECK(result.handoff.initial_lock_state == LockState::Unlocked);
   CHECK(result.handoff.suppress_wake_press == true);
-  CHECK(result.has_measures == true);
+  CHECK_FALSE(result.handoff.measurement_completed);
+  CHECK_FALSE(board.sensors_called);
 }
 
 TEST_CASE("execute_fast_path: sleep too short -> promote locked") {
@@ -2121,7 +2175,7 @@ TEST_CASE("execute_fast_path: sleep too short -> promote locked") {
   CHECK(result.outcome == GoAppTestAccess::Outcome::Promote);
   CHECK(result.handoff.initial_lock_state == LockState::Locked);
   CHECK(result.handoff.display_painted == true);
-  CHECK(result.has_measures == true);
+  CHECK(result.handoff.measurement_completed == true);
 }
 
 TEST_CASE("execute_fast_path: Energy Saving ignores retained tracking and route failures") {
@@ -2253,11 +2307,12 @@ TEST_CASE("run_fast_path: promotion saves RTC state before BMS retry and interac
 }
 
 // ============================================================================
-// Tests: call ordering in execute_fast_path
+// Tests: fast-path boot and call ordering
 // ============================================================================
 
-TEST_CASE("execute_fast_path: retries BMS initialization once") {
+TEST_CASE("run_fast_path: retries BMS initialization once") {
   test_spy::reset();
+  ScopedRetainedClock clock(200000);
   test_spy::sleep_decision_to_return = {PowerService::SleepType::Deep, 60000};
 
   MockBoard board;
@@ -2267,16 +2322,16 @@ TEST_CASE("execute_fast_path: retries BMS initialization once") {
 
   RtcAppState state{};
   state.set_flag(RtcAppFlag::SensorsWarm, true);
-  volatile bool button = false;
 
-  const auto result = access.execute_fast_path(state, button);
+  access.run_fast_path(state);
 
-  CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
+  CHECK(test_spy::enter_sleep_called);
   CHECK(board.bms_init_attempts == 2);
+  CHECK(test_spy::last_sleep_awake_ms == clock.now);
   CHECK(board.sensors_called);
 }
 
-TEST_CASE("execute_fast_path: exhausted BMS retries continue without BMS") {
+TEST_CASE("run_fast_path: exhausted BMS retries continue without BMS") {
   test_spy::reset();
   test_spy::sleep_decision_to_return = {PowerService::SleepType::Deep, 60000};
 
@@ -2286,11 +2341,10 @@ TEST_CASE("execute_fast_path: exhausted BMS retries continue without BMS") {
   GoAppTestAccess access(app);
 
   RtcAppState state{};
-  volatile bool button = false;
 
-  const auto result = access.execute_fast_path(state, button);
+  access.run_fast_path(state);
 
-  CHECK(result.outcome == GoAppTestAccess::Outcome::Sleep);
+  CHECK(test_spy::enter_sleep_called);
   CHECK(board.bms_init_attempts == 2);
   CHECK_FALSE(board.bms_available);
   CHECK(board.call_index("release_gpio_holds") >= 0);
@@ -2354,7 +2408,7 @@ TEST_CASE("fast-path sleep does not retry unavailable BMS during handoff") {
   CHECK_FALSE(test_spy::orchestrator_init_called);
 }
 
-TEST_CASE("execute_fast_path: init ordering — init_core before load_settings before sensors") {
+TEST_CASE("run_fast_path: init ordering — init_core before load_settings before sensors") {
   test_spy::reset();
   test_spy::sleep_decision_to_return = {PowerService::SleepType::Deep, 60000};
 
@@ -2364,12 +2418,11 @@ TEST_CASE("execute_fast_path: init ordering — init_core before load_settings b
 
   RtcAppState state{};
   state.set_flag(RtcAppFlag::SensorsWarm, true);
-  volatile bool button = false;
 
-  access.execute_fast_path(state, button);
+  access.run_fast_path(state);
 
   // Core infrastructure, fuel gauge, and BMS attempt precede services.
-  CHECK(board.call_index("init_core") >= 0);
+  CHECK(std::count(board.call_log.begin(), board.call_log.end(), "init_core") == 1);
   CHECK(board.call_index("init_fuel_gauge") >= 0);
   CHECK(board.call_index("init_bms") >= 0);
   CHECK(board.call_index("load_settings") >= 0);
@@ -2403,7 +2456,7 @@ TEST_CASE("execute_fast_path: sleep path ordering — sensors before storage bef
   CHECK(board.call_index("sensors") < board.call_index("display"));
 }
 
-TEST_CASE("execute_fast_path: release_gpio_holds after init_core") {
+TEST_CASE("run_fast_path: release_gpio_holds after init_core") {
   test_spy::reset();
   test_spy::sleep_decision_to_return = {PowerService::SleepType::Deep, 60000};
 
@@ -2413,9 +2466,8 @@ TEST_CASE("execute_fast_path: release_gpio_holds after init_core") {
 
   RtcAppState state{};
   state.set_flag(RtcAppFlag::SensorsWarm, true);
-  volatile bool button = false;
 
-  access.execute_fast_path(state, button);
+  access.run_fast_path(state);
 
   CHECK(board.call_index("init_core") < board.call_index("release_gpio_holds"));
   CHECK(board.call_index("release_gpio_holds") < board.call_index("sensors"));
@@ -2804,18 +2856,16 @@ TEST_CASE("run_fast_path: inactive GPS uses the idle interval without shortening
 
   SECTION("inactive GPS uses the full idle interval") {}
   SECTION("an existing shorter GPS timer does not shorten MCU sleep") {
-    test_spy::gps_remaining_ms = 60000;
     state.gps_wake_deadline_ms = clock.retained_ms + 60000;
     expected_deadline = state.gps_wake_deadline_ms;
     expected_requests = 0;
     expected_gps_sleep_ms = 0;
   }
-  SECTION("Always Off uses the idle interval") { board.settings.gps_mode = GpsMode::AlwaysOff; }
-  SECTION("retained recording cannot activate GPS") {
-    state.tracking_state = TrackingState::Recording;
-  }
-  SECTION("retained paused tracking cannot activate GPS") {
-    state.tracking_state = TrackingState::Paused;
+  SECTION("retained tracking state does not activate GPS at boot") {
+    board.settings.gps_mode = GENERATE(GpsMode::AlwaysOff, GpsMode::OnWhenTracking);
+    state.tracking_state =
+        GENERATE(TrackingState::Idle, TrackingState::Recording, TrackingState::Paused);
+    CAPTURE(board.settings.gps_mode, state.tracking_state);
   }
 
   GoApp app(board);
@@ -2825,10 +2875,11 @@ TEST_CASE("run_fast_path: inactive GPS uses the idle interval without shortening
   REQUIRE(test_spy::enter_sleep_called);
   CHECK(test_spy::enter_sleep_duration_ms == expected_sleep_ms);
   CHECK(test_spy::gps_sleep_requested == (expected_requests != 0));
-  CHECK(test_spy::gps_initial_deadline_ms == 0);
+  CHECK(test_spy::gps_initial_baud == 0); // No GPS service during timer sleep.
   CHECK(test_spy::gps_sleep_request_count == expected_requests);
   CHECK(test_spy::gps_sleep_duration_ms == expected_gps_sleep_ms);
-  CHECK(test_spy::gps_fast_path_sleep_probe == (expected_requests != 0));
+  CHECK(test_spy::gps_probe_baud == (expected_requests ? GpsDriver::MODULE_DEFAULT_BAUD : 0));
+  CHECK_FALSE(test_spy::gps_uart_open);
   CHECK(test_spy::last_saved_state.gps_wake_deadline_ms == expected_deadline);
 }
 
@@ -2843,6 +2894,7 @@ TEST_CASE("timer wake preserves an unexpired GPS sleep deadline", "[GoApp][gps]"
   GoApp app(board);
   GoAppTestAccess(app).run_fast_path(state);
   CHECK(test_spy::gps_sleep_request_count == 0);
+  CHECK(board.call_index("gps_driver") == -1);
   CHECK(test_spy::last_saved_state.gps_wake_deadline_ms == state.gps_wake_deadline_ms);
   CHECK(test_spy::enter_sleep_duration_ms == 120000);
 }
@@ -3005,7 +3057,9 @@ TEST_CASE("inactive GPS sleeps before warmup and preserves its deadline on promo
   test_spy::gas_begin_ok = true;
   RtcAppState state{};
 
-  SECTION("button promotion") { board.press_button_on_isr_install = true; }
+  SECTION("button promotion after GPS completion") {
+    test_spy::light_sleep_callback = [] { return true; };
+  }
   SECTION("insufficient sleep time promotion") {
     test_spy::sleep_decision_to_return = {PowerService::SleepType::None, 0};
   }
@@ -3046,7 +3100,6 @@ TEST_CASE("fast path final GPS attempt maintains an expired receiver deadline", 
   }
   SECTION("existing sleep expires during warmup") {
     state.gps_wake_deadline_ms = clock.retained_ms + 1000;
-    test_spy::gps_remaining_ms = 1000;
   }
   SECTION("expired deadline renews a successful early request") {}
   const uint32_t early_requests = state.gps_wake_deadline_ms == 0 ? 1 : 0;
@@ -3055,7 +3108,6 @@ TEST_CASE("fast path final GPS attempt maintains an expired receiver deadline", 
     CHECK(test_spy::gps_sleep_duration_ms == (early_requests ? 900000 : 0));
     // Simulate elapsed retained time and the receiver's timer expiring.
     clock.retained_ms += uint64_t{900000} + 1;
-    test_spy::gps_remaining_ms = 0;
     test_spy::gps_sleep_ok = final_success;
   };
   GoApp app(board);
@@ -3076,7 +3128,7 @@ TEST_CASE("build_fast_path_display: Idle interval always permits thermal display
   for (int interval : {300, 301, 900, 3600}) {
     CAPTURE(interval);
     settings.idle_interval_seconds = interval;
-    const auto v = build_fast_path_display(m, {}, settings);
+    const auto v = GoFastPathTestAccess::display(m, {}, settings);
     CHECK(v.home.show_temp_hum == (interval >= 300));
     CHECK(v.home.active_metric == Metric::None);
     CHECK(v.chart_metric() == Metric::Pm25);
@@ -3092,7 +3144,7 @@ TEST_CASE("build_fast_path_display: Energy Saving uses its interval for thermal 
   settings.pinned_chart = Metric::Temp;
   for (int interval : {300, 900, 3600}) {
     settings.idle_interval_seconds = interval;
-    const auto v = build_fast_path_display({}, {}, settings);
+    const auto v = GoFastPathTestAccess::display({}, {}, settings);
     CHECK(v.home.show_temp_hum);
     CHECK(v.chart_metric() == Metric::Temp);
   }
@@ -3144,7 +3196,7 @@ TEST_CASE("fast path: Idle display charts corrected PM history without changing 
   const auto result = access.execute_fast_path(RtcAppState{}, button);
   DisplayService::spy_on_init = nullptr;
   CHECK(DisplayService::spy_init_count == 1);
-  CHECK(result.has_measures);
+  CHECK(result.handoff.measurement_completed);
   CHECK(result.measures.pm_a.pm_25 == 10.0f);
   CHECK(result.measures.temp_hum_a.temperature == 25.0f);
   CHECK(result.measures.temp_hum_a.humidity == 60.0f);
@@ -3241,7 +3293,7 @@ TEST_CASE("fast path: Energy Saving charts raw temperature and humidity", "[corr
     const auto result = access.execute_fast_path(RtcAppState{}, button);
     DisplayService::spy_on_init = nullptr;
     CHECK(DisplayService::spy_init_count == 1);
-    CHECK(result.has_measures);
+    CHECK(result.handoff.measurement_completed);
     CHECK(test_spy::cached_measurements.front().temp_hum_a.temperature == 20.0f);
     CHECK(test_spy::cached_measurements.front().temp_hum_a.humidity == 50.0f);
   }
@@ -3305,8 +3357,8 @@ TEST_CASE("Fallback measurement wake scans once and hands only the selected SSID
   const auto result = GoAppTestAccess(app).execute_fast_path(state, button);
   CHECK(test_spy::wake_wifi_scan_count == 1);
   CHECK(test_spy::wake_wifi_scan_config.band == band);
-  CHECK(test_spy::cached_measurements.size() == 1);
-  CHECK(result.has_measures);
+  CHECK(test_spy::cached_measurements.size() == (button ? 0 : 1));
+  CHECK(result.handoff.measurement_completed == !button);
   CHECK((result.handoff.wifi_state == BootWifiState::NetworkFound) == expect_found);
   CHECK(std::string(result.handoff.wifi_ssid) == (expect_found ? "HomeNet" : ""));
   CHECK(result.outcome == ((expect_found || button) ? GoAppTestAccess::Outcome::Promote
@@ -3318,14 +3370,12 @@ TEST_CASE("Fallback measurement wake scans once and hands only the selected SSID
   if (expect_timeout) {
     CHECK(clock.now < 15000);
   }
-  if (expect_found) {
+  if (expect_found && !button) {
     CHECK(result.handoff.measurement_completed);
     CHECK(result.handoff.measurement_started_ms == 1234);
     CHECK(board.ble.calls.empty());
   }
   CHECK(test_spy::wake_wifi_stop_count == 1);
-  REQUIRE(clock.queue_waits.size() == 1);
-  CHECK(clock.queue_waits.front() <= 10000);
 }
 
 TEST_CASE("Timer wake selects scan bands from every saved SSID", "[app][wifi-fallback]") {
@@ -3357,10 +3407,10 @@ TEST_CASE("Timer wake selects scan bands from every saved SSID", "[app][wifi-fal
   SECTION("legacy credentials without band metadata") {
     saved = {{"Home", WifiBand::Unknown}, {"Office", WifiBand::Unknown}};
   }
-  clock.on_queue_wait = [&](uint32_t) {
-    clock.now += 100;
-    REQUIRE(test_spy::wake_wifi_scan_callback);
-    test_spy::wake_wifi_scan_callback(nullptr, 0);
+  clock.on_delay = [&] {
+    if (clock.now >= 100 && test_spy::wake_wifi_scan_callback) {
+      test_spy::wake_wifi_scan_callback(nullptr, 0);
+    }
   };
   volatile bool button = false;
   GoApp app(board);
@@ -3495,10 +3545,8 @@ TEST_CASE("Sleep-cycle scan completion shares warmup and its ten-second budget",
   bool completes = false;
   SECTION("scan finishes early, remaining warmup uses light sleep") { completes = true; }
   SECTION("missing completion times out within the original scan budget") {}
-  clock.on_queue_wait = [&](uint32_t timeout_ms) {
-    CHECK(timeout_ms == 7000);
-    clock.now += completes ? 1000 : timeout_ms;
-    if (completes) {
+  clock.on_delay = [&] {
+    if (completes && clock.now == 4000) {
       test_spy::wake_wifi_selected_ssid = "HomeNet";
       REQUIRE(test_spy::wake_wifi_scan_callback);
       test_spy::wake_wifi_scan_callback(nullptr, 0);
@@ -3517,7 +3565,6 @@ TEST_CASE("Sleep-cycle scan completion shares warmup and its ten-second budget",
   volatile bool button = false;
   GoApp app(board);
   const auto result = GoAppTestAccess(app).execute_fast_path(RtcAppState{}, button);
-  CHECK(clock.queue_waits == std::vector<uint32_t>{7000});
   CHECK((result.handoff.wifi_state == BootWifiState::NetworkFound) == completes);
   CHECK(test_spy::light_sleep_count == 1);
   CHECK_FALSE(test_spy::wake_wifi_scan_callback);
@@ -3543,11 +3590,10 @@ TEST_CASE("Sleep-cycle scan adds no wait when sensors need no warmup", "[GoApp][
       test_spy::wake_wifi_scan_callback(nullptr, 0);
     };
   }
-  clock.on_queue_wait = [](uint32_t) { FAIL("No scan wait outside warmup"); };
   volatile bool button = false;
   GoApp app(board);
   const auto result = GoAppTestAccess(app).execute_fast_path(state, button);
-  CHECK(clock.queue_waits == std::vector<uint32_t>{0});
+  CHECK(clock.now == 0);
   CHECK((result.handoff.wifi_state == BootWifiState::NetworkFound) == completed);
   CHECK(test_spy::wake_wifi_stop_count == 1);
   CHECK(test_spy::light_sleep_count == 0);
@@ -3584,4 +3630,193 @@ TEST_CASE("Fast path logs one raw sample and closes before ordinary sleep", "[Go
   CHECK(test_spy::last_measurement.sensors.tvoc_nox.nox_raw == 22000);
   CHECK_FALSE(test_spy::last_measurement.sensors.tvoc_nox.is_tvoc_index_valid());
   CHECK_FALSE(test_spy::last_measurement.sensors.tvoc_nox.is_nox_index_valid());
+}
+
+TEST_CASE("Timer Power wake starts unlocked Home without a snapshot or partial log",
+          "[GoApp][fast_path]") {
+  test_spy::reset();
+  ScopedRetainedClock clock(2000);
+  MockBoard board;
+  board.settings.log_measurements = true;
+  board.settings.onboarding_done = true;
+  board.settings.gps_mode = GpsMode::AlwaysOff;
+  test_spy::gas_begin_ok = true;
+  RtcAppState state{};
+  state.measurement_log_sequence = 42;
+  state.set_flag(RtcAppFlag::SensorsWarm, true);
+  SECTION("released during light sleep") {
+    test_spy::light_sleep_callback = [] { return true; };
+  }
+  SECTION("held before interrupt installation") { test_spy::power_button_level = 0; }
+  SECTION("Power during the BMS retry delay") {
+    board.bms_failures_remaining = 1;
+    clock.on_delay = [&] {
+      if (board.bms_init_attempts == 1) {
+        board.press_button();
+      }
+    };
+  }
+  SECTION("Power cancels a synchronous GPS probe while Wi-Fi completes") {
+    board.settings.wifi_enabled = true;
+    test_spy::wifi_has_saved_networks = true;
+    test_spy::on_gps_connect = [&](const volatile bool *cancel) {
+      REQUIRE(cancel == board.isr_flag);
+      REQUIRE(test_spy::wake_wifi_scan_callback);
+      test_spy::wake_wifi_selected_ssid = "HomeNet";
+      test_spy::wake_wifi_scan_callback(nullptr, 0);
+      board.press_button();
+      return false; // The driver observed cancellation during polling.
+    };
+  }
+  SECTION("Power interrupts the scan wait") {
+    board.settings.wifi_enabled = true;
+    test_spy::wifi_has_saved_networks = true;
+    clock.on_delay = [&] {
+      if (test_spy::wake_wifi_scan_callback && clock.now > 0) {
+        CHECK(clock.now == 20);
+        board.press_button();
+      }
+    };
+  }
+  DisplayService::spy_on_init = [](const DisplayValues &home) {
+    CHECK(home.screen == Screen::Home);
+    CHECK_FALSE(home.header.locked);
+    REQUIRE(home.snackbar_text != nullptr);
+    CHECK(std::string(home.snackbar_text) == "Unlocked");
+    CHECK(home.home.readings.co2_ppm == MeasuresInvalid::CO2);
+    CHECK_FALSE(test_spy::wake_wifi_scan_callback);
+  };
+  GoApp app(board);
+  GoAppTestAccess(app).run_fast_path(state);
+  DisplayService::spy_on_init = nullptr;
+  REQUIRE(test_spy::orchestrator_init_called);
+  CHECK(test_spy::orchestrator_handoff.initial_lock_state == LockState::Unlocked);
+  CHECK_FALSE(test_spy::orchestrator_handoff.measurement_completed);
+  CHECK(test_spy::orchestrator_handoff.fast_path_measures == nullptr);
+  CHECK(test_spy::orchestrator_handoff.display_painted);
+  CHECK(test_spy::last_saved_state.measurement_log_sequence == 42);
+  CHECK_FALSE(test_spy::last_saved_state.has_flag(RtcAppFlag::SensorsWarm));
+  CHECK(test_spy::measurement_appends == 0);
+  CHECK_FALSE(test_spy::cache_backed_up);
+  CHECK(test_spy::input_config.suppress_button_wake);
+  CHECK(test_spy::input_started);
+  CHECK(board.isr_removed);
+  CHECK(test_spy::sensor_started);
+  CHECK(DisplayService::spy_init_count == 1);
+  CHECK(DisplayService::spy_last_init_deferred);
+  REQUIRE(test_spy::gps_interactive_driver != nullptr);
+  CHECK_FALSE(test_spy::gps_uart_open);
+  if (test_spy::gps_probe_driver) {
+    CHECK(test_spy::gps_probe_driver == test_spy::gps_interactive_driver);
+  }
+  if (board.settings.wifi_enabled) {
+    CHECK(test_spy::light_sleep_count == 0);
+    CHECK(test_spy::wake_wifi_stop_count == 1);
+    if (test_spy::on_gps_connect) {
+      CHECK_FALSE(test_spy::gps_sleep_requested);
+      CHECK(test_spy::last_saved_state.gps_wake_deadline_ms == 0);
+      CHECK(test_spy::orchestrator_handoff.wifi_state == BootWifiState::NetworkFound);
+      CHECK(test_spy::gas_cancel_count == 0);
+    } else {
+      CHECK(test_spy::gps_sleep_request_count == 1);
+      CHECK(test_spy::gas_cancel_count == 1);
+    }
+  }
+}
+
+TEST_CASE("Power during a locked refresh reuses the worker and the completed sample",
+          "[GoApp][fast_path]") {
+  test_spy::reset();
+  ScopedRetainedClock clock(1000);
+  MockBoard board;
+  board.settings.log_measurements = true;
+  test_spy::measures_to_return.co2.co2 = 650;
+  clock.on_delay = [&] {
+    if (board.ble.active)
+      board.press_button();
+  };
+  GoApp app(board);
+  GoAppTestAccess(app).run_fast_path({});
+  REQUIRE(test_spy::orchestrator_init_called);
+  CHECK(test_spy::orchestrator_handoff.measurement_completed);
+  CHECK(test_spy::orchestrator_handoff.initial_lock_state == LockState::Unlocked);
+  CHECK(test_spy::measurement_appends == 1);
+  CHECK(test_spy::measurement_closes == 1);
+  CHECK(DisplayService::spy_init_count == 1);
+  CHECK(DisplayService::spy_update_count == 1);
+  CHECK_FALSE(DisplayService::spy_last_update_locked);
+  CHECK(DisplayService::spy_last_update_has_snackbar);
+  CHECK(DisplayService::spy_last_update_readings.co2_ppm == 650);
+  CHECK_FALSE(board.ble.active);
+  CHECK_FALSE(board.ble.initialized);
+}
+
+TEST_CASE("Power during caching preserves the log sequence and battery safety checks",
+          "[GoApp][fast_path]") {
+  test_spy::reset();
+  MockBoard board;
+  board.settings.log_measurements = true;
+  test_spy::after_cache = [&] { board.press_button(); };
+  RtcAppState state{};
+  state.measurement_log_sequence = 42;
+  bool shutdown = false;
+  SECTION("the first frame shows the completed reading unlocked") {
+    test_spy::measures_to_return.co2.co2 = 650;
+    DisplayService::spy_on_init = [](const DisplayValues &home) {
+      CHECK(home.screen == Screen::Home);
+      CHECK_FALSE(home.header.locked);
+      CHECK(home.home.readings.co2_ppm == 650);
+    };
+  }
+  SECTION("temperature protection takes priority") {
+    shutdown = true;
+    test_spy::snapshot_to_return.ship_mode_request = ShipModeRequest::OverTemperature;
+  }
+  GoApp app(board);
+  GoAppTestAccess(app).run_fast_path(state);
+  DisplayService::spy_on_init = nullptr;
+  CHECK(test_spy::measurement_appends == 0);
+  CHECK(test_spy::bms_polled);
+  CHECK(test_spy::shutdown_called == shutdown);
+  CHECK(test_spy::orchestrator_init_called == !shutdown);
+  if (!shutdown) {
+    CHECK(DisplayService::spy_init_count == 1);
+    CHECK(DisplayService::spy_last_init_deferred);
+    CHECK(test_spy::orchestrator_handoff.display_painted);
+    CHECK(test_spy::last_saved_state.measurement_log_sequence == 42);
+    CHECK(test_spy::orchestrator_handoff.measurement_completed);
+    CHECK(test_spy::orchestrator_handoff.initial_lock_state == LockState::Unlocked);
+  }
+}
+
+TEST_CASE("Power cancels the final synchronous GPS retry after a completed reading",
+          "[GoApp][fast_path][gps]") {
+  test_spy::reset();
+  ScopedRetainedClock clock(2000);
+  MockBoard board;
+  board.settings.onboarding_done = true;
+  board.settings.gps_mode = GpsMode::AlwaysOff;
+  test_spy::gps_sleep_ok = false;
+  int probes = 0;
+  test_spy::on_gps_connect = [&](const volatile bool *cancel) {
+    REQUIRE(cancel == board.isr_flag);
+    CHECK_FALSE(test_spy::gps_uart_open);
+    if (++probes == 2) {
+      test_spy::gps_sleep_ok = true;
+      board.press_button(); // A valid sentence arrives at the same time as Power.
+    }
+    return true;
+  };
+  GoApp app(board);
+  GoAppTestAccess(app).run_fast_path({});
+  REQUIRE(probes == 2);
+  CHECK(test_spy::gps_sleep_request_count == 1);
+  CHECK_FALSE(test_spy::gps_uart_open);
+  REQUIRE(test_spy::orchestrator_init_called);
+  CHECK(test_spy::orchestrator_handoff.initial_lock_state == LockState::Unlocked);
+  CHECK(test_spy::orchestrator_handoff.measurement_completed);
+  CHECK(test_spy::last_saved_state.gps_wake_deadline_ms == 0);
+  CHECK_FALSE(test_spy::enter_sleep_called);
+  REQUIRE(test_spy::gps_probe_driver != nullptr);
+  CHECK(test_spy::gps_interactive_driver == test_spy::gps_probe_driver);
 }
