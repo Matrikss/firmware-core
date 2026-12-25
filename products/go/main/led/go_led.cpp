@@ -30,7 +30,8 @@ static constexpr uint8_t BACK_SCALE_DIM = 64;
 static constexpr uint8_t BACK_SCALE_MID = 128;
 static constexpr uint8_t BACK_SCALE_BRIGHT = 255;
 // A faint night-time glow, well below Dim, readable at a glance in the dark.
-static constexpr uint8_t BACK_SCALE_GLIMMER = 16;
+// Low enough that most palette channels truncate to zero; Brown collapses to red.
+static constexpr uint8_t BACK_SCALE_GLIMMER = 2;
 
 // --- Touch PWM levels ---
 static constexpr uint8_t TOUCH_PWM_OFF = 0;

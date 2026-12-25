@@ -101,16 +101,18 @@ LED8 (OUT21/22/23) is reserved for a future follow-up.
 | `LedBrightness` | Scale Factor |
 |---|---:|
 | Off | 0 |
-| Glimmer | 16 |
+| Glimmer | 2 |
 | Dim | 64 |
 | Mid | 128 |
 | Bright | 255 |
 
 Output per channel: `(effect_value * scale) / 255`. Glimmer is a faint
 night-time glow, well below Dim, for reading the indicator color at a glance
-in the dark. Its persisted value is 4 (appended after Bright) so earlier
-stored settings keep their meaning; the picker shows Glimmer between Off and
-Dim.
+in the dark. At that scale channels below 128 truncate to zero, so the palette
+keeps its hue except Brown (Hazardous, VeryUnhealthy), which renders as dim red
+and is indistinguishable from Unhealthy. Its persisted value is 4 (appended
+after Bright) so earlier stored settings keep their meaning; the picker shows
+Glimmer between Off and Dim.
 
 ### Touch PWM
 

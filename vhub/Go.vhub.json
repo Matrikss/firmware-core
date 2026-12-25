@@ -863,7 +863,7 @@
         },
         {
           "action": "Open Settings > Display & Touch > LED Brightness. Select Glimmer, Dim, Mid, and Bright in turn, inspecting the rear LEDs after each selection. Keep the device position and room lighting unchanged. After confirming illumination at all four levels, select Off.",
-          "expected_result": "All five rear LEDs on V1 or all four on V2 illuminate at each level. Glimmer, Dim, Mid, and Bright produce visibly increasing brightness, and the picker lists Glimmer between Off and Dim. Selecting Off turns every rear LED off.",
+          "expected_result": "All five rear LEDs on V1 or all four on V2 illuminate at each level. Glimmer, Dim, Mid, and Bright produce visibly increasing brightness, and the picker lists Glimmer between Off and Dim. At Glimmer the colors are very faint and the hazard (Brown) color reads as red like Unhealthy, which is expected. Selecting Off turns every rear LED off.",
           "evidence": [
             "Photo of each level, ideally with Glimmer taken in complete darkness."
           ]
