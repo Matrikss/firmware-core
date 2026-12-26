@@ -8,8 +8,9 @@ V1-only **Battery Calibration** factory routine. `UIManager` renders views
 from a snapshot. The orchestrator owns flow state and buzzer/LED cues.
 [SensorLifecycle](sensor_lifecycle.md) coordinates the air-quality sensor
 sweep. Only Battery Calibration leaves the app by writing factory state
-and rebooting. The submenu also contains Play Melody, which previews Chime or Tetris using the existing
-synchronized buzzer/LED playback.
+and rebooting. The submenu also contains Play Melody, which previews Chime,
+Tetris, and ten public-domain themes using the existing synchronized
+buzzer/LED playback.
 
 ## Files
 
@@ -104,11 +105,14 @@ leaves, so no dedicated exit action is needed.
 
 ### Play Melody
 
-Play Melody opens the existing Chime/Tetris choice screen. Applying a choice or
-using Back restores the Hardware Test menu on Play Melody. The orchestrator
-pauses input, temporarily enables the buzzer for playback, and restores the
-saved buzzer setting, rear brightness, and selected indicator afterward. The choice
-screen retains ordinary settings auto-lock behavior.
+Play Melody opens the built-in melody choice screen: Chime, Tetris, Ode to Joy,
+The Entertainer, In the Hall of the Mountain King, When the Saints Go Marching
+In, Minuet in G, Auld Lang Syne, Can-Can, Beethoven's Fifth, William Tell, and
+The Blue Danube. Applying a choice or using Back restores the Hardware Test
+menu on Play Melody. The orchestrator pauses input, temporarily enables the
+buzzer for playback, and restores the saved buzzer setting, rear brightness, and
+selected indicator afterward. The choice screen retains ordinary settings
+auto-lock behavior.
 
 ### Peripheral Test
 

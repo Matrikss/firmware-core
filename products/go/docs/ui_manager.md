@@ -171,7 +171,7 @@ flowchart TD
     Confirm -- Yes --> Home
     Settings --> HardwareTest["Hardware Test"]
     HardwareTest -- Back --> Settings
-    HardwareTest -- Play Melody --> Melody["SettingsChoice: Chime / Tetris"]
+    HardwareTest -- Play Melody --> Melody["SettingsChoice: 12 built-in melodies"]
     Melody -- Play or Back --> HardwareTest
     HardwareTest -- Battery Calibration --> Confirm
     Settings --> About["Existing About Device page"]
@@ -392,7 +392,7 @@ place while a choice is open.
 | Clear Data | Action row | Opens confirm dialog |
 | Buzzer | `Buzzer: Off / On` | Off, On |
 | Local Server | `Home Assistant: Off / On` under Wi-Fi | Off, On; default Off |
-| Play Melody | Hardware Test action row | Chime, Tetris |
+| Play Melody | Hardware Test action row | Chime, Tetris, Ode to Joy, Entertainer, Mountain King, When the Saints, Minuet in G, Auld Lang Syne, Can-Can, Fifth Symphony, William Tell, Blue Danube |
 
 LED Indicator appears above LED Brightness in Display & Touch. Brightness omits
 its value in the parent menu; its choice screen selects the current value.

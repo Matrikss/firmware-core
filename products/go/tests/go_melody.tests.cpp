@@ -14,6 +14,22 @@
 
 #include "go_melody.h"
 
+namespace {
+
+constexpr const Melody *const ALL_MELODIES[] = {
+    &MELODY_CHIME,         &MELODY_TETRIS, &MELODY_ODE_TO_JOY,   &MELODY_ENTERTAINER,
+    &MELODY_MOUNTAIN_KING, &MELODY_SAINTS, &MELODY_MINUET_G,     &MELODY_AULD_LANG_SYNE,
+    &MELODY_CAN_CAN,       &MELODY_FIFTH,  &MELODY_WILLIAM_TELL, &MELODY_BLUE_DANUBE,
+};
+
+constexpr const Melody *const ADDED_MELODIES[] = {
+    &MELODY_ODE_TO_JOY,   &MELODY_ENTERTAINER,    &MELODY_MOUNTAIN_KING, &MELODY_SAINTS,
+    &MELODY_MINUET_G,     &MELODY_AULD_LANG_SYNE, &MELODY_CAN_CAN,       &MELODY_FIFTH,
+    &MELODY_WILLIAM_TELL, &MELODY_BLUE_DANUBE,
+};
+
+} // namespace
+
 // ============================================================================
 // note_freq_hz
 // ============================================================================
@@ -91,6 +107,15 @@ TEST_CASE("melody_total_duration_ms: Tetris between 4 and 15 seconds", "[melody]
   CHECK(duration <= 15000);
 }
 
+TEST_CASE("melody_total_duration_ms: added melodies between 4 and 15 seconds",
+          "[melody][duration]") {
+  for (const Melody *melody : ADDED_MELODIES) {
+    const uint32_t duration = melody_total_duration_ms(*melody);
+    CHECK(duration >= 4000);
+    CHECK(duration <= 15000);
+  }
+}
+
 TEST_CASE("melody_total_duration_ms: matches manual calculation for Chime", "[melody][duration]") {
   // Chime: 200 BPM, EIGHTH + EIGHTH + QUARTER = 2 + 2 + 4 = 8 sixteenths
   // sixteenth_ms(200) = 15000/200 = 75
@@ -103,11 +128,10 @@ TEST_CASE("melody_total_duration_ms: matches manual calculation for Chime", "[me
 // ============================================================================
 
 TEST_CASE("Predefined melodies: non-empty and fit in MELODY_MAX_NOTES", "[melody][data]") {
-  CHECK(MELODY_CHIME.count > 0);
-  CHECK(MELODY_CHIME.count <= MELODY_MAX_NOTES);
-
-  CHECK(MELODY_TETRIS.count > 0);
-  CHECK(MELODY_TETRIS.count <= MELODY_MAX_NOTES);
+  for (const Melody *melody : ALL_MELODIES) {
+    CHECK(melody->count > 0);
+    CHECK(melody->count <= MELODY_MAX_NOTES);
+  }
 }
 
 TEST_CASE("Predefined melodies: all pitches within audible buzzer range", "[melody][data]") {
@@ -123,8 +147,9 @@ TEST_CASE("Predefined melodies: all pitches within audible buzzer range", "[melo
     }
   };
 
-  check_melody(MELODY_CHIME);
-  check_melody(MELODY_TETRIS);
+  for (const Melody *melody : ALL_MELODIES) {
+    check_melody(*melody);
+  }
 }
 
 // ============================================================================
@@ -151,8 +176,18 @@ TEST_CASE("Predefined note patterns: non-empty and fit in MAX_PATTERN_NOTES", "[
 // ============================================================================
 
 TEST_CASE("MELODY_SELECT_COUNT matches enum values", "[melody][data]") {
-  CHECK(MELODY_SELECT_COUNT == 3);
+  CHECK(MELODY_SELECT_COUNT == 13);
   CHECK(static_cast<uint8_t>(MelodySelect::Off) == 0);
   CHECK(static_cast<uint8_t>(MelodySelect::Chime) == 1);
   CHECK(static_cast<uint8_t>(MelodySelect::Tetris) == 2);
+  CHECK(static_cast<uint8_t>(MelodySelect::OdeToJoy) == 3);
+  CHECK(static_cast<uint8_t>(MelodySelect::Entertainer) == 4);
+  CHECK(static_cast<uint8_t>(MelodySelect::MountainKing) == 5);
+  CHECK(static_cast<uint8_t>(MelodySelect::Saints) == 6);
+  CHECK(static_cast<uint8_t>(MelodySelect::MinuetG) == 7);
+  CHECK(static_cast<uint8_t>(MelodySelect::AuldLangSyne) == 8);
+  CHECK(static_cast<uint8_t>(MelodySelect::CanCan) == 9);
+  CHECK(static_cast<uint8_t>(MelodySelect::Fifth) == 10);
+  CHECK(static_cast<uint8_t>(MelodySelect::WilliamTell) == 11);
+  CHECK(static_cast<uint8_t>(MelodySelect::BlueDanube) == 12);
 }

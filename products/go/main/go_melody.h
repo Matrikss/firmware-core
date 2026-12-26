@@ -67,9 +67,19 @@ enum class MelodySelect : uint8_t {
   Off = 0,
   Chime = 1,
   Tetris = 2,
+  OdeToJoy = 3,
+  Entertainer = 4,
+  MountainKing = 5,
+  Saints = 6,
+  MinuetG = 7,
+  AuldLangSyne = 8,
+  CanCan = 9,
+  Fifth = 10,
+  WilliamTell = 11,
+  BlueDanube = 12,
 };
 
-inline constexpr uint8_t MELODY_SELECT_COUNT = 3;
+inline constexpr uint8_t MELODY_SELECT_COUNT = 13;
 
 /// Maximum melody length. Sized for Tetris (~38 notes) with headroom.
 inline constexpr size_t MELODY_MAX_NOTES = 48;
@@ -180,6 +190,398 @@ inline constexpr MelodyNote TETRIS_NOTES[] = {
 // clang-format on
 
 inline constexpr Melody MELODY_TETRIS = {144, TETRIS_NOTES, 38};
+
+// The melodies below are short monophonic excerpts of public-domain works,
+// transcribed for buzzer preview rather than full-length arrangements.
+
+/// Ode to Joy (Beethoven) -- opening theme, 30 notes at 100 BPM (~9.0 s).
+/// Transposed up two octaves (C6..G6) to sit closer to buzzer resonance.
+// clang-format off
+inline constexpr MelodyNote ODE_TO_JOY_NOTES[] = {
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_ODE_TO_JOY = {100, ODE_TO_JOY_NOTES, 30};
+
+/// The Entertainer (Joplin) -- opening strain, 32 notes at 120 BPM (~8.0 s).
+/// Transposed up one octave (D5..C6) to sit closer to buzzer resonance.
+// clang-format off
+inline constexpr MelodyNote ENTERTAINER_NOTES[] = {
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::Ds5, NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::Ds5, NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::Ds5, NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::Ds5, NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_ENTERTAINER = {120, ENTERTAINER_NOTES, 32};
+
+/// In the Hall of the Mountain King (Grieg) -- opening theme, first
+/// four bars, 26 notes at 132 BPM (~5.9 s). Transposed up one octave.
+// clang-format off
+inline constexpr MelodyNote MOUNTAIN_KING_NOTES[] = {
+    {MusicalNote::A5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D6,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::Ds6, NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::Ds6, NoteValue::EIGHTH},
+    {MusicalNote::D6,  NoteValue::EIGHTH},
+    {MusicalNote::As5, NoteValue::EIGHTH},
+    {MusicalNote::D6,  NoteValue::EIGHTH},
+    {MusicalNote::A5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D6,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::A6,  NoteValue::EIGHTH},
+    {MusicalNote::G6,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::G6,  NoteValue::EIGHTH},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_MOUNTAIN_KING = {132, MOUNTAIN_KING_NOTES, 26};
+
+/// When the Saints Go Marching In -- traditional, verse and chorus,
+/// 37 notes at 120 BPM (~12.3 s). Transposed up two octaves.
+// clang-format off
+inline constexpr MelodyNote SAINTS_NOTES[] = {
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::QUARTER},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::QUARTER},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::QUARTER},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::QUARTER},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::QUARTER},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::QUARTER},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::QUARTER},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::F6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::QUARTER},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::QUARTER},
+    {MusicalNote::C6, NoteValue::HALF},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_SAINTS = {120, SAINTS_NOTES, 37};
+
+/// Minuet in G (Petzold) -- first eight bars, 33 notes at 120 BPM
+/// (~8.3 s). Transposed up one octave.
+// clang-format off
+inline constexpr MelodyNote MINUET_G_NOTES[] = {
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::A5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::C5,  NoteValue::EIGHTH},
+    {MusicalNote::D5,  NoteValue::EIGHTH},
+    {MusicalNote::E5,  NoteValue::EIGHTH},
+    {MusicalNote::Fs5, NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::D6,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::A5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::C6,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::A5,  NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::Fs5, NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::A5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+    {MusicalNote::A5,  NoteValue::EIGHTH},
+    {MusicalNote::G5,  NoteValue::EIGHTH},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_MINUET_G = {120, MINUET_G_NOTES, 33};
+
+/// Auld Lang Syne -- traditional, first verse, 26 notes at 120 BPM
+/// (~6.5 s). Transposed up two octaves.
+// clang-format off
+inline constexpr MelodyNote AULD_LANG_SYNE_NOTES[] = {
+    {MusicalNote::G5, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::EIGHTH},
+    {MusicalNote::A6, NoteValue::EIGHTH},
+    {MusicalNote::A6, NoteValue::EIGHTH},
+    {MusicalNote::G6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::D6, NoteValue::EIGHTH},
+    {MusicalNote::E6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_AULD_LANG_SYNE = {120, AULD_LANG_SYNE_NOTES, 26};
+
+/// Can-Can (Offenbach) -- Infernal Galop theme, 30 notes at 150 BPM
+/// (~6.0 s). Transposed up one octave.
+// clang-format off
+inline constexpr MelodyNote CAN_CAN_NOTES[] = {
+    {MusicalNote::C5, NoteValue::EIGHTH},
+    {MusicalNote::C5, NoteValue::EIGHTH},
+    {MusicalNote::D5, NoteValue::EIGHTH},
+    {MusicalNote::F5, NoteValue::EIGHTH},
+    {MusicalNote::C5, NoteValue::EIGHTH},
+    {MusicalNote::E5, NoteValue::EIGHTH},
+    {MusicalNote::D5, NoteValue::EIGHTH},
+    {MusicalNote::G5, NoteValue::EIGHTH},
+    {MusicalNote::G5, NoteValue::EIGHTH},
+    {MusicalNote::G5, NoteValue::EIGHTH},
+    {MusicalNote::A5, NoteValue::EIGHTH},
+    {MusicalNote::G5, NoteValue::EIGHTH},
+    {MusicalNote::E5, NoteValue::EIGHTH},
+    {MusicalNote::F5, NoteValue::EIGHTH},
+    {MusicalNote::D5, NoteValue::EIGHTH},
+    {MusicalNote::D5, NoteValue::EIGHTH},
+    {MusicalNote::D5, NoteValue::EIGHTH},
+    {MusicalNote::F5, NoteValue::EIGHTH},
+    {MusicalNote::C5, NoteValue::EIGHTH},
+    {MusicalNote::E5, NoteValue::EIGHTH},
+    {MusicalNote::D5, NoteValue::EIGHTH},
+    {MusicalNote::C5, NoteValue::EIGHTH},
+    {MusicalNote::C6, NoteValue::EIGHTH},
+    {MusicalNote::B5, NoteValue::EIGHTH},
+    {MusicalNote::A5, NoteValue::EIGHTH},
+    {MusicalNote::G5, NoteValue::EIGHTH},
+    {MusicalNote::F5, NoteValue::EIGHTH},
+    {MusicalNote::E5, NoteValue::EIGHTH},
+    {MusicalNote::D5, NoteValue::EIGHTH},
+    {MusicalNote::C5, NoteValue::EIGHTH},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_CAN_CAN = {150, CAN_CAN_NOTES, 30};
+
+/// Beethoven's Fifth -- opening motif, two statements, 16 notes at
+/// 108 BPM (~6.6 s). Transposed up two octaves.
+// clang-format off
+inline constexpr MelodyNote FIFTH_NOTES[] = {
+    {MusicalNote::G6,  NoteValue::EIGHTH},
+    {MusicalNote::G6,  NoteValue::EIGHTH},
+    {MusicalNote::G6,  NoteValue::EIGHTH},
+    {MusicalNote::Ds6, NoteValue::DOTTED_QUARTER},
+    {MusicalNote::F6,  NoteValue::EIGHTH},
+    {MusicalNote::F6,  NoteValue::EIGHTH},
+    {MusicalNote::F6,  NoteValue::EIGHTH},
+    {MusicalNote::D6,  NoteValue::DOTTED_QUARTER},
+    {MusicalNote::G6,  NoteValue::EIGHTH},
+    {MusicalNote::G6,  NoteValue::EIGHTH},
+    {MusicalNote::G6,  NoteValue::EIGHTH},
+    {MusicalNote::Ds6, NoteValue::DOTTED_QUARTER},
+    {MusicalNote::F6,  NoteValue::EIGHTH},
+    {MusicalNote::F6,  NoteValue::EIGHTH},
+    {MusicalNote::F6,  NoteValue::EIGHTH},
+    {MusicalNote::D6,  NoteValue::DOTTED_QUARTER},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_FIFTH = {108, FIFTH_NOTES, 16};
+
+/// William Tell Overture (Rossini) -- finale gallop, 28 notes at
+/// 160 BPM (~5.6 s). Transposed up two octaves.
+// clang-format off
+inline constexpr MelodyNote WILLIAM_TELL_NOTES[] = {
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::Fs6, NoteValue::EIGHTH},
+    {MusicalNote::Gs6, NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::Gs6, NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::B5,  NoteValue::EIGHTH},
+    {MusicalNote::E6,  NoteValue::EIGHTH},
+    {MusicalNote::Gs6, NoteValue::DOTTED_QUARTER},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_WILLIAM_TELL = {160, WILLIAM_TELL_NOTES, 28};
+
+/// The Blue Danube (Johann Strauss II) -- opening waltz theme, 27 notes
+/// at 168 BPM (~9.6 s). Transposed up one octave.
+// clang-format off
+inline constexpr MelodyNote BLUE_DANUBE_NOTES[] = {
+    {MusicalNote::D5,  NoteValue::QUARTER},
+    {MusicalNote::D5,  NoteValue::QUARTER},
+    {MusicalNote::Fs5, NoteValue::QUARTER},
+    {MusicalNote::A5,  NoteValue::QUARTER},
+    {MusicalNote::A5,  NoteValue::QUARTER},
+    {MusicalNote::A5,  NoteValue::QUARTER},
+    {MusicalNote::A5,  NoteValue::QUARTER},
+    {MusicalNote::Fs5, NoteValue::QUARTER},
+    {MusicalNote::Fs5, NoteValue::QUARTER},
+    {MusicalNote::D5,  NoteValue::QUARTER},
+    {MusicalNote::D5,  NoteValue::QUARTER},
+    {MusicalNote::Fs5, NoteValue::QUARTER},
+    {MusicalNote::A5,  NoteValue::QUARTER},
+    {MusicalNote::A5,  NoteValue::QUARTER},
+    {MusicalNote::A5,  NoteValue::QUARTER},
+    {MusicalNote::A5,  NoteValue::QUARTER},
+    {MusicalNote::G5,  NoteValue::QUARTER},
+    {MusicalNote::G5,  NoteValue::QUARTER},
+    {MusicalNote::Cs5, NoteValue::QUARTER},
+    {MusicalNote::Cs5, NoteValue::QUARTER},
+    {MusicalNote::E5,  NoteValue::QUARTER},
+    {MusicalNote::B5,  NoteValue::QUARTER},
+    {MusicalNote::B5,  NoteValue::QUARTER},
+    {MusicalNote::B5,  NoteValue::QUARTER},
+    {MusicalNote::B5,  NoteValue::QUARTER},
+    {MusicalNote::G5,  NoteValue::QUARTER},
+    {MusicalNote::G5,  NoteValue::QUARTER},
+};
+// clang-format on
+
+inline constexpr Melody MELODY_BLUE_DANUBE = {168, BLUE_DANUBE_NOTES, 27};
+
+static_assert(sizeof(ODE_TO_JOY_NOTES) / sizeof(ODE_TO_JOY_NOTES[0]) == MELODY_ODE_TO_JOY.count);
+static_assert(sizeof(ENTERTAINER_NOTES) / sizeof(ENTERTAINER_NOTES[0]) == MELODY_ENTERTAINER.count);
+static_assert(sizeof(MOUNTAIN_KING_NOTES) / sizeof(MOUNTAIN_KING_NOTES[0]) ==
+              MELODY_MOUNTAIN_KING.count);
+static_assert(sizeof(SAINTS_NOTES) / sizeof(SAINTS_NOTES[0]) == MELODY_SAINTS.count);
+static_assert(sizeof(MINUET_G_NOTES) / sizeof(MINUET_G_NOTES[0]) == MELODY_MINUET_G.count);
+static_assert(sizeof(AULD_LANG_SYNE_NOTES) / sizeof(AULD_LANG_SYNE_NOTES[0]) ==
+              MELODY_AULD_LANG_SYNE.count);
+static_assert(sizeof(CAN_CAN_NOTES) / sizeof(CAN_CAN_NOTES[0]) == MELODY_CAN_CAN.count);
+static_assert(sizeof(FIFTH_NOTES) / sizeof(FIFTH_NOTES[0]) == MELODY_FIFTH.count);
+static_assert(sizeof(WILLIAM_TELL_NOTES) / sizeof(WILLIAM_TELL_NOTES[0]) ==
+              MELODY_WILLIAM_TELL.count);
+static_assert(sizeof(BLUE_DANUBE_NOTES) / sizeof(BLUE_DANUBE_NOTES[0]) == MELODY_BLUE_DANUBE.count);
 
 // ===========================================================================
 // Predefined note patterns (raw Note arrays for system events)

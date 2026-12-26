@@ -60,8 +60,12 @@ static constexpr uint8_t BUZZER_COUNT = 2;
 static const char *const LOCAL_SERVER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t LOCAL_SERVER_COUNT = 2;
 
-static const char *const MELODY_OPTIONS[] = {"Chime", "Tetris"};
-static constexpr uint8_t MELODY_COUNT = 2;
+static const char *const MELODY_OPTIONS[] = {
+    "Chime",         "Tetris",          "Ode to Joy",   "Entertainer",
+    "Mountain King", "When the Saints", "Minuet in G",  "Auld Lang Syne",
+    "Can-Can",       "Fifth Symphony",  "William Tell", "Blue Danube",
+};
+static constexpr uint8_t MELODY_COUNT = 12;
 
 // Tag labels (indices 2..11 in the tag list screen)
 static const char *const TAG_LABELS[] = {
@@ -1398,7 +1402,7 @@ UIActionResult UIManager::dispatch_settings_choice(InputSource source, InputType
         }
       } else if (_editing_setting_id == SettingId::PlayMelody) {
         // Play Melody is a transient action, not a persistent setting.
-        // option_index 0 = Chime, 1 = Tetris -> MelodySelect 1, 2
+        // The option order matches MelodySelect values 1..MELODY_COUNT.
         apply_setting_choice(option_index);
         result.action = UIAction::PlayMelody;
         result.melody = static_cast<MelodySelect>(option_index + 1);

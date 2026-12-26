@@ -369,7 +369,8 @@ Buzzer and melody features:
 - First-time welcome chime.
 - Short acknowledgment beep for an accepted shake refresh.
 - Play Melody under Settings > Hardware Test.
-- Built-in melody choices such as Chime and Tetris.
+- Built-in melody choices: Chime, Tetris, and ten public-domain classical,
+  ragtime, and traditional themes.
 - Synchronized buzzer and LED effects for selected melodies.
 
 ## First-Time Setup

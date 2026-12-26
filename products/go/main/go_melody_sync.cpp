@@ -45,6 +45,26 @@ static const Melody *resolve_melody(MelodySelect select) {
     return &MELODY_CHIME;
   case MelodySelect::Tetris:
     return &MELODY_TETRIS;
+  case MelodySelect::OdeToJoy:
+    return &MELODY_ODE_TO_JOY;
+  case MelodySelect::Entertainer:
+    return &MELODY_ENTERTAINER;
+  case MelodySelect::MountainKing:
+    return &MELODY_MOUNTAIN_KING;
+  case MelodySelect::Saints:
+    return &MELODY_SAINTS;
+  case MelodySelect::MinuetG:
+    return &MELODY_MINUET_G;
+  case MelodySelect::AuldLangSyne:
+    return &MELODY_AULD_LANG_SYNE;
+  case MelodySelect::CanCan:
+    return &MELODY_CAN_CAN;
+  case MelodySelect::Fifth:
+    return &MELODY_FIFTH;
+  case MelodySelect::WilliamTell:
+    return &MELODY_WILLIAM_TELL;
+  case MelodySelect::BlueDanube:
+    return &MELODY_BLUE_DANUBE;
   case MelodySelect::Off:
   default:
     return nullptr;

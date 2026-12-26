@@ -307,22 +307,59 @@ TEST_CASE("UIManager: group choice returns and exit gestures", "[UIManager][nav]
 }
 
 TEST_CASE("UIManager: Play Melody belongs to Hardware Test", "[UIManager][hwtest][melody]") {
-  for (const char *melody : {"Chime", "Tetris"}) {
+  struct MelodyChoice {
+    const char *label;
+    MelodySelect select;
+  };
+  constexpr MelodyChoice MELODIES[] = {
+      {"Chime", MelodySelect::Chime},
+      {"Tetris", MelodySelect::Tetris},
+      {"Ode to Joy", MelodySelect::OdeToJoy},
+      {"Entertainer", MelodySelect::Entertainer},
+      {"Mountain King", MelodySelect::MountainKing},
+      {"When the Saints", MelodySelect::Saints},
+      {"Minuet in G", MelodySelect::MinuetG},
+      {"Auld Lang Syne", MelodySelect::AuldLangSyne},
+      {"Can-Can", MelodySelect::CanCan},
+      {"Fifth Symphony", MelodySelect::Fifth},
+      {"William Tell", MelodySelect::WilliamTell},
+      {"Blue Danube", MelodySelect::BlueDanube},
+  };
+  // 128 px canvas, 10 px text inset, and 6 px per character.
+  static constexpr size_t MAX_VISIBLE_LABEL_CHARS = 19;
+
+  for (size_t i = 0; i < sizeof(MELODIES) / sizeof(MELODIES[0]); ++i) {
     UIManager ui(DEFAULT_UI_CONFIG);
     go_to_group(ui, "Hardware Test");
     open_row(ui, "Play Melody");
-    check_rows(ui, {"Exit", "Back", "Chime", "Tetris"});
+    if (i == 0) {
+      check_rows(ui, {"Exit", "Back", "Chime", "Tetris", "Ode to Joy", "Entertainer",
+                      "Mountain King", "When the Saints", "Minuet in G", "Auld Lang Syne"});
+    }
     CHECK_FALSE(ui.is_hardware_test_screen()); // retain ordinary choice auto-lock policy
-    const auto result = open_row(ui, melody);
+
+    for (size_t step = 0; step < i; ++step) {
+      press(ui, InputSource::TouchDown);
+    }
+
+    auto values = ui.build_values(make_default_ctx());
+    CHECK(std::string(values.list.rows[values.list.selected_row].text) == MELODIES[i].label);
+    CHECK(std::string(values.list.rows[values.list.selected_row].text).size() <=
+          MAX_VISIBLE_LABEL_CHARS);
+
+    const auto result = press(ui, InputSource::TouchEnter);
     CHECK(result.action == UIAction::PlayMelody);
-    CHECK(result.melody ==
-          (std::string(melody) == "Chime" ? MelodySelect::Chime : MelodySelect::Tetris));
+    CHECK(result.melody == MELODIES[i].select);
     REQUIRE(ui.current_screen() == Screen::HardwareTest);
-    const auto values = ui.build_values(make_default_ctx());
+
+    values = ui.build_values(make_default_ctx());
     CHECK(std::string(values.list.rows[values.list.selected_row].text) == "Play Melody");
-    press(ui, InputSource::TouchEnter);
-    CHECK(double_press(ui).action == UIAction::None);
-    CHECK(ui.current_screen() == Screen::HardwareTest);
+
+    if (i == 0) {
+      press(ui, InputSource::TouchEnter);
+      CHECK(double_press(ui).action == UIAction::None);
+      CHECK(ui.current_screen() == Screen::HardwareTest);
+    }
   }
 }
 
@@ -2054,7 +2091,8 @@ TEST_CASE("UIManager: V2 hides Battery Calibration without breaking Hardware Tes
     press(ui, InputSource::TouchDown);
     CHECK(press(ui, InputSource::TouchEnter).action == UIAction::None);
     REQUIRE(ui.current_screen() == Screen::SettingsChoice);
-    check_rows(ui, {"Exit", "Back", "Chime", "Tetris"});
+    check_rows(ui, {"Exit", "Back", "Chime", "Tetris", "Ode to Joy", "Entertainer", "Mountain King",
+                    "When the Saints", "Minuet in G", "Auld Lang Syne"});
     CHECK(open_row(ui, "Chime").action == UIAction::PlayMelody);
     REQUIRE(ui.current_screen() == Screen::HardwareTest);
     const auto values = ui.build_values(make_default_ctx());

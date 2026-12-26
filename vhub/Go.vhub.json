@@ -1006,7 +1006,7 @@
     {
       "id": "go.audio.preview-chime",
       "title": "Melody previews play with sound and rear LEDs disabled",
-      "objective": "Verify Chime and Tetris previews temporarily enable sound and rear LEDs, then finish with the LEDs off.",
+      "objective": "Verify Chime, Tetris, and representative public-domain melody previews temporarily enable sound and rear LEDs, then finish with the LEDs off.",
       "category": "Display & Controls",
       "sub_category": "Audio",
       "applicability": [
@@ -1029,10 +1029,14 @@
         {
           "action": "Select Hardware Test > Play Melody > Tetris. Watch the screen and rear LEDs and listen for 30 seconds from selection.",
           "expected_result": "The Tetris melody plays with rear LED colors changing alongside the notes. Within the observation window, playback finishes, the LEDs turn off and Hardware Test appears with Play Melody highlighted. Playback does not repeat during the remaining observation time."
+        },
+        {
+          "action": "Select Hardware Test > Play Melody and play Ode to Joy, Mountain King, When the Saints, and Blue Danube. For each, watch the screen and rear LEDs and listen for 20 seconds from selection.",
+          "expected_result": "Each melody plays with rear LED colors changing alongside the notes. Within each observation window, playback finishes, the LEDs turn off and Hardware Test appears with Play Melody highlighted. Playback does not repeat during the remaining observation time."
         }
       ],
       "cleanup": [
-        "If interrupted during playback, allow only the remainder of its 10-second Chime or 30-second Tetris observation window before checking the controls. Record a failure if playback or the return to Hardware Test remains incomplete.",
+        "If interrupted during playback, allow only the remainder of its 10-second Chime, 30-second Tetris, or 20-second public-domain melody observation window before checking the controls. Record a failure if playback or the return to Hardware Test remains incomplete.",
         "Restore the recorded Buzzer and LED Brightness settings. Confirm the restored choices and return Home. Record any restoration failure, including unresponsive controls."
       ],
       "references": [
